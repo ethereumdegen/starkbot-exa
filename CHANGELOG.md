@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Require Buildr's durable execution contract before paid build/test dispatch; expose effective account limits through the read-only `buildr_limits` tool.
+- Add optional per-run build/test deadlines and deadline-aware observation beyond the former fixed half-hour window.
+- Require explicit process-exit evidence for completion, reconciliation and evaluation-workspace reuse; stopped trackers and legacy numeric exits remain uncertain.
+- Extend opt-in live acceptance with a selected remote deadline and an independent observation budget. Live provider/capacity acceptance remains unverified.
+
 ## 0.1.0
 
 - Added a Rust hosted coding agent with OpenAI Responses and Anthropic streaming, paired tools, context compaction, repository instructions, todos and bounded read-only subagents.

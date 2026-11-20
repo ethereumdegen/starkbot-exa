@@ -43,6 +43,20 @@ pub struct RemoteError {
     pub message: String,
 }
 
+/// Only explicit provider-observed completion may clear a remote-effect fence.
+/// A legacy terminal row or a tracker timeout is not process-exit evidence.
+pub fn observed_exit_code(run: &Value) -> Option<i64> {
+    if run["tracking_state"] == "stopped"
+        || run["disposition"] != "process_exited"
+        || !matches!(run["status"].as_str(), Some("succeeded" | "failed"))
+    {
+        return None;
+    }
+    run["exit_code"]
+        .as_i64()
+        .filter(|code| (0..=255).contains(code))
+}
+
 #[derive(Clone)]
 pub struct BuildrClient {
     http: Client,
@@ -180,6 +194,37 @@ impl BuildrClient {
     }
     pub async fn plan(&self) -> Result<Value> {
         self.request("GET", "/api/v1/billing/plan", None).await
+    }
+    /// Read the upgraded execution contract without exposing billing identifiers
+    /// to model tools. Reject unsupported deployments before starting paid work.
+    pub async fn execution_limits(&self) -> Result<Value> {
+        let mut plan = self.plan().await?;
+        let execution = &plan["execution"];
+        if ["async_builds", "per_run_timeouts", "restart_tracking"]
+            .iter()
+            .any(|field| execution[*field] != true)
+        {
+            bail!("Buildr API upgrade required: durable bounded execution is not advertised");
+        }
+        let entitlement = &plan["entitlement"];
+        if entitlement["build_timeout_secs"]
+            .as_u64()
+            .is_none_or(|seconds| seconds == 0 || seconds > 86400)
+            || entitlement["exec_timeout_secs"]
+                .as_u64()
+                .is_none_or(|seconds| seconds == 0 || seconds > 120)
+        {
+            bail!("Buildr returned invalid authenticated execution limits");
+        }
+        plan.as_object_mut()
+            .context("Buildr plan response must be an object")?
+            .retain(|key, _| {
+                matches!(
+                    key.as_str(),
+                    "execution" | "entitlement" | "free_limits" | "premium_limits"
+                )
+            });
+        Ok(plan)
     }
     /// Check credential ownership and the requested repository before durable binding.
     /// An un-cloned workspace is acceptable only when its recorded intent matches.

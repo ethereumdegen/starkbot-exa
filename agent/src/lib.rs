@@ -857,7 +857,7 @@ struct TaskArgs {
 }
 fn read_only(call: &ToolCall) -> bool {
     match call.name.as_str() {
-        "workspace_status" | "read" | "glob" | "grep" | "serve_logs" => true,
+        "buildr_limits" | "workspace_status" | "read" | "glob" | "grep" | "serve_logs" => true,
         "git" => matches!(
             call.arguments.get("op").and_then(Value::as_str),
             Some("status" | "diff")
@@ -906,7 +906,13 @@ async fn execute_task(
         .filter(|tool| {
             matches!(
                 tool.name.as_str(),
-                "workspace_status" | "read" | "glob" | "grep" | "git" | "serve_logs"
+                "buildr_limits"
+                    | "workspace_status"
+                    | "read"
+                    | "glob"
+                    | "grep"
+                    | "git"
+                    | "serve_logs"
             )
         })
         .cloned()

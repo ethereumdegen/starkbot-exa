@@ -408,7 +408,7 @@ async fn recovered_detached_job_only_polls_existing_id() {
         let n = socket.read(&mut request).await.unwrap();
         let text = String::from_utf8_lossy(&request[..n]);
         assert!(text.starts_with(&format!("GET /api/v1/workspaces/{id}/runs/{job} ")));
-        let body = json!({"id":job,"workspace_id":id,"status":"succeeded","exit_code":0,"output":"real recorded exit"}).to_string();
+        let body = json!({"id":job,"workspace_id":id,"status":"succeeded","exit_code":0,"disposition":"process_exited","tracking_state":"finished","output":"real recorded exit"}).to_string();
         socket
             .write_all(
                 format!(
@@ -701,5 +701,108 @@ async fn workspace_readiness_waits_for_provisioning_without_recreating() {
         .unwrap();
     assert_eq!(result.content["status"], "ready");
     assert!(!result.is_error);
+    server.await.unwrap();
+}
+
+#[test]
+fn only_explicit_observed_terminal_exits_clear_remote_uncertainty() {
+    let mut run = json!({"status":"succeeded","exit_code":0});
+    assert_eq!(observed_exit_code(&run), None);
+    run["disposition"] = json!("process_exited");
+    assert_eq!(observed_exit_code(&run), Some(0));
+    run["tracking_state"] = json!("stopped");
+    assert_eq!(observed_exit_code(&run), None);
+    run["tracking_state"] = json!("finished");
+    run["status"] = json!("running");
+    assert_eq!(observed_exit_code(&run), None);
+    run["status"] = json!("failed");
+    run["exit_code"] = json!(-1);
+    assert_eq!(observed_exit_code(&run), None);
+    run["exit_code"] = json!(256);
+    assert_eq!(observed_exit_code(&run), None);
+    run["exit_code"] = json!(127);
+    assert_eq!(observed_exit_code(&run), Some(127));
+}
+
+#[test]
+fn requested_build_deadlines_cannot_disable_bounds_or_shell_authorization() {
+    assert_eq!(
+        ToolExecutor::permission(&call(
+            "build",
+            json!({"cmd":"cargo build","timeout_secs":3600})
+        ))
+        .unwrap(),
+        Permission::Shell
+    );
+    for seconds in [0, u64::MAX] {
+        assert!(
+            ToolExecutor::permission(&call(
+                "test",
+                json!({"cmd":"cargo test","timeout_secs":seconds})
+            ))
+            .is_err()
+        );
+    }
+    assert!(
+        ToolExecutor::permission(&call("bash", json!({"cmd":"sleep 1","timeout_secs":3600})))
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn stopped_tracker_does_not_turn_a_legacy_exit_into_completion() {
+    let id = Uuid::new_v4();
+    let job = Uuid::new_v4();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = [0u8; 4096];
+        let count = socket.read(&mut request).await.unwrap();
+        assert!(
+            String::from_utf8_lossy(&request[..count])
+                .starts_with(&format!("GET /api/v1/workspaces/{id}/runs/{job} "))
+        );
+        let body = json!({
+            "id":job,"workspace_id":id,"status":"running","exit_code":0,
+            "tracking_state":"stopped","disposition":"indeterminate"
+        })
+        .to_string();
+        socket
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+    });
+    let sink = Events {
+        saved: Mutex::new(Some(json!({
+            "tool_call_id":"test-call","workspace_id":id,"job_id":job,
+            "kind":"build","phase":"polling"
+        }))),
+    };
+    let executor = ToolExecutor::new(
+        BuildrClient::new(&format!("http://{address}"), "test-only-key").unwrap(),
+    );
+    let result = executor
+        .execute(
+            &call("build", json!({"cmd":"must never relaunch"})),
+            &context(id),
+            &CancellationToken::new(),
+            &sink,
+        )
+        .await
+        .unwrap();
+    assert!(result.is_error);
+    assert_eq!(
+        result.disposition.as_deref(),
+        Some("remote_job_still_running")
+    );
+    assert_eq!(result.remote_job_id, Some(job.to_string()));
+    assert_eq!(result.content["remote_exit_observed"], false);
     server.await.unwrap();
 }

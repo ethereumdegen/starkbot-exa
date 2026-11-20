@@ -85,6 +85,12 @@ struct Command {
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+struct BuildCommand {
+    cmd: String,
+    timeout_secs: Option<u64>,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct Git {
     op: String,
     message: Option<String>,
@@ -346,7 +352,7 @@ impl ToolExecutor {
                 }
                 Permission::Provision
             }
-            "workspace_status" | "preview" | "serve_logs" => {
+            "buildr_limits" | "workspace_status" | "preview" | "serve_logs" => {
                 let _: Empty = parse(call)?;
                 Permission::Read
             }
@@ -401,9 +407,19 @@ impl ToolExecutor {
                 }
                 Permission::Write
             }
-            "bash" | "build" | "test" => {
+            "bash" => {
                 let a: Command = parse(call)?;
                 command(&a.cmd)?;
+                Permission::Shell
+            }
+            "build" | "test" => {
+                let a: BuildCommand = parse(call)?;
+                command(&a.cmd)?;
+                if a.timeout_secs
+                    .is_some_and(|seconds| seconds == 0 || seconds > 86400)
+                {
+                    bail!("timeout_secs must be 1..86400 and within the Buildr plan limit");
+                }
                 Permission::Shell
             }
             "git" => {
@@ -593,6 +609,31 @@ impl ToolExecutor {
         if cancel.is_cancelled() {
             return Ok(cancelled(None));
         }
+        if call.name == "buildr_limits" {
+            let limits = self.client.execution_limits().await?;
+            return self
+                .finish(
+                    call,
+                    context.workspace_id,
+                    ToolResult::success(limits),
+                    sink,
+                )
+                .await;
+        }
+        if matches!(call.name.as_str(), "build" | "test") {
+            let limits = self.client.execution_limits().await?;
+            if call.arguments["timeout_secs"]
+                .as_u64()
+                .is_some_and(|seconds| {
+                    seconds
+                        > limits["entitlement"]["build_timeout_secs"]
+                            .as_u64()
+                            .unwrap_or(0)
+                })
+            {
+                bail!("requested timeout_secs exceeds the authenticated Buildr plan limit");
+            }
+        }
         if call.name == "workspace_create" {
             if context.workspace_id.is_some() {
                 bail!("session already has a workspace");
@@ -737,21 +778,21 @@ impl ToolExecutor {
                     .await?
             }
             "build" | "test" => {
-                let a: Command = parse(call)?;
+                let a: BuildCommand = parse(call)?;
                 let dir = self.repo_dir(id, &context.repo).await?;
                 self.dispatching(call, Some(id), cancel, sink).await?;
+                let mut request = json!({"cmd":a.cmd,"repo":dir,"wait_secs":0});
+                if let Some(seconds) = a.timeout_secs {
+                    request["timeout_secs"] = seconds.into();
+                }
                 let run = self
                     .client
-                    .request(
-                        "POST",
-                        &format!("{base}/{}", call.name),
-                        Some(&json!({"cmd":a.cmd,"repo":dir,"wait_secs":0})),
-                    )
+                    .request("POST", &format!("{base}/{}", call.name), Some(&request))
                     .await?;
                 let job: Uuid = serde_json::from_value(run["id"].clone()).map_err(|_| {
                     IndeterminateError("detached command launched but id was invalid".into())
                 })?;
-                sink.checkpoint(json!({"tool_call_id":call.id,"workspace_id":id,"job_id":job,"kind":call.name,"phase":"polling"})).await.map_err(|e| IndeterminateError(format!("job {job} launched but checkpoint failed: {e}")))?;
+                sink.checkpoint(json!({"tool_call_id":call.id,"workspace_id":id,"job_id":job,"kind":call.name,"deadline_at":run["deadline_at"],"phase":"polling"})).await.map_err(|e| IndeterminateError(format!("job {job} launched but checkpoint failed: {e}")))?;
                 sink.emit(
                     "remote_job",
                     json!({"workspace_id":id,"job_id":job,"kind":call.name}),
@@ -951,7 +992,7 @@ impl ToolExecutor {
         cancel: &CancellationToken,
         sink: &dyn RemoteEvents,
     ) -> Result<ToolResult> {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(30 * 60);
+        let mut deadline = tokio::time::Instant::now() + Duration::from_secs(86400 + 120);
         loop {
             if tokio::time::Instant::now() >= deadline {
                 return Err(IndeterminateError(format!("job {job} is still pending after the observation deadline; resume its stored job checkpoint, do not relaunch")).into());
@@ -963,17 +1004,23 @@ impl ToolExecutor {
             let request = self.client.request("GET", &route, None);
             let run = tokio::select! { _ = cancel.cancelled() => return Ok(cancelled(Some(job))), run = request => run.map_err(|e| IndeterminateError(format!("job {job} observation failed; resume its stored checkpoint: {e}")))? };
             if run["id"] != json!(job) || run["workspace_id"] != json!(id) {
-                bail!("Buildr run binding mismatch");
+                return Err(IndeterminateError("Buildr run binding mismatch".into()).into());
             }
             let status = run["status"]
                 .as_str()
-                .context("Buildr run status missing")?;
+                .ok_or_else(|| IndeterminateError("Buildr run status missing".into()))?;
+            if run["tracking_state"] == "stopped" {
+                let result = ToolResult {
+                    content: json!({"error":"Buildr cannot safely continue tracking this job. No remote exit is proved; reconcile before further tools.","remote_exit_observed":false,"remote_cancelled":false,"run":bounded_value(run)}),
+                    is_error: true,
+                    remote_job_id: Some(job.to_string()),
+                    disposition: Some("remote_job_still_running".into()),
+                };
+                return self.finish(call, Some(id), result, sink).await;
+            }
             match status {
                 "succeeded" | "failed" | "cancelled" => {
-                    if run["exit_code"]
-                        .as_i64()
-                        .is_none_or(|code| !(0..=255).contains(&code))
-                    {
+                    if crate::observed_exit_code(&run).is_none() {
                         let result = ToolResult {
                             content: json!({"error":"Buildr stopped observing this job without an observed process exit. The remote process may still be running; reconcile it externally before any further tools.","remote_exit_observed":false,"remote_cancelled":false,"run":bounded_value(run)}),
                             is_error: true,
@@ -990,8 +1037,29 @@ impl ToolExecutor {
                     };
                     return self.finish(call, Some(id), result, sink).await;
                 }
-                "queued" | "running" => {}
-                _ => bail!("unknown Buildr run status: {status}"),
+                "queued" | "running" => {
+                    let remote_deadline = run["deadline_at"]
+                        .as_str()
+                        .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+                        .ok_or_else(|| {
+                            IndeterminateError(format!(
+                                "job {job} omitted its durable deadline; do not relaunch"
+                            ))
+                        })?;
+                    let remaining = remote_deadline
+                        .signed_duration_since(chrono::Utc::now())
+                        .num_seconds()
+                        .max(0) as u64;
+                    deadline = deadline.min(
+                        tokio::time::Instant::now()
+                            + Duration::from_secs(remaining.min(86400) + 120),
+                    );
+                }
+                _ => {
+                    return Err(
+                        IndeterminateError(format!("unknown Buildr run status: {status}")).into(),
+                    );
+                }
             }
             tokio::select! { _ = cancel.cancelled() => return Ok(cancelled(Some(job))), _ = tokio::time::sleep(Duration::from_secs(2)) => {} }
         }
@@ -1084,6 +1152,12 @@ impl ToolExecutor {
         let path = json!({"type":"string","description":"Checkout-relative path; no absolute paths, parent traversal, symlinks, or .git."});
         vec![
             definition(
+                "buildr_limits",
+                "Read authenticated Buildr execution limits and protocol/resource-selection capabilities before provisioning or long builds. Does not provision or wake a workspace; no billing identifiers are exposed.",
+                json!({}),
+                &[],
+            ),
+            definition(
                 "workspace_create",
                 "Provision a remote Buildr workspace for this session repository. Costs compute; binds it durably. Poll workspace_status until ready, then workspace_clone.",
                 json!({"name":string}),
@@ -1151,14 +1225,14 @@ impl ToolExecutor {
             ),
             definition(
                 "build",
-                "Run an arbitrary remote build command detached with durable job checkpoint and polling. Shell permission required. Cancellation stops observing, not the remote job.",
-                json!({"cmd":string}),
+                "Run a remote build with durable deadline and restart-resilient tracking. Read buildr_limits first; optional timeout_secs must fit the account plan. Shell permission required. Cancellation stops observing, not the remote job.",
+                json!({"cmd":string,"timeout_secs":{"type":"integer","minimum":1,"maximum":86400}}),
                 &["cmd"],
             ),
             definition(
                 "test",
-                "Run arbitrary remote test command detached with durable job checkpoint and real exit code. Shell permission required. Cancellation does not kill the remote job.",
-                json!({"cmd":string}),
+                "Run remote tests with a durable deadline and observed exit. Read buildr_limits first; optional timeout_secs must fit the account plan. Shell permission required. Cancellation does not kill the remote job.",
+                json!({"cmd":string,"timeout_secs":{"type":"integer","minimum":1,"maximum":86400}}),
                 &["cmd"],
             ),
             definition(

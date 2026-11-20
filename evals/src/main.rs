@@ -53,8 +53,11 @@ enum Command {
         allow_paid: bool,
         #[arg(long)]
         output: PathBuf,
-        #[arg(long,default_value_t=900,value_parser=clap::value_parser!(u64).range(30..=3600))]
+        #[arg(long,default_value_t=7200,value_parser=clap::value_parser!(u64).range(30..=90000))]
         timeout: u64,
+        /// Remote execution deadline; defaults to the authenticated Buildr plan maximum.
+        #[arg(long, env="STARKBOT_EVAL_BUILD_TIMEOUT_SECS", value_parser=clap::value_parser!(u64).range(1..=86400))]
+        build_timeout_secs: Option<u64>,
     },
 }
 fn present(name: &str) -> bool {
@@ -142,10 +145,10 @@ async fn doctor() -> Result<()> {
                 json!({"ok":false,"error":"whoami failed; check PAT validity, service URL and read scope"})
             }
         };
-        plan = match client.plan().await {
+        plan = match client.execution_limits().await {
             Ok(value) => json!({"ok":true,"plan":value}),
             Err(_) => {
-                json!({"ok":false,"error":"plan lookup failed; check account entitlement and PAT"})
+                json!({"ok":false,"error":"authenticated execution limits unavailable; check PAT and deploy the upgraded Buildr API"})
             }
         };
     }
@@ -384,7 +387,13 @@ async fn run(
     }
     Ok(())
 }
-async fn acceptance(live: bool, allow_paid: bool, output: PathBuf, timeout: u64) -> Result<()> {
+async fn acceptance(
+    live: bool,
+    allow_paid: bool,
+    output: PathBuf,
+    timeout: u64,
+    build_timeout_secs: Option<u64>,
+) -> Result<()> {
     if !live || !allow_paid {
         bail!(
             "acceptance requires BOTH --live and --allow-paid; it provisions real billed compute and clones/builds only STARKBOT_EVAL_REPO"
@@ -394,7 +403,19 @@ async fn acceptance(live: bool, allow_paid: bool, output: PathBuf, timeout: u64)
     let command = required("STARKBOT_EVAL_BUILD_COMMAND")?;
     let client = BuildrClient::new(&base(), &required("BUILDR_API_KEY")?)?;
     client.whoami().await?;
-    client.plan().await?;
+    let limits = client.execution_limits().await?;
+    let plan_timeout = limits["entitlement"]["build_timeout_secs"]
+        .as_u64()
+        .context("Buildr omitted authenticated build limit")?;
+    let selected_timeout = build_timeout_secs.unwrap_or(plan_timeout);
+    if selected_timeout == 0 || selected_timeout > plan_timeout {
+        bail!("build_timeout_secs must fit the authenticated Buildr plan limit");
+    }
+    if timeout <= selected_timeout + 60 {
+        bail!(
+            "observation timeout must exceed the selected remote deadline by at least 60 seconds"
+        );
+    }
     private_directory(&output)?;
     write_json(
         output.join("acceptance.json"),
@@ -450,16 +471,23 @@ async fn acceptance(live: bool, allow_paid: bool, output: PathBuf, timeout: u64)
         .request(
             "POST",
             &format!("/api/v1/workspaces/{id}/build"),
-            Some(&json!({"repo":repo,"cmd":command,"wait_secs":1})),
+            Some(&json!({"repo":repo,"cmd":command,"wait_secs":0,"timeout_secs":selected_timeout})),
         )
         .await?;
     write_json(output.join("build.json"), &build)?;
     loop {
-        if let Some(code) = build.get("exit_code").and_then(Value::as_i64) {
+        if let Some(code) = starkbot_buildr::observed_exit_code(&build) {
             if code != 0 {
                 bail!("real remote build failed with exit code {code}");
             }
             break;
+        }
+        if build["tracking_state"] == "stopped"
+            || matches!(build["status"].as_str(), Some("succeeded" | "failed"))
+        {
+            bail!(
+                "Buildr has no verified remote exit for this job; inspect the retained IDs, do not relaunch"
+            );
         }
         if started.elapsed() > Duration::from_secs(timeout) {
             bail!(
@@ -467,8 +495,7 @@ async fn acceptance(live: bool, allow_paid: bool, output: PathBuf, timeout: u64)
             );
         }
         let run_id = build
-            .get("run_id")
-            .or_else(|| build.get("id"))
+            .get("id")
             .and_then(Value::as_str)
             .context(
                 "Buildr build has no exit code or resumable run ID; outcome unknown, not verified",
@@ -506,7 +533,8 @@ async fn main() {
             allow_paid,
             output,
             timeout,
-        } => acceptance(live, allow_paid, output, timeout).await,
+            build_timeout_secs,
+        } => acceptance(live, allow_paid, output, timeout, build_timeout_secs).await,
     };
     if let Err(error) = result {
         eprintln!("{error:#}");

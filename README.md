@@ -17,6 +17,7 @@ This is not a wire-compatible replacement for OMP RPC or the existing `omp-deskt
 
 - Rust 1.91.0 (pinned), Postgres, and an authorized GitHub repository.
 - A Buildr write-scoped `bsk_` PAT and sufficient workspace/compute allowance. Connect the GitHub App for private repositories.
+- Deploy Buildr's durable-run API upgrade (database migrations, API and codeworker) before this client. `billing/plan.execution` must advertise asynchronous builds, per-run deadlines and restart tracking; older deployments are rejected before paid build dispatch.
 - At least one provider key and a model ID your account supports.
 - For remote file tools: Buildr's checkout must have `/usr/bin/python3`. The helper runs with a clean environment, absolute executables, and Python `-I -S`; repository modules must not execute just because the agent reads a file.
 - Desktop builds need Tauri 2 platform prerequisites. The native client is excluded from the server workspace/build.
@@ -93,9 +94,10 @@ Enter the deployed HTTPS server origin and a control key. The native bridge allo
 - File tools refuse parent traversal, `.git` paths, symlinks and oversized files. `grep` is literal. Approved shell is deliberately broader than these file-tool restrictions.
 - Existing repository clones are reused without invoking Buildr's destructive re-clone behavior. New clones receive a fresh directory name.
 - `workspace_status` waits for queued/provisioning workspaces with bounded, cancellable HTTP polling, rather than spending model turns repeatedly asking whether provisioning finished. It never creates or wakes another machine.
+- `buildr_limits` reads authenticated effective timeouts and resource-selection capabilities without creating or waking a workspace. Build/test accept optional `timeout_secs` within that account's limit; `bash` stays synchronous and bounded. Long commands use build/test.
 - Build/test calls save their remote job ID and poll it; a controller restart resumes observation of that ID rather than launching a second command.
 - `cancel` stops new agent work and provider streaming. Buildr currently has no general command-kill API: a remote job may continue. Its identity and unknown/still-running disposition remain visible, and unsafe new work/release is blocked.
-- `reconcile` performs read-only Buildr observations of known jobs. HTTP 200 means the check ran, **not** that the job stopped. Only a terminal job with an observed exit code `0..255` clears process uncertainty. It never relaunches or automatically queues work. After successful reconciliation, steer an `awaiting_input` run to resume it, or send a new message after a cancelled run.
+- `reconcile` performs read-only Buildr observations of known jobs. HTTP 200 means the check ran, **not** that the job stopped. Only a terminal job with explicit `disposition: "process_exited"` and an observed exit code `0..255` clears process uncertainty. A stopped/indeterminate tracker never clears it, even with a legacy numeric exit. Reconciliation never relaunches or queues work; steer an `awaiting_input` run after successful reconciliation.
 - A Buildr timeout (`exit_code = -1`) is not evidence of process termination. Unknown-ID transport outcomes cannot be automatically reconciled: inspect them through Buildr and retain the blocked session rather than guessing/replaying or editing its database records blindly. General resolution of those cases needs a stronger upstream idempotency/process-control contract.
 - Never use hibernation/deletion as a substitute for saving work or stopping a job. Buildr's hibernate implementation does not by itself prove upstream process/billing cessation.
 
@@ -115,7 +117,7 @@ The database is the source of truth; do not attach a disk or put sessions in eph
 
 The 512 MiB tier is a starting target, not a capacity guarantee. Concurrency is one durable root run with at most two model tasks globally, bounded context/output and paginated API history. Real app capacity must be measured. The local fixture workload produced a single observed controller RSS sample of about 14.2 MiB; this is **not** a peak measurement or a Linux/Render guarantee.
 
-Buildr currently exposes no CPU/RAM/GPU selector and clamps builds/tests to at most ten minutes. Longer/heavier builds require proving actual capacity and, where necessary, extending Buildr—not silently executing on Render.
+Buildr's upgraded contract exposes effective account limits through `billing/plan`. Free defaults remain unchanged; premium builds default to one hour, bounded by finite deployment policy. This client does not expose CPU/RAM/GPU/storage selectors, and longer deadlines are not a capacity guarantee. Prove representative builds on the real account; never silently execute them on Render.
 
 ### Local container build on ARM
 
@@ -169,7 +171,7 @@ Reports contain actual observed results and potentially private source/tool trac
 
 ### Explicit paid provision/build acceptance
 
-Set `STARKBOT_EVAL_BUILD_COMMAND` to the real representative build, then:
+Set `STARKBOT_EVAL_BUILD_COMMAND` to the real representative build. Optionally set `STARKBOT_EVAL_BUILD_TIMEOUT_SECS` to request a remote deadline within the account limit. The acceptance command defaults to a two-hour observation budget; `--timeout` must exceed the selected remote deadline by more than sixty seconds and also cover provisioning/cloning. Then:
 
 ```sh
 cargo run --locked -p starkbot-evals -- acceptance --live --allow-paid \
