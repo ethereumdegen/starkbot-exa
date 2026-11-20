@@ -1,0 +1,101 @@
+name: ci
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      live:
+        description: Authorize thirty real paid model attempts in preallocated dedicated test workspaces (never provisioning)
+        type: boolean
+        default: false
+        required: true
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: starkbot
+          POSTGRES_PASSWORD: ci-local-only
+          POSTGRES_DB: starkbot_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U starkbot -d starkbot_ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      DATABASE_URL: postgres://starkbot:ci-local-only@localhost:5432/starkbot_ci
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.91.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Migrate isolated CI database
+        run: cargo run --locked -p starkbot-backend --bin migrate
+      - name: Deterministic offline tests (no provider or Buildr credentials)
+        run: cargo test --locked --workspace --all-targets
+      - name: PostgreSQL consumer contracts (auth, ownership, SSE, approvals and fencing)
+        run: cargo test --locked -p starkbot-backend -- --include-ignored
+      - name: Release build
+        run: cargo build --locked --release --workspace
+      - name: Build the Render Linux image
+        run: docker build --platform linux/amd64 --tag starkbot-exa:ci .
+      - name: Smoke the nonroot image with small-instance limits
+        run: |
+          docker run --detach --name starkbot-image-smoke --memory 512m --cpus 0.5 \
+            --publish 127.0.0.1:18080:8080 starkbot-exa:ci
+          trap 'docker rm --force starkbot-image-smoke' EXIT
+          curl --fail --silent --show-error --retry 12 --retry-connrefused --retry-delay 1 \
+            http://127.0.0.1:18080/health/live | jq --exit-status '.status == "ok"'
+          test "$(docker exec starkbot-image-smoke id -u)" != 0
+  live:
+    if: github.event_name == 'workflow_dispatch' && inputs.live == true
+    needs: offline
+    runs-on: ubuntu-latest
+    # Configure this environment with required reviewers and private secrets.
+    environment: live-evals
+    timeout-minutes: 360
+    env:
+      STARKBOT_URL: ${{ secrets.STARKBOT_URL }}
+      STARKBOT_API_KEY: ${{ secrets.STARKBOT_API_KEY }}
+      BUILDR_API_KEY: ${{ secrets.BUILDR_API_KEY }}
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      STARKBOT_EVAL_REPO: ${{ vars.STARKBOT_EVAL_REPO }}
+      STARKBOT_EVAL_PROVIDER: ${{ vars.STARKBOT_EVAL_PROVIDER }}
+      STARKBOT_EVAL_MODEL: ${{ vars.STARKBOT_EVAL_MODEL }}
+      STARKBOT_EVAL_POLICY: write-shell
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.91.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Read-only prerequisite checks
+        run: cargo run --locked -p starkbot-evals -- doctor
+        env:
+          STARKBOT_EVAL_ALLOCATIONS: ${{ runner.temp }}/allocations.json
+      - name: Materialize explicitly owned workspace allocations
+        env:
+          ALLOCATIONS_JSON: ${{ secrets.STARKBOT_EVAL_ALLOCATIONS_JSON }}
+        run: |
+          test -n "$ALLOCATIONS_JSON"
+          umask 077
+          printf '%s' "$ALLOCATIONS_JSON" > "$RUNNER_TEMP/allocations.json"
+      - name: Explicit real suite (no provisioning or automatic retries)
+        run: cargo run --locked --release -p starkbot-evals -- run --live --allocations "$RUNNER_TEMP/allocations.json" --output "$RUNNER_TEMP/live-results"
+      - name: Retain private evaluation evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: live-spice-evidence
+          path: ${{ runner.temp }}/live-results
+          if-no-files-found: error
+          retention-days: 7

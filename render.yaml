@@ -1,0 +1,47 @@
+# Applying this blueprint provisions paid infrastructure; never applied by CI.
+# Create the first admin key once via Render Shell:
+#   /usr/local/bin/admin-key create --name owner --scope admin
+# Save its one-time output securely; no API key is baked into this blueprint.
+services:
+  - type: web
+    name: starkbot-exa
+    runtime: docker
+    plan: 0.5c-512mb
+    region: oregon
+    numInstances: 1
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    dockerCommand: /usr/local/bin/web
+    preDeployCommand: /usr/local/bin/migrate
+    healthCheckPath: /health/live
+    autoDeployTrigger: "off"
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: starkbot-exa-db
+          property: connectionString
+      - key: HOST
+        value: 0.0.0.0
+      - key: RUST_LOG
+        value: info
+      - key: BUILDR_BASE_URL
+        value: https://buildr.space
+      - key: BUILDR_API_KEY
+        sync: false
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: ANTHROPIC_API_KEY
+        sync: false
+      - key: OPENAI_BASE_URL
+        value: https://api.openai.com/v1
+      - key: ANTHROPIC_BASE_URL
+        value: https://api.anthropic.com/v1
+
+databases:
+  - name: starkbot-exa-db
+    plan: 0.1c-256mb
+    region: oregon
+    databaseName: starkbot_exa
+    user: starkbot
+    postgresMajorVersion: "17"
+    ipAllowList: []

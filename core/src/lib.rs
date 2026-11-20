@@ -1,0 +1,224 @@
+//! Pure shared wire types. No filesystem, network, database, or async runtime.
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RunStatus {
+    Queued,
+    Running,
+    AwaitingInput,
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+impl RunStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::AwaitingInput => "awaiting_input",
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+    pub fn terminal(&self) -> bool {
+        matches!(self, Self::Succeeded | Self::Failed | Self::Cancelled)
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct Policy {
+    pub allow_provision: bool,
+    pub allow_write: bool,
+    pub allow_shell: bool,
+    pub allow_publish: bool,
+    pub allow_public_preview: bool,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Permission {
+    Read,
+    Provision,
+    Write,
+    Shell,
+    Publish,
+    PublicPreview,
+}
+impl Policy {
+    pub fn allows(&self, permission: &Permission) -> bool {
+        match permission {
+            Permission::Read => true,
+            Permission::Provision => self.allow_provision,
+            Permission::Write => self.allow_write,
+            Permission::Shell => self.allow_shell,
+            Permission::Publish => self.allow_publish,
+            Permission::PublicPreview => self.allow_public_preview,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CreateSession {
+    pub repo: String,
+    pub provider: String,
+    pub model: String,
+    #[serde(default)]
+    pub workspace_id: Option<Uuid>,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub policy: Policy,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Session {
+    pub id: Uuid,
+    pub repo: String,
+    pub provider: String,
+    pub model: String,
+    pub workspace_id: Option<Uuid>,
+    pub branch: Option<String>,
+    pub policy: Policy,
+    pub created_at: DateTime<Utc>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Input {
+    pub message: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Accepted {
+    pub session_id: Uuid,
+    pub run_id: Uuid,
+}
+#[derive(Debug, Clone, Default, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Usage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub cache_read_tokens: u64,
+    #[serde(default)]
+    pub cache_write_tokens: u64,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Run {
+    pub id: Uuid,
+    pub session_id: Uuid,
+    pub status: RunStatus,
+    pub final_text: String,
+    pub error: Option<String>,
+    pub usage: Usage,
+    pub remote_job: Option<Value>,
+    pub created_at: DateTime<Utc>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Event {
+    pub id: i64,
+    pub run_id: Uuid,
+    pub kind: String,
+    pub data: Value,
+    pub created_at: DateTime<Utc>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: Value,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Message {
+    pub role: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub tool_calls: Vec<ToolCall>,
+    #[serde(default)]
+    pub tool_call_id: Option<String>,
+    #[serde(default)]
+    pub is_error: bool,
+    /// Provider-specific reasoning/signatures needed to replay a tool turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_data: Option<Value>,
+}
+impl Message {
+    pub fn text(role: &str, text: impl Into<String>) -> Self {
+        Self {
+            role: role.into(),
+            text: text.into(),
+            tool_calls: vec![],
+            tool_call_id: None,
+            is_error: false,
+            provider_data: None,
+        }
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolDefinition {
+    pub name: String,
+    pub description: String,
+    pub parameters: Value,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolResult {
+    pub content: Value,
+    pub is_error: bool,
+    #[serde(default)]
+    pub remote_job_id: Option<String>,
+    #[serde(default)]
+    pub disposition: Option<String>,
+}
+impl ToolResult {
+    pub fn success(content: Value) -> Self {
+        Self {
+            content,
+            is_error: false,
+            remote_job_id: None,
+            disposition: None,
+        }
+    }
+    pub fn error(message: impl Into<String>) -> Self {
+        Self {
+            content: serde_json::json!({"error":message.into()}),
+            is_error: true,
+            remote_job_id: None,
+            disposition: None,
+        }
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Approval {
+    pub id: Uuid,
+    pub run_id: Uuid,
+    pub tool_call: ToolCall,
+    pub status: String,
+    pub expires_at: DateTime<Utc>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ResolveApproval {
+    pub approved: bool,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct ErrorBody {
+    pub error: ErrorDetail,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct ErrorDetail {
+    pub code: String,
+    pub message: String,
+}
+
+/// Per-execution remote binding. Never contains provider/control-plane credentials.
+#[derive(Debug, Clone)]
+pub struct ToolContext {
+    pub session_id: Uuid,
+    pub run_id: Uuid,
+    pub repo: String,
+    pub workspace_id: Option<Uuid>,
+    pub branch: Option<String>,
+}

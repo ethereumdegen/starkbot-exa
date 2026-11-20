@@ -1,0 +1,9 @@
+/target/
+.env
+.env.*
+!.env.example
+/eval-results/
+/desktop/target/
+/desktop/node_modules/
+/desktop/gen/
+.DS_Store
