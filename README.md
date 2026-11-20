@@ -182,8 +182,8 @@ This creates a real billed workspace and records its identity immediately. It is
 
 ## Verification performed
 
-- 47 agent/provider/tool/CLI/Spice tests passed, including the provisioning-to-ready transition.
-- 11 backend tests passed, including real Postgres auth/isolation, approvals, leases, cancellation, reconciliation, shutdown recovery and complete approval content.
+- Current durable-Buildr client branch: 52 agent/provider/tool/CLI/Spice tests and 12 backend tests passed (11 real-Postgres contracts plus one unit), including explicit no-launch reconciliation and stopped-tracker safety.
+- [Client CI evidence](https://github.com/ethereumdegen/starkbot-exa/actions/runs/44803468769) for `6f39979`: release workspace build, Linux image build and actual nonroot liveness smoke under 512 MiB / 0.5 CPU limits passed. The live paid suite was not run.
 - One native desktop route-boundary test passed; the Tauri package compiled.
 - Actual compiled backend + Postgres + CLI/browser smoke with throwaway **third-party HTTP fixtures**: both provider protocols; genuine failing-before/passing-after Python tests; guarded file writes; approval/denial; Unicode streaming; event replay; secure CLI config; git diff; workspace release; same-job controller restart. Fixtures were not a production fallback and do not prove real model/Buildr acceptance.
 - Browser surface exercised and visually inspected; literal markup did not execute and no credential appeared in browser storage.

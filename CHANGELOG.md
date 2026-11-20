@@ -7,6 +7,8 @@
 - Require explicit process-exit evidence for completion, reconciliation and evaluation-workspace reuse; separately accept positive no-launch evidence without inventing an exit. Stopped trackers and legacy numeric exits remain uncertain.
 - Extend opt-in live acceptance with a selected remote deadline and an independent observation budget. Live provider/capacity acceptance remains unverified.
 
+Verification: [CI on `6f39979`](https://github.com/ethereumdegen/starkbot-exa/actions/runs/44803468769) passed 64 unique workspace/backend tests, release builds and the nonroot Linux image liveness smoke under 512 MiB / 0.5 CPU limits. Eleven backend cases used real Postgres. This does not establish live Buildr/provider capacity or a Render deployment.
+
 ## 0.1.0
 
 - Added a Rust hosted coding agent with OpenAI Responses and Anthropic streaming, paired tools, context compaction, repository instructions, todos and bounded read-only subagents.
