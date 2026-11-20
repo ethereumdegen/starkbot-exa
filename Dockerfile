@@ -19,10 +19,11 @@ RUN cargo build --locked --release --target x86_64-unknown-linux-gnu -p starkbot
 
 FROM --platform=linux/amd64 debian:bookworm-slim AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/* \
-    && groupadd --gid 10001 starkbot && useradd --uid 10001 --gid 10001 --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin starkbot
+    && groupadd --gid 10001 starkbot && useradd --uid 10001 --gid 10001 --create-home --home-dir /home/starkbot --shell /bin/sh starkbot \
+    && install -d -o 10001 -g 10001 -m 0700 /home/starkbot/.ssh
 COPY --from=builder --chown=10001:10001 /src/target/x86_64-unknown-linux-gnu/release/web /src/target/x86_64-unknown-linux-gnu/release/migrate /src/target/x86_64-unknown-linux-gnu/release/admin-key /usr/local/bin/
 USER 10001:10001
 WORKDIR /tmp
-ENV HOST=0.0.0.0 PORT=8080 RUST_LOG=info
+ENV HOME=/home/starkbot HOST=0.0.0.0 PORT=8080 RUST_LOG=info
 EXPOSE 8080
 CMD ["/usr/local/bin/web"]

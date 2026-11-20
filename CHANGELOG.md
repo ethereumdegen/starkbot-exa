@@ -6,6 +6,7 @@
 - Add optional per-run build/test deadlines and deadline-aware observation beyond the former fixed half-hour window.
 - Require explicit process-exit evidence for completion, reconciliation and evaluation-workspace reuse; separately accept positive no-launch evidence without inventing an exit. Stopped trackers and legacy numeric exits remain uncertain.
 - Extend opt-in live acceptance with a selected remote deadline and an independent observation budget. Live provider/capacity acceptance remains unverified.
+- Provide the nonroot runtime user with a shell, home and private `.ssh` directory required by Render Shell; exercise the configured user shell and directory permissions in the small-instance image smoke.
 
 Verification: [CI on `6f39979`](https://github.com/ethereumdegen/starkbot-exa/actions/runs/44803468769) passed 64 unique workspace/backend tests, release builds and the nonroot Linux image liveness smoke under 512 MiB / 0.5 CPU limits. Eleven backend cases used real Postgres. This does not establish live Buildr/provider capacity or a Render deployment.
 

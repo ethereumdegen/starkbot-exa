@@ -113,6 +113,9 @@ External web search, arbitrary documentation-URL fetching, MCP, OMP's full exten
 4. Use Render Shell to run `/usr/local/bin/admin-key create --name owner --scope admin` once. Save the one-time output securely and connect the clients.
 5. Run `starkbot-evals doctor` locally with the deployment URL and credentials, then perform explicitly authorized live acceptance.
 
+The nonroot runtime user has a login shell, a private home and a mode-0700 `.ssh`
+directory for Render's managed SSH/Shell access. The image does not run an SSH server.
+
 The database is the source of truth; do not attach a disk or put sessions in ephemeral SQLite. Keep database backups enabled and exercise recovery before relying on unattended runs. The service handles SIGTERM and fences stale owners during rolling deployments.
 
 The 512 MiB tier is a starting target, not a capacity guarantee. Concurrency is one durable root run with at most two model tasks globally, bounded context/output and paginated API history. Real app capacity must be measured. The local fixture workload produced a single observed controller RSS sample of about 14.2 MiB; this is **not** a peak measurement or a Linux/Render guarantee.
