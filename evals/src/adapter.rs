@@ -348,7 +348,9 @@ impl HttpAgent {
                 .context(
                     "cannot independently observe remote job completion; allocation quarantined",
                 )?;
-            if starkbot_buildr::observed_exit_code(&state).is_none() {
+            if starkbot_buildr::observed_exit_code(&state).is_none()
+                && !starkbot_buildr::confirmed_not_started(&state)
+            {
                 bail!(
                     "workspace {workspace} quarantined: remote job {job} is not independently known to have finished; no probes, restoration or reuse"
                 );

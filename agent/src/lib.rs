@@ -520,9 +520,12 @@ fn tool_requires_input(result: &ToolResult) -> bool {
     // Unknown future states must not accidentally authorize another mutation.
     match result.disposition.as_deref() {
         None
-        | Some("remote_finished" | "cancelled_before_dispatch" | "cancelled_not_dispatched") => {
-            false
-        }
+        | Some(
+            "remote_finished"
+            | "remote_not_started"
+            | "cancelled_before_dispatch"
+            | "cancelled_not_dispatched",
+        ) => false,
         Some(_) => true,
     }
 }
@@ -1104,6 +1107,17 @@ mod tests {
             messages[1].text = serde_json::to_string(&resolved).unwrap();
             assert!(!has_unresolved_process(&messages));
         }
+    }
+
+    #[test]
+    fn proven_no_launch_allows_continuation_without_claiming_an_exit() {
+        let no_start = ToolResult {
+            content: json!({"exit_code":null,"disposition":"not_started"}),
+            is_error: true,
+            remote_job_id: Some("job_1".into()),
+            disposition: Some("remote_not_started".into()),
+        };
+        assert!(!tool_requires_input(&no_start));
     }
 
     #[test]

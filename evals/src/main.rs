@@ -476,6 +476,11 @@ async fn acceptance(
         .await?;
     write_json(output.join("build.json"), &build)?;
     loop {
+        if starkbot_buildr::confirmed_not_started(&build) {
+            bail!(
+                "Buildr confirmed the remote command never started; no process exit was observed"
+            );
+        }
         if let Some(code) = starkbot_buildr::observed_exit_code(&build) {
             if code != 0 {
                 bail!("real remote build failed with exit code {code}");

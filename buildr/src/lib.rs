@@ -16,7 +16,8 @@
 //! must never replay, `polling` resumes a known `job_id`, `created` resumes binding,
 //! and `completed` returns a persisted `ToolResult`, not proof the remote process
 //! ended. A `remote_job_still_running` result blocks further tools until external
-//! reconciliation; only `remote_finished` proves an observed exit. Every mutating dispatch is
+//! reconciliation; `remote_finished` proves an observed exit and `remote_not_started`
+//! proves the command never launched. Every mutating dispatch is
 //! preceded by a checkpoint. HTTP requests have no redirects/retries/proxies,
 //! a 150-second deadline, and a 1 MiB response cap. No external URL fetch tool is
 //! exposed; approved remote shell may use its own network authority explicitly.
@@ -55,6 +56,14 @@ pub fn observed_exit_code(run: &Value) -> Option<i64> {
     run["exit_code"]
         .as_i64()
         .filter(|code| (0..=255).contains(code))
+}
+
+/// Positive no-launch evidence is safe to resolve, but never invents an exit code.
+pub fn confirmed_not_started(run: &Value) -> bool {
+    run["disposition"] == "not_started"
+        && run["tracking_state"] == "complete"
+        && run["status"] == "failed"
+        && run.get("exit_code").is_some_and(Value::is_null)
 }
 
 #[derive(Clone)]

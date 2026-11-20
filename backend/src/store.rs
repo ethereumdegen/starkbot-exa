@@ -158,13 +158,21 @@ pub fn sanitize_message(message: &Message, config: &Config) -> Message {
 pub fn unresolved_disposition(disposition: Option<&str>) -> bool {
     !matches!(
         disposition,
-        None | Some("remote_finished" | "cancelled_before_dispatch" | "blocked_dependency")
+        None | Some(
+            "remote_finished"
+                | "remote_not_started"
+                | "cancelled_before_dispatch"
+                | "blocked_dependency"
+        )
     )
 }
 pub fn unresolved_result(result: &ToolResult) -> bool {
     unresolved_disposition(result.disposition.as_deref())
         || (result.remote_job_id.is_some()
-            && result.disposition.as_deref() != Some("remote_finished"))
+            && !matches!(
+                result.disposition.as_deref(),
+                Some("remote_finished" | "remote_not_started")
+            ))
 }
 /// Queries only indexed session/run journals and returns one boolean, regardless of history size.
 pub async fn has_unresolved(
@@ -173,7 +181,7 @@ pub async fn has_unresolved(
     exclude_run: Option<Uuid>,
     exclude_call: Option<&str>,
 ) -> Result<bool> {
-    Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM tool_invocations i JOIN runs r ON r.id=i.run_id WHERE r.session_id=$1 AND ($2::uuid IS NULL OR i.run_id<>$2 OR i.call_id<>$3) AND (COALESCE(i.result->>'disposition','') NOT IN ('','remote_finished','cancelled_before_dispatch','blocked_dependency') OR COALESCE(i.checkpoint#>>'{result,disposition}','') NOT IN ('','remote_finished','cancelled_before_dispatch','blocked_dependency') OR (i.result->>'remote_job_id' IS NOT NULL AND COALESCE(i.result->>'disposition','')<>'remote_finished') OR (i.checkpoint#>>'{result,remote_job_id}' IS NOT NULL AND COALESCE(i.checkpoint#>>'{result,disposition}','')<>'remote_finished') OR ((i.state='indeterminate' OR (i.state='started' AND i.permission<>'read')) AND NOT (COALESCE(i.checkpoint->>'phase','')='completed' AND COALESCE(jsonb_typeof(i.checkpoint->'result'),'')='object' AND COALESCE(i.checkpoint#>>'{result,disposition}','') IN ('','remote_finished','cancelled_before_dispatch','blocked_dependency')))))")
+    Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM tool_invocations i JOIN runs r ON r.id=i.run_id WHERE r.session_id=$1 AND ($2::uuid IS NULL OR i.run_id<>$2 OR i.call_id<>$3) AND (COALESCE(i.result->>'disposition','') NOT IN ('','remote_finished','remote_not_started','cancelled_before_dispatch','blocked_dependency') OR COALESCE(i.checkpoint#>>'{result,disposition}','') NOT IN ('','remote_finished','remote_not_started','cancelled_before_dispatch','blocked_dependency') OR (i.result->>'remote_job_id' IS NOT NULL AND COALESCE(i.result->>'disposition','') NOT IN ('remote_finished','remote_not_started')) OR (i.checkpoint#>>'{result,remote_job_id}' IS NOT NULL AND COALESCE(i.checkpoint#>>'{result,disposition}','') NOT IN ('remote_finished','remote_not_started')) OR ((i.state='indeterminate' OR (i.state='started' AND i.permission<>'read')) AND NOT (COALESCE(i.checkpoint->>'phase','')='completed' AND COALESCE(jsonb_typeof(i.checkpoint->'result'),'')='object' AND COALESCE(i.checkpoint#>>'{result,disposition}','') IN ('','remote_finished','remote_not_started','cancelled_before_dispatch','blocked_dependency')))))")
         .bind(session_id).bind(exclude_run).bind(exclude_call).fetch_one(connection).await?)
 }
 pub fn digest(value: &Value) -> Result<String> {

@@ -725,6 +725,26 @@ fn only_explicit_observed_terminal_exits_clear_remote_uncertainty() {
 }
 
 #[test]
+fn no_launch_proof_is_distinct_from_exit_and_rejects_inconsistent_rows() {
+    let mut run = json!({"status":"failed","tracking_state":"complete","disposition":"not_started","exit_code":null});
+    assert!(confirmed_not_started(&run));
+    assert_eq!(observed_exit_code(&run), None);
+    for (field, value) in [
+        ("status", json!("running")),
+        ("tracking_state", json!("stopped")),
+        ("disposition", json!("indeterminate")),
+        ("exit_code", json!(0)),
+    ] {
+        let prior = run[field].clone();
+        run[field] = value;
+        assert!(!confirmed_not_started(&run));
+        run[field] = prior;
+    }
+    run.as_object_mut().unwrap().remove("exit_code");
+    assert!(!confirmed_not_started(&run));
+}
+
+#[test]
 fn requested_build_deadlines_cannot_disable_bounds_or_shell_authorization() {
     assert_eq!(
         ToolExecutor::permission(&call(
@@ -750,59 +770,69 @@ fn requested_build_deadlines_cannot_disable_bounds_or_shell_authorization() {
 }
 
 #[tokio::test]
-async fn stopped_tracker_does_not_turn_a_legacy_exit_into_completion() {
-    let id = Uuid::new_v4();
-    let job = Uuid::new_v4();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
-        let (mut socket, _) = listener.accept().await.unwrap();
-        let mut request = [0u8; 4096];
-        let count = socket.read(&mut request).await.unwrap();
-        assert!(
-            String::from_utf8_lossy(&request[..count])
-                .starts_with(&format!("GET /api/v1/workspaces/{id}/runs/{job} "))
-        );
-        let body = json!({
-            "id":job,"workspace_id":id,"status":"running","exit_code":0,
-            "tracking_state":"stopped","disposition":"indeterminate"
-        })
-        .to_string();
-        socket
-            .write_all(
-                format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
+async fn recovery_distinguishes_stopped_tracking_from_proven_no_launch() {
+    for no_start in [false, true] {
+        let id = Uuid::new_v4();
+        let job = Uuid::new_v4();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 4096];
+            let count = socket.read(&mut request).await.unwrap();
+            assert!(
+                String::from_utf8_lossy(&request[..count])
+                    .starts_with(&format!("GET /api/v1/workspaces/{id}/runs/{job} "))
+            );
+            let body = if no_start {
+            json!({"id":job,"workspace_id":id,"status":"failed","exit_code":null,"tracking_state":"complete","disposition":"not_started"})
+        } else {
+            json!({"id":job,"workspace_id":id,"status":"running","exit_code":0,"tracking_state":"stopped","disposition":"indeterminate"})
+        }.to_string();
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
                 )
-                .as_bytes(),
+                .await
+                .unwrap();
+        });
+        let sink = Events {
+            saved: Mutex::new(Some(json!({
+                "tool_call_id":"test-call","workspace_id":id,"job_id":job,
+                "kind":"build","phase":"polling"
+            }))),
+        };
+        let executor = ToolExecutor::new(
+            BuildrClient::new(&format!("http://{address}"), "test-only-key").unwrap(),
+        );
+        let result = executor
+            .execute(
+                &call("build", json!({"cmd":"must never relaunch"})),
+                &context(id),
+                &CancellationToken::new(),
+                &sink,
             )
             .await
             .unwrap();
-    });
-    let sink = Events {
-        saved: Mutex::new(Some(json!({
-            "tool_call_id":"test-call","workspace_id":id,"job_id":job,
-            "kind":"build","phase":"polling"
-        }))),
-    };
-    let executor = ToolExecutor::new(
-        BuildrClient::new(&format!("http://{address}"), "test-only-key").unwrap(),
-    );
-    let result = executor
-        .execute(
-            &call("build", json!({"cmd":"must never relaunch"})),
-            &context(id),
-            &CancellationToken::new(),
-            &sink,
-        )
-        .await
-        .unwrap();
-    assert!(result.is_error);
-    assert_eq!(
-        result.disposition.as_deref(),
-        Some("remote_job_still_running")
-    );
-    assert_eq!(result.remote_job_id, Some(job.to_string()));
-    assert_eq!(result.content["remote_exit_observed"], false);
-    server.await.unwrap();
+        assert!(result.is_error);
+        assert_eq!(
+            result.disposition.as_deref(),
+            Some(if no_start {
+                "remote_not_started"
+            } else {
+                "remote_job_still_running"
+            })
+        );
+        assert_eq!(result.remote_job_id, Some(job.to_string()));
+        if no_start {
+            assert_eq!(result.content["exit_code"], Value::Null);
+        } else {
+            assert_eq!(result.content["remote_exit_observed"], false);
+        }
+        server.await.unwrap();
+    }
 }

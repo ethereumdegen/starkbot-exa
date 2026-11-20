@@ -884,6 +884,16 @@ async fn postgres_expired_approval_records_denial_and_changed_binding_is_rejecte
 #[tokio::test]
 #[ignore = "requires real Postgres with CREATE SCHEMA privileges"]
 async fn postgres_reconciliation_requires_real_terminal_exit_before_release() {
+    reconciliation_case(false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires real Postgres with CREATE SCHEMA privileges"]
+async fn postgres_proven_no_launch_clears_fence_without_fabricating_exit() {
+    reconciliation_case(true).await;
+}
+
+async fn reconciliation_case(no_start: bool) {
     use axum::{Json, routing::get};
     use std::sync::{
         Arc,
@@ -900,7 +910,7 @@ async fn postgres_reconciliation_requires_real_terminal_exit_before_release() {
         .route("/api/v1/whoami",get(move||async move{Json(json!({"sub":remote_owner}))}))
         .route(&format!("/api/v1/workspaces/{workspace}"),get(move||async move{Json(json!({"id":workspace,"user_id":remote_owner,"status":"ready","repo_full_name":"test/app"}))}))
         .route(&format!("/api/v1/workspaces/{workspace}/repos"),get(||async{Json(json!([{"repo_full_name":"test/app","dir":"repo"}]))}))
-        .route(&format!("/api/v1/workspaces/{workspace}/runs/{job}"),get(move||{let observed=observed.clone();async move{let code=observed.load(Ordering::SeqCst);Json(json!({"id":job,"workspace_id":workspace,"status":if code==0{"succeeded"}else{"failed"},"exit_code":code,"disposition":if code==0{"process_exited"}else{"indeterminate"},"tracking_state":if code==0{"finished"}else{"stopped"},"stdout":"independent observed output"}))}}));
+        .route(&format!("/api/v1/workspaces/{workspace}/runs/{job}"),get(move||{let observed=observed.clone();async move{let code=observed.load(Ordering::SeqCst);Json(json!({"id":job,"workspace_id":workspace,"status":if code==0{"succeeded"}else{"failed"},"exit_code":if code==256{None}else{Some(code)},"disposition":if code==0{"process_exited"}else if code==256{"not_started"}else{"indeterminate"},"tracking_state":if code==0||code==256{"complete"}else{"stopped"},"stdout":"independent observed output"}))}}));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -990,7 +1000,12 @@ async fn postgres_reconciliation_requires_real_terminal_exit_before_release() {
         StatusCode::CONFLICT,
         "failed exit -1 does not prove termination"
     );
-    exit.store(0, Ordering::SeqCst);
+    exit.store(if no_start { 256 } else { 0 }, Ordering::SeqCst);
+    let resolved_disposition = if no_start {
+        "remote_not_started"
+    } else {
+        "remote_finished"
+    };
     let (status, result) = f.request("POST", &reconcile, Some(&f.key), None).await;
     assert_eq!(status, StatusCode::OK, "{result}");
     assert_eq!(
@@ -999,7 +1014,7 @@ async fn postgres_reconciliation_requires_real_terminal_exit_before_release() {
     );
     assert_eq!(
         result["remote_job"]["result"]["disposition"],
-        "remote_finished"
+        resolved_disposition
     );
     let original: Value = sqlx::query_scalar(
         "SELECT message FROM messages WHERE run_id=$1 AND message->>'tool_call_id'=$2",
@@ -1027,7 +1042,11 @@ async fn postgres_reconciliation_requires_real_terminal_exit_before_release() {
         .find(|m| m.tool_call_id.as_deref() == Some(call.id.as_str()))
         .unwrap();
     let active: starkbot_core::ToolResult = serde_json::from_str(&active.text).unwrap();
-    assert_eq!(active.disposition.as_deref(), Some("remote_finished"));
+    assert_eq!(active.disposition.as_deref(), Some(resolved_disposition));
+    assert_eq!(
+        active.content["exit_code"],
+        if no_start { Value::Null } else { json!(0) }
+    );
     assert_eq!(
         f.request("POST", &release, Some(&f.key), None).await.0,
         StatusCode::OK

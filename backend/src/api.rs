@@ -702,7 +702,7 @@ pub async fn docs() -> Html<&'static str> {
 </tbody></table>
 <h2>Approval and recovery semantics</h2><p>One active root run globally and one active run per session. A session awaiting approval rejects another user message. Resolve the exact action to resume that same run. Approvals bind the full arguments, repository, branch and workspace and expire after 30 minutes; denial or expiry records a real error result without dispatching. Shell policy is broad: it authorizes arbitrary code and network access inside the remote workspace. It never authorizes execution on the control plane.</p>
 <p>Known detached job IDs are checkpointed immediately and recovered by polling, never relaunching. A paused known-job observation or resolved dependency can be resumed by steering the same run when no approval remains pending. An unknown mutating outcome cannot be replayed. Cancelling or failing a run pairs unfinished assistant calls with truthful interrupted results; old side effects are never silently adopted into another journal. A remote job may still run after local cancellation. Unresolved effects block new input, new tools and workspace release even when the root run is terminal.</p>
-<p>Use <code>POST /runs/{id}/reconcile</code> on a paused or terminal run to independently inspect saved known jobs. Only a verified terminal remote state with explicit <code>disposition: process_exited</code> and an observed exit code from 0 through 255 clears process uncertainty. A stopped/indeterminate tracker, legacy numeric exit, missing exit or unknown-ID mutation remains blocked. Reconciliation preserves original transcript evidence and never requeues; steer the same awaiting-input run after successful reconciliation. Unknown-ID operations require real external investigation.</p>
+<p>Use <code>POST /runs/{id}/reconcile</code> on a paused or terminal run to independently inspect saved known jobs. An explicit <code>disposition: process_exited</code> with a terminal state and exit code from 0 through 255 proves completion. A failed/complete <code>not_started</code> state with null exit code proves no command launched, without inventing an exit. Either clears process uncertainty. A stopped/indeterminate tracker, legacy numeric exit or unknown-ID mutation remains blocked. Reconciliation preserves original transcript evidence and never requeues; steer the same awaiting-input run after successful reconciliation. Unknown-ID operations require real external investigation.</p>
 <p>Workspace ownership and repository identity are verified remotely before binding; database bindings are exclusive. Releasing a workspace requires all runs terminal and no unresolved remote effects, then clears only the local binding with an audit record. It neither deletes nor alters the remote machine or repository.</p>
 <h2>Replay and bounds</h2><p>SSE <code>data</code> is a complete Event object; <code>id</code> is its durable numeric cursor. Reconnect with <code>Last-Event-ID</code> or <code>?after=</code>, and deduplicate by ID. Streams stop after replaying terminal or awaiting-input state; disconnecting does not cancel a run. List routes return arrays with <code>?limit=100&amp;after=</code> UUID cursors. Messages use numeric cursors and return <code>X-Next-Cursor</code>; traces use event IDs with maximum limit 1000. Provider text is batched, secrets are redacted, events are output-bounded, and full durable messages are stored separately from compacted model context.</p>
 <h2>Configuration and readiness</h2><p><code>web</code> binds <code>HOST</code> (default 0.0.0.0) and <code>PORT</code> (8080). Apply <code>migrate</code> first. Configure <code>DATABASE_URL</code>, <code>BUILDR_API_KEY</code>, and at least one of <code>OPENAI_API_KEY</code> / <code>ANTHROPIC_API_KEY</code>. Optional origins are <code>BUILDR_BASE_URL</code>, <code>OPENAI_BASE_URL</code>, and <code>ANTHROPIC_BASE_URL</code>. Missing dependencies produce 503, not fake persistence or local tool fallbacks. <code>/health/live</code> needs no credentials. <code>/health/ready</code> verifies configuration and database/schema availability; it explicitly does not certify upstream authentication, billing, quota or real build capacity.</p>
@@ -785,7 +785,7 @@ pub async fn reconcile(
         ));
     }
     let session = owned_session(&state, &principal.owner, run.session_id).await?;
-    let rows=sqlx::query("SELECT call_id,checkpoint,result FROM tool_invocations WHERE run_id=$1 AND (state IN ('started','indeterminate') OR COALESCE(result->>'disposition','') NOT IN ('','remote_finished','cancelled_before_dispatch','blocked_dependency')) AND (checkpoint->>'job_id' IS NOT NULL OR checkpoint#>>'{result,remote_job_id}' IS NOT NULL OR result->>'remote_job_id' IS NOT NULL) ORDER BY call_id LIMIT 1024").bind(id).fetch_all(state.pool()?).await?;
+    let rows=sqlx::query("SELECT call_id,checkpoint,result FROM tool_invocations WHERE run_id=$1 AND (state IN ('started','indeterminate') OR COALESCE(result->>'disposition','') NOT IN ('','remote_finished','remote_not_started','cancelled_before_dispatch','blocked_dependency')) AND (checkpoint->>'job_id' IS NOT NULL OR checkpoint#>>'{result,remote_job_id}' IS NOT NULL OR result->>'remote_job_id' IS NOT NULL) ORDER BY call_id LIMIT 1024").bind(id).fetch_all(state.pool()?).await?;
     let mut evidence = Vec::with_capacity(rows.len());
     // All remote checks happen before a transaction is opened. The final commit rechecks binding/state.
     if !rows.is_empty() {
@@ -848,15 +848,23 @@ pub async fn reconcile(
             }
             let status = remote["status"].as_str().unwrap_or("");
             let exit = starkbot_buildr::observed_exit_code(&remote);
-            // Only an explicit process-exited disposition can clear uncertainty.
-            if exit.is_none() {
+            let not_started = starkbot_buildr::confirmed_not_started(&remote);
+            // A proven exit or a proven no-launch outcome can clear uncertainty.
+            if exit.is_none() && !not_started {
                 continue;
             }
             let result = ToolResult {
                 content: store::sanitize(&remote, &state.config),
                 is_error: status != "succeeded" || exit != Some(0),
                 remote_job_id: Some(job.to_string()),
-                disposition: Some("remote_finished".into()),
+                disposition: Some(
+                    if not_started {
+                        "remote_not_started"
+                    } else {
+                        "remote_finished"
+                    }
+                    .into(),
+                ),
             };
             evidence.push((call_id, workspace, job, result));
         }
@@ -919,13 +927,17 @@ pub async fn reconcile(
             context.push(tool);
         }
         // Keep the original full-transcript unknown result; append the later independent observation.
-        let mut notice = Message::text(
-            "system",
+        let observation = if result.disposition.as_deref() == Some("remote_not_started") {
+            format!(
+                "Independent remote reconciliation proved job {job} for call {call_id} never launched. No process exit is claimed; this does not replay the action or restart the run."
+            )
+        } else {
             format!(
                 "Independent remote reconciliation observed job {job} for call {call_id} exit with code {}. The process observation is now terminal; this does not replay the action or restart the run.",
                 result.content["exit_code"]
-            ),
-        );
+            )
+        };
+        let mut notice = Message::text("system", observation);
         notice.provider_data = Some(
             json!({"remote_reconciliation":{"run_id":id,"tool_call_id":call_id,"job_id":job}}),
         );

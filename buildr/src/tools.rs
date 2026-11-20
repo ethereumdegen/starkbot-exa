@@ -1020,6 +1020,15 @@ impl ToolExecutor {
             }
             match status {
                 "succeeded" | "failed" | "cancelled" => {
+                    if crate::confirmed_not_started(&run) {
+                        let result = ToolResult {
+                            is_error: true,
+                            content: bounded_value(run),
+                            remote_job_id: Some(job.to_string()),
+                            disposition: Some("remote_not_started".into()),
+                        };
+                        return self.finish(call, Some(id), result, sink).await;
+                    }
                     if crate::observed_exit_code(&run).is_none() {
                         let result = ToolResult {
                             content: json!({"error":"Buildr stopped observing this job without an observed process exit. The remote process may still be running; reconcile it externally before any further tools.","remote_exit_observed":false,"remote_cancelled":false,"run":bounded_value(run)}),
