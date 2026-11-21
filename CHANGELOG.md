@@ -8,7 +8,7 @@
 - Extend opt-in live acceptance with a selected remote deadline and an independent observation budget. Live provider/capacity acceptance remains unverified.
 - Provide the nonroot runtime user with a shell, home and private `.ssh` directory required by Render Shell; exercise the configured user shell and directory permissions in the small-instance image smoke.
 
-Verification: [CI on `6f39979`](https://github.com/ethereumdegen/starkbot-exa/actions/runs/44803468769) passed 64 unique workspace/backend tests, release builds and the nonroot Linux image liveness smoke under 512 MiB / 0.5 CPU limits. Eleven backend cases used real Postgres. This does not establish live Buildr/provider capacity or a Render deployment.
+Verification: [CI on `3dfa678`](https://github.com/ethereumdegen/starkbot-exa/actions/runs/44839421413) passed deterministic offline tests, real-Postgres consumer contracts, release builds and the nonroot Linux image smoke under 512 MiB / 0.5 CPU limits, including the configured user's shell and private SSH directory. The first Render deployment reached live; credential configuration, owner-key bootstrap and live provider/Buildr acceptance remain incomplete. See README's deployment record.
 
 ## 0.1.0
 
@@ -23,4 +23,4 @@ Verification: 47 agent/tool/CLI/eval tests, 11 real-Postgres/backend tests and o
 
 The `linux/amd64` release image built successfully using a pinned native ARM compiler and GNU x86 cross tools/headers. Actual nonroot runtime smoke passed under 512 MiB / 0.5 CPU limits, including isolated Postgres migrations, control-key creation, configured readiness and authenticated API access. External credential values were inert placeholders with unused loopback endpoints; this did not authenticate either external service.
 
-Real provider/Buildr capacity, Render deployment and native packaging/signing remain unverified; no paid infrastructure was provisioned.
+At initial 0.1.0 verification, real provider/Buildr capacity, Render deployment and native packaging/signing were unverified; no paid infrastructure had been provisioned.

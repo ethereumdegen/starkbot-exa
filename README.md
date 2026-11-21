@@ -105,7 +105,26 @@ External web search, arbitrary documentation-URL fetching, MCP, OMP's full exten
 
 ## Render
 
-`render.yaml` defines one paid `0.5c-512mb` web service and paid managed Postgres. Applying it incurs charges. No infrastructure was provisioned during implementation.
+`render.yaml` defines one paid `0.5c-512mb` web service and paid managed Postgres. Applying it incurs charges.
+
+Production resources were created on 2026-11-20 through Blueprint
+[`exs-dc0dohc9v7es739tohlg`](https://dashboard.render.com/blueprint/exs-dc0dohc9v7es739tohlg):
+[`starkbot-exa-rosl`](https://starkbot-exa-rosl.onrender.com) and Postgres
+`dpg-dc0drju7bikc73f8ckg0-a`. The first deployment of `3dfa678` reached live;
+migrations completed, `/health/live` returned 200 and unauthenticated session
+listing returned 401. Readiness correctly returned 503 for missing
+`BUILDR_API_KEY` and a model-provider key. No authenticated model/build acceptance
+is established by provisioning.
+
+For this existing deployment, configure credentials in its
+[Environment page](https://dashboard.render.com/web/srv-dc0ds267bikc73f8dscg/env)
+and choose **Save and deploy**. Creating another Blueprint is unnecessary;
+`sync: false` variables are not updated by reapproving an existing Blueprint.
+Render SSH rejected this machine's existing identity: register only
+`~/.ssh/id_ed25519.pub` in Account Settings → SSH Public Keys before owner-key
+bootstrap. Never upload the private key.
+
+For a new deployment:
 
 1. Push this directory as your repository root, or configure the appropriate Render root directory.
 2. Apply the Blueprint deliberately; supply `BUILDR_API_KEY` and at least one provider key. Unused provider keys can remain unset.
@@ -113,7 +132,7 @@ External web search, arbitrary documentation-URL fetching, MCP, OMP's full exten
 4. Use Render Shell to run `/usr/local/bin/admin-key create --name owner --scope admin` once. Save the one-time output securely and connect the clients.
 5. Run `starkbot-evals doctor` locally with the deployment URL and credentials, then perform explicitly authorized live acceptance.
 
-The nonroot runtime user has a login shell, a private home and a mode-0700 `.ssh`
+The nonroot runtime user has a login shell, a home and a mode-0700 `.ssh`
 directory for Render's managed SSH/Shell access. The image does not run an SSH server.
 
 The database is the source of truth; do not attach a disk or put sessions in ephemeral SQLite. Keep database backups enabled and exercise recovery before relying on unattended runs. The service handles SIGTERM and fences stale owners during rolling deployments.
