@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Luna defaults, model dropdowns and provider dashboard
+
+- Default new sessions to OpenAI / `gpt-6-luna` without a credential or model-typing prerequisite. Replace freeform UI model identifiers with provider/model dropdowns from one curated backend catalog.
+- Permit selection changes before any run/consumed provider context, while retaining protected-binding checks and immutable started-session context/funding.
+- Add a visible project-admin dashboard with separate OpenAI and Anthropic API-key password forms, connected metadata and preserved Buildr setup. Keep real upstream verification, encryption, write-only responses and role checks.
+- Add the read-only project model catalog to the native transport allowlist; preserve existing data and configuration without another reset.
+
+Verification: 73 workspace tests, 59 real-Postgres/Redis tests, 2 native tests and both UI/Rust builds passed. Real Chrome exercised defaults, saved dropdown changes, password controls and admin/member boundaries. An invalid OpenAI credential was rejected by actual upstream verification and not stored. Genuine provider authentication/inference remains unverified; no paid calls or CI wait were required.
+
 ### Quick-add tasks and sidebar editing
 
 - Replace task-title prompts and automatic editor opening with single-text quick add on Canvas and Kanban. Preserve the full task body, derive a short heading, retain failed drafts and return focus for repeated capture.

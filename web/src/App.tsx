@@ -7,7 +7,7 @@ import { ErrorNotice, Loading, ProjectConnection, ProjectProvider, useAction, us
 import { ChatPage } from './Chat';
 import { AgentPage } from './Agent';
 import { BoardsPage } from './Boards';
-import { SettingsPage } from './Settings';
+import { AdminDashboard, SettingsPage } from './Settings';
 import { ProjectPicker, ProjectWorkspace } from './Projects';
 
 export function App() { return <BrowserRouter><IdentityApp/></BrowserRouter>; }
@@ -53,6 +53,7 @@ function ProjectRoute({me,logout,refresh}:{me:Me;logout:()=>Promise<void>;refres
     <Route path="agent/:sessionId?" element={<AgentPage/>}/>
     <Route path="tasks/:boardId?" element={<BoardsPage/>}/>
     <Route path="chat/:channelId?" element={<ChatPage/>}/>
+    <Route path="admin" element={<AdminDashboard/>}/>
     <Route path="settings/:section?" element={<SettingsPage/>}/>
     <Route path="*" element={<main className="workspace project-picker"><h1>Page not found</h1><Link to={`/projects/${valid.id}/agent`}>Open Agent Chat</Link></main>}/>
   </Routes></Shell></ProjectWorkspace></ProjectProvider>;
@@ -68,6 +69,7 @@ function Shell({me,project,logout,children}:{me:Me;project?:z.infer<typeof proje
     <button className="sidebar-collapse" aria-label={collapsed?'Expand navigation':'Collapse navigation'} aria-expanded={!collapsed} aria-controls="primary-links" onClick={()=>setCollapsed(value=>!value)}><span aria-hidden="true">{collapsed?'»':'«'}</span><span className="primary-label">Collapse</span></button>
     <nav id="primary-links"><Link className="primary-pill project-pill" to="/projects" title={project?.name||'Select a project'} aria-label={project?`${project.name}: select or create a project`:'Select or create a project'}><NavIcon name="project"/><span className="primary-label">{project?.name||'Select project'}</span></Link>
       {([['agent','Agent Chat'],['tasks','Tasks'],['chat','Chat']] as const).map(([area,label])=>root?<NavLink key={area} className={({isActive})=>`primary-pill${isActive?' active':''}`} to={`${root}/${area}`} title={label} aria-label={label}><NavIcon name={area}/><span className="primary-label">{label}</span></NavLink>:<span className="primary-pill disabled" key={area} aria-disabled="true" aria-label={`${label}: select a project first`} title="Select a project first"><NavIcon name={area}/><span className="primary-label">{label}</span></span>)}
+      {root&&project?.role==='admin'&&<NavLink className="primary-pill" to={`${root}/admin`} title="Admin dashboard" aria-label="Admin dashboard"><NavIcon name="settings"/><span className="primary-label">Admin dashboard</span></NavLink>}
     </nav><div className="primary-bottom">{root&&<NavLink className="primary-pill" to={`${root}/settings`} title="Project settings" aria-label="Project settings"><NavIcon name="settings"/><span className="primary-label">Settings</span></NavLink>}
       <span className="primary-account" title={`${me.user.display_name} (${me.user.email})`}>{me.user.display_name}</span>
       {project&&<ProjectConnection/>}

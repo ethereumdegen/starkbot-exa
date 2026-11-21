@@ -33,6 +33,7 @@ pub fn router() -> Router<AppState> {
         )
         .route("/integrations/{id}", delete(revoke_integration))
         .route("/settings", get(settings))
+        .route("/models", get(models))
         .route("/budget", get(get_budget).put(put_budget))
         .route("/policy", get(get_policy).put(put_policy))
         .route("/usage", get(usage))
@@ -45,13 +46,21 @@ pub fn router() -> Router<AppState> {
         create_integration,
         revoke_integration,
         settings,
+        models,
         get_budget,
         put_budget,
         get_policy,
         put_policy,
         usage
     ),
-    components(schemas(ConnectionInput, Budget, Policy))
+    components(schemas(
+        ConnectionInput,
+        Budget,
+        Policy,
+        crate::model_catalog::ModelCatalog,
+        crate::model_catalog::ModelProvider,
+        crate::model_catalog::ModelChoice
+    ))
 )]
 pub struct IntegrationDoc;
 
@@ -294,6 +303,36 @@ async fn provider_metadata(kind: &str, secret: &str) -> ApiResult<Value> {
         ));
     }
     Ok(json!({"origin":origin,"verified_at":Utc::now(),"verification":"authenticated_models_list"}))
+}
+
+/// Curated model choices are available without connections; access depends on the provider account.
+#[utoipa::path(
+    get, path="/api/v2/projects/{project_id}/models",
+    params(("project_id"=Uuid,Path)),
+    responses(
+        (status=200,description="Curated tool-capable models. Configured means an active saved project integration, not model entitlement. Availability is account-dependent.",body=crate::model_catalog::ModelCatalog),
+        (status=403,description="Active project membership required"),
+        (status=503,description="Database unavailable")
+    ),
+    tag="Integrations"
+)]
+async fn models(
+    State(state): State<AppState>,
+    principal: Principal,
+) -> ApiResult<Json<crate::model_catalog::ModelCatalog>> {
+    let mut tx = principal.transaction(&state).await?;
+    let configured = sqlx::query(
+        "SELECT EXISTS(SELECT 1 FROM project_integrations WHERE project_id=$1 AND kind='openai' AND revoked_at IS NULL) AS openai, EXISTS(SELECT 1 FROM project_integrations WHERE project_id=$1 AND kind='anthropic' AND revoked_at IS NULL) AS anthropic",
+    )
+    .bind(principal.project_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let catalog = crate::model_catalog::catalog(
+        configured.try_get("openai")?,
+        configured.try_get("anthropic")?,
+    );
+    tx.commit().await?;
+    Ok(Json(catalog))
 }
 
 /// List active project connections. Credentials and encrypted ciphertext are never returned.

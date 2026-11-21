@@ -123,11 +123,15 @@ pub async fn owned_run(state: &AppState, principal: &Principal, id: Uuid) -> Api
 pub async fn create_session(
     State(state): State<AppState>,
     principal: Principal,
-    Json(input): Json<CreateSession>,
+    Json(mut input): Json<CreateSession>,
 ) -> ApiResult<(StatusCode, Json<Session>)> {
     let principal = principal.refresh(&state).await?;
     principal.control()?;
     validate_inference(input.provider.as_deref(), input.model.as_deref())?;
+    if input.provider.is_none() && input.model.is_none() {
+        input.provider = Some(crate::model_catalog::DEFAULT_PROVIDER.into());
+        input.model = Some(crate::model_catalog::DEFAULT_MODEL.into());
+    }
     let mut tx = principal.transaction(&state).await?;
     let project = sqlx::query("SELECT repo FROM projects WHERE id=$1")
         .bind(principal.project_id)
@@ -381,13 +385,21 @@ pub async fn send(
     )
     .await
     .map_err(|_| ApiError::unavailable("could not serialize input command"))?;
-    let archived: bool = sqlx::query_scalar(
-        "SELECT archived FROM sessions WHERE id=$1 AND project_id=$2 FOR UPDATE",
+    let binding = sqlx::query(
+        "SELECT archived,provider,model FROM sessions WHERE id=$1 AND project_id=$2 FOR UPDATE",
     )
     .bind(id)
     .bind(principal.project_id)
     .fetch_one(&mut *tx)
     .await?;
+    if binding.try_get::<Option<String>, _>("provider")? != session.provider
+        || binding.try_get::<Option<String>, _>("model")? != session.model
+    {
+        return Err(ApiError::conflict(
+            "session provider/model changed before admission; send again with the current selection",
+        ));
+    }
+    let archived: bool = binding.try_get("archived")?;
     let input_digest = store::digest(&json!({"session_id":id,"message":input.message}))
         .map_err(|_| ApiError::bad("invalid input"))?;
     if let Some(command) = input.command_id {
@@ -1249,9 +1261,9 @@ pub async fn update_session(
     if input.provider.is_some() {
         let consumed: bool = sqlx::query_scalar("SELECT COALESCE(context,'[]'::jsonb) <> '[]'::jsonb OR EXISTS(SELECT 1 FROM runs WHERE session_id=$1) FROM sessions WHERE id=$1")
             .bind(id).fetch_one(&mut *tx).await?;
-        if current.provider.is_some() || current.model.is_some() || consumed {
+        if consumed {
             return Err(ApiError::conflict(
-                "provider/model can only be configured once before any run or consumed provider context; create a new session to change them",
+                "provider/model cannot change after any run or consumed provider context; create a new session to change them",
             ));
         }
         validate_session_binding(

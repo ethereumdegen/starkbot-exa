@@ -52,3 +52,12 @@
   .secondary-sidebar .compact-form button{width:100%}
 }
 .primary-icon svg{width:19px;height:19px}
+.model-selection{padding:1rem 1.6rem;border-bottom:1px solid var(--line);background:var(--panel);flex-shrink:0}
+.model-selection .form-row{max-width:640px}
+.model-selection p:last-child{margin-bottom:0}
+.model-selection .muted button{margin-left:.5rem}
+.integration-card{min-width:0;overflow-wrap:anywhere}
+.integration-card fieldset{min-width:0;padding:.8rem;margin-bottom:0}
+.integration-card input{min-width:0}
+.integration-card .badge{display:inline-block}
+@media(max-width:700px){.model-selection{padding:1rem}.integration-grid{grid-template-columns:minmax(0,1fr)}}

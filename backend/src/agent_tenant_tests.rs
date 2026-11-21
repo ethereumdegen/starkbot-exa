@@ -816,18 +816,23 @@ async fn project_drafts_need_no_connections_and_directories_isolate_many_session
     }
     let requested = json!({"allow_provision":true,"allow_write":true,"allow_shell":true,"allow_publish":true,"allow_public_preview":true});
     let mut ids = Vec::new();
-    for project in [projects[0], projects[0], projects[1]] {
+    for (project, input) in [
+        (projects[0], json!({})),
+        (projects[0], json!({"provider":null,"model":null})),
+        (projects[1], json!({})),
+    ] {
         let (status, draft) = f
             .browser(
                 &f.actor,
                 "POST",
                 &format!("/api/v2/projects/{project}/sessions"),
-                Some(json!({})),
+                Some(input),
             )
             .await;
         assert_eq!(status, StatusCode::CREATED, "{draft}");
         assert_eq!(draft["project_id"], json!(project));
-        assert!(draft["provider"].is_null() && draft["model"].is_null());
+        assert_eq!(draft["provider"], "openai");
+        assert_eq!(draft["model"], "gpt-6-luna");
         assert!(draft["workspace_id"].is_null());
         assert_eq!(draft["repo"], "");
         assert_eq!(draft["policy"], requested);
@@ -844,8 +849,12 @@ async fn project_drafts_need_no_connections_and_directories_isolate_many_session
             Some(json!({"message":"hello"})),
         )
         .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{missing_config}");
-    assert!(missing_config.to_string().contains("provider and model"));
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{missing_config}");
+    assert!(
+        missing_config
+            .to_string()
+            .contains("provider integration is missing")
+    );
     let runs: i64 = sqlx::query_scalar("SELECT count(*) FROM runs")
         .fetch_one(&f.pool)
         .await
@@ -961,17 +970,32 @@ async fn project_drafts_need_no_connections_and_directories_isolate_many_session
     assert_eq!(status, StatusCode::CREATED, "{inferred}");
     assert_eq!(inferred["project_id"], json!(f.project_id));
     assert_eq!(inferred["repo"], "test/app");
+    assert_eq!(inferred["provider"], "openai");
+    assert_eq!(inferred["model"], "gpt-6-luna");
+    let (status, explicit_nulls) = f
+        .request(
+            "POST",
+            "/sessions",
+            Some(&f.key),
+            Some(json!({"provider":null,"model":null})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{explicit_nulls}");
+    assert_eq!(explicit_nulls["provider"], "openai");
+    assert_eq!(explicit_nulls["model"], "gpt-6-luna");
     f.cleanup().await;
 }
 
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL TEST_DATABASE_URL with CREATEDB/CREATEROLE"]
-async fn draft_initial_model_configuration_is_validated_and_never_rewrites_provider_context() {
+async fn model_changes_before_first_run_are_validated_and_never_rewrite_provider_context() {
     let f = Fixture::new().await;
     let (status, draft) = f
         .request("POST", "/sessions", Some(&f.key), Some(json!({})))
         .await;
     assert_eq!(status, StatusCode::CREATED, "{draft}");
+    assert_eq!(draft["provider"], "openai");
+    assert_eq!(draft["model"], "gpt-6-luna");
     let path = format!("/sessions/{}", draft["id"].as_str().unwrap());
     let draft_id: Uuid = serde_json::from_value(draft["id"].clone()).unwrap();
     let head_before: i64 = sqlx::query_scalar("SELECT position FROM realtime_heads WHERE project_id=$1 AND stream='session' AND resource_id=$2")
@@ -992,15 +1016,17 @@ async fn draft_initial_model_configuration_is_validated_and_never_rewrites_provi
         );
     }
     let (_, unchanged) = f.request("GET", &path, Some(&f.key), None).await;
-    assert!(unchanged["provider"].is_null() && unchanged["model"].is_null());
+    assert_eq!(unchanged["provider"], "openai");
+    assert_eq!(unchanged["model"], "gpt-6-luna");
     let stored_model: Option<String> = sqlx::query_scalar("SELECT model FROM sessions WHERE id=$1")
         .bind(draft_id)
         .fetch_one(&f.pool)
         .await
         .unwrap();
-    assert!(
-        stored_model.is_none(),
-        "protected identifiers must never be persisted"
+    assert_eq!(
+        stored_model.as_deref(),
+        Some("gpt-6-luna"),
+        "protected identifiers must never replace the saved default"
     );
     let head_after: i64 = sqlx::query_scalar("SELECT position FROM realtime_heads WHERE project_id=$1 AND stream='session' AND resource_id=$2")
         .bind(f.project_id).bind(draft_id).fetch_one(&f.pool).await.unwrap();
@@ -1031,17 +1057,28 @@ async fn draft_initial_model_configuration_is_validated_and_never_rewrites_provi
     assert_eq!(status, StatusCode::OK, "{configured}");
     assert_eq!(configured["provider"], "openai");
     assert_eq!(configured["model"], "test-model");
-    assert_eq!(
-        f.request(
+    let (status, changed_provider) = f
+        .request(
             "PATCH",
             &path,
             Some(&f.key),
-            Some(json!({"provider":"anthropic","model":"other-model"}))
+            Some(json!({"provider":"anthropic","model":"other-model"})),
         )
-        .await
-        .0,
-        StatusCode::CONFLICT
-    );
+        .await;
+    assert_eq!(status, StatusCode::OK, "{changed_provider}");
+    assert_eq!(changed_provider["provider"], "anthropic");
+    assert_eq!(changed_provider["model"], "other-model");
+    let (status, reconfigured) = f
+        .request(
+            "PATCH",
+            &path,
+            Some(&f.key),
+            Some(json!({"provider":"openai","model":"test-model"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reconfigured}");
+    assert_eq!(reconfigured["provider"], "openai");
+    assert_eq!(reconfigured["model"], "test-model");
     let (status, accepted) = f
         .request(
             "POST",
@@ -1062,11 +1099,51 @@ async fn draft_initial_model_configuration_is_validated_and_never_rewrites_provi
         .0,
         StatusCode::CONFLICT
     );
+    let run_id: Uuid = serde_json::from_value(accepted["run_id"].clone()).unwrap();
+    sqlx::query("UPDATE runs SET status='succeeded' WHERE id=$1")
+        .bind(run_id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        f.request(
+            "PATCH",
+            &path,
+            Some(&f.key),
+            Some(json!({"provider":"anthropic","model":"another-model"})),
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT,
+        "terminal runs still permanently lock the provider binding"
+    );
+    let (_, locked) = f.request("GET", &path, Some(&f.key), None).await;
+    assert_eq!(locked["provider"], "openai");
+    assert_eq!(locked["model"], "test-model");
     let (status, second) = f
         .request("POST", "/sessions", Some(&f.key), Some(json!({})))
         .await;
     assert_eq!(status, StatusCode::CREATED, "{second}");
     let second_id: Uuid = serde_json::from_value(second["id"].clone()).unwrap();
+    // Existing null drafts are read without migration, then configured by explicit action.
+    sqlx::query("UPDATE sessions SET provider=NULL,model=NULL WHERE id=$1")
+        .bind(second_id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let second_path = format!("/sessions/{second_id}");
+    let (_, legacy) = f.request("GET", &second_path, Some(&f.key), None).await;
+    assert!(legacy["provider"].is_null() && legacy["model"].is_null());
+    let (status, configured_legacy) = f
+        .request(
+            "PATCH",
+            &second_path,
+            Some(&f.key),
+            Some(json!({"provider":"openai","model":"gpt-6-luna"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{configured_legacy}");
+    assert_eq!(configured_legacy["model"], "gpt-6-luna");
     sqlx::query("UPDATE sessions SET context=$2 WHERE id=$1")
         .bind(second_id)
         .bind(json!([{"role":"assistant","text":"consumed context"}]))
@@ -1084,6 +1161,147 @@ async fn draft_initial_model_configuration_is_validated_and_never_rewrites_provi
         .0,
         StatusCode::CONFLICT
     );
+    let stored = sqlx::query("SELECT provider,model,context FROM sessions WHERE id=$1")
+        .bind(second_id)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(stored.get::<String, _>("provider"), "openai");
+    assert_eq!(stored.get::<String, _>("model"), "gpt-6-luna");
+    assert_eq!(
+        stored.get::<Value, _>("context"),
+        json!([{"role":"assistant","text":"consumed context"}])
+    );
+    f.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL TEST_DATABASE_URL with CREATEDB/CREATEROLE"]
+async fn model_catalog_is_project_readable_secret_free_and_not_a_funding_fallback() {
+    let f = Fixture::new().await;
+    let expected = json!({
+        "default_provider":"openai",
+        "default_model":"gpt-6-luna",
+        "providers":[
+            {
+                "id":"openai","name":"OpenAI","configured":true,
+                "models":[
+                    {"id":"gpt-6-luna","name":"GPT-6 Luna"},
+                    {"id":"gpt-6.2-sol","name":"GPT-6.2 Sol"},
+                    {"id":"gpt-6.2-astra","name":"GPT-6.2 Astra"}
+                ]
+            },
+            {
+                "id":"anthropic","name":"Anthropic","configured":false,
+                "models":[
+                    {"id":"claude-sonnet-5-5","name":"Claude Sonnet 5.5"},
+                    {"id":"claude-opus-5-5","name":"Claude Opus 5.5"},
+                    {"id":"claude-haiku-5-5","name":"Claude Haiku 5.5"}
+                ]
+            }
+        ]
+    });
+    let (status, catalog) = f.request("GET", "/models", Some(&f.read_key), None).await;
+    assert_eq!(status, StatusCode::OK, "{catalog}");
+    assert_eq!(
+        catalog, expected,
+        "the DTO contains only curated public model metadata"
+    );
+    let viewer = f.actor(f.project_id, "viewer", "read").await;
+    let (status, browser_catalog) = f.browser(&viewer, "GET", "/models", None).await;
+    assert_eq!(status, StatusCode::OK, "{browser_catalog}");
+    assert_eq!(browser_catalog, expected);
+    assert_eq!(
+        f.request("GET", "/models", None, None).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+
+    let foreign = f.project().await;
+    let foreign_actor = f.actor(foreign, "viewer", "read").await;
+    let foreign_path = format!("/api/v2/projects/{foreign}/models");
+    let (status, mut disconnected) = f
+        .request("GET", &foreign_path, Some(&foreign_actor.key), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{disconnected}");
+    let mut expected_disconnected = expected.clone();
+    expected_disconnected["providers"][0]["configured"] = json!(false);
+    assert_eq!(disconnected, expected_disconnected);
+    assert!(
+        matches!(
+            f.request("GET", &foreign_path, Some(&f.key), None).await.0,
+            StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
+        ),
+        "project-bound keys cannot inspect another project's connection flags"
+    );
+    let foreign_integration = Uuid::new_v4();
+    let secret = "sk-ant-test_catalog_credential_1234567890";
+    let ciphertext = crate::integrations::encrypt_secret(
+        &f.state,
+        foreign,
+        foreign_integration,
+        "anthropic",
+        secret,
+    )
+    .unwrap();
+    sqlx::query("INSERT INTO project_integrations(id,project_id,kind,name,secret_ciphertext,metadata,created_by) VALUES($1,$2,'anthropic','Private connection',$3,$4,$5)")
+        .bind(foreign_integration)
+        .bind(foreign)
+        .bind(&ciphertext)
+        .bind(json!({"private_marker":"not_catalog_metadata"}))
+        .bind(foreign_actor.user_id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let (status, connected_foreign) = f
+        .request("GET", &foreign_path, Some(&foreign_actor.key), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{connected_foreign}");
+    disconnected["providers"][1]["configured"] = json!(true);
+    assert_eq!(connected_foreign, disconnected);
+    let serialized = connected_foreign.to_string();
+    for private in [
+        secret,
+        ciphertext.as_str(),
+        "Private connection",
+        "not_catalog_metadata",
+    ] {
+        assert!(!serialized.contains(private));
+    }
+    assert_eq!(
+        f.request("GET", "/models", Some(&f.read_key), None).await.1,
+        expected,
+        "another project's saved integration never configures this project"
+    );
+    let (status, revoked) = f
+        .request(
+            "DELETE",
+            &format!("/integrations/{}", f.provider_id),
+            Some(&f.key),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{revoked}");
+    let (status, revoked_catalog) = f.request("GET", "/models", Some(&f.read_key), None).await;
+    assert_eq!(status, StatusCode::OK, "{revoked_catalog}");
+    assert_eq!(revoked_catalog, expected_disconnected);
+    let (status, session) = f
+        .request("POST", "/sessions", Some(&f.key), Some(json!({})))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{session}");
+    let (status, rejected) = f
+        .request(
+            "POST",
+            &format!("/sessions/{}/messages", session["id"].as_str().unwrap()),
+            Some(&f.key),
+            Some(json!({"message":"server keys and another project must not fund this run"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{rejected}");
+    let run_count: i64 = sqlx::query_scalar("SELECT count(*) FROM runs")
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(run_count, 0);
     f.cleanup().await;
 }
 

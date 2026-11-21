@@ -6,6 +6,7 @@ mod collaboration;
 pub mod config;
 mod identity;
 mod integrations;
+mod model_catalog;
 pub mod projects;
 mod realtime;
 mod runtime;

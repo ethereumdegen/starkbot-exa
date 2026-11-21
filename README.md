@@ -8,7 +8,7 @@ A project-shared Rust coding agent and team workspace. Render hosts the small co
 
 - **Primary sidebar:** selected-project pill, Agent Chat, Tasks and Chat. Click the project pill to create/select a project. Collapse the sidebar into a thin icon rail; the preference persists.
 - **Secondary sidebar:** immediately to the right, listing the active domain's sessions, boards or channels. Project settings has its own section navigation.
-- **Agent Chat:** many shared sessions per project, attributed inputs, queued follow-ups, live tool evidence, approvals, cancellation, reconciliation, diffs and workspace release. New saves a draft immediately; choose the model inside the session.
+- **Agent Chat:** many shared sessions per project, attributed inputs, queued follow-ups, live tool evidence, approvals, cancellation, reconciliation, diffs and workspace release. New saves immediately with OpenAI / GPT-6 Luna selected; optional provider/model dropdowns replace freeform IDs.
 - **Tasks:** many boards per project, Canvas and Kanban over the same digital notes. Single-text quick add preserves the full body and derives a short heading. Open a task to edit in the right-docked sidebar; metadata, assignments, checklists, comments, links, placement and archiving remain available. Conflicting edits preserve the local draft and require an explicit revision choice.
 - **Chat:** many channels per project, with a default channel automatically named after the project. Replies, mentions, edits/deletion, search, read markers, presence and explicit task/session links. Human chat does not invoke a model.
 - **Clients:** one React/TypeScript web application shared with Tauri, plus a Rust CLI. Native HTTP/WebSocket access is narrowly allowlisted; no arbitrary local shell/filesystem bridge.
@@ -77,7 +77,7 @@ unset MIGRATION_DATABASE_URL
 cargo run --locked -p starkbot-backend --bin web
 ```
 
-Sign in, create a project with only its name, and invite teammates. No model/Buildr credentials are needed to create projects, chat, tasks or saved draft sessions. Before an agent turn, connect a model and select its exact provider/model inside the saved session. Connect Buildr in that project's Settings for remote coding.
+Sign in, create a project with only its name, and invite teammates. No model/Buildr credentials are needed to create projects, chat, tasks or saved sessions. New sessions default to OpenAI / GPT-6 Luna. Connect an OpenAI API key in that project's **Admin dashboard** before inference, or choose another provider/model from the dropdown and connect its key. Buildr remains separate and is needed for remote coding.
 
 - `/health/live`: process liveness, not acceptance.
 - `/health/ready`: database/schema and required Google configuration presence; not authentication/quota/capacity proof.
@@ -87,6 +87,16 @@ Sign in, create a project with only its name, and invite teammates. No model/Bui
 - Project WebSocket: `/api/v2/projects/{project_id}/realtime`.
 
 Tenancy comes from the project path, not a second body/query project selector. Buildr's upstream API remains `/api/v1`; Starkbot does not restore its former v1/shared-owner interface.
+
+## Models and provider API keys
+
+- New sessions default server-side to `openai` / [`gpt-6-luna`](https://developers.openai.com/api/docs/models/gpt-6-luna), including CLI/API creation without an explicit pair.
+- The **Provider** and **Model** dropdowns use a curated, documented catalog from `GET /api/v2/projects/{project_id}/models`; there is no freeform model input. OpenAI choices include Luna, GPT-6.2 Sol and GPT-6.2 Astra; Anthropic choices include Claude Sonnet/Opus/Haiku 5.5. Availability still depends on the provider account. API/CLI callers may explicitly name another valid model.
+- You can change selections until a run or consumed provider context exists. After that, create a new session to change model; previous runs never silently acquire a new model or funding.
+- Project admins open **Admin dashboard** in the sidebar (`/projects/:projectId/admin`). Separate OpenAI and Anthropic cards accept a display name and password-masked API key; Buildr has its own card. The server verifies keys upstream, encrypts them and never returns them. Successful saves clear the password field.
+- Ordinary members can select models but cannot connect/revoke credentials; native users receive browser guidance. Catalog `configured` flags mean an active saved connection, not guaranteed model entitlement or a fresh upstream health check.
+- Existing sessions/data are preserved by this update; no further reset is needed. Missing-key guidance links admins to setup and tells other members to ask an admin.
+
 
 ## Chat behavior
 
@@ -178,11 +188,12 @@ Reports may contain private source/tool traces. No retry-until-one-pass or inven
 
 Observed for the project-only implementation:
 
-- **73 workspace tests passed**, with 50 dependency-backed tests ignored in that invocation; **58 real-Postgres/Redis backend tests passed**; **2 desktop transport tests passed**. Shared TypeScript/Vite production build and Rust binaries passed.
+- **73 workspace tests passed**, with 51 dependency-backed tests ignored in that invocation; **59 real-Postgres/Redis backend tests passed**; **2 desktop transport tests passed**. Shared TypeScript/Vite production build and Rust binaries passed.
 - Actual Chrome created a name-only project and confirmed creator admin, immediate draft sessions/default permission requests, task creation, canonical task/session links, primary collapse persistence and domain secondary sidebars.
 - An isolated second browser user joined by a real project invitation and received live chat. Admin changed that member to viewer; reads remained allowed, session creation was denied and the composer disappeared. A foreign project was denied; another project of the same human was also denied to its first project's key.
 - Actual Rust CLI authenticated with an issued project key, saved a mode-0600 profile and created a project-scoped draft. `starkbot-evals collaboration --live` passed against the isolated real local server with zero model calls.
 - The inline-model protected-credential regression and submission/revocation deadlock both failed before their fixes and passed afterward. Current fencing, revocation, private-marker and recovery regressions remain.
+- Model/dashboard Chrome smoke confirmed default OpenAI/GPT-6 Luna without keys, dropdown changes saved before first run, distinct password fields, administrator-only controls and real upstream rejection of an invalid OpenAI credential without storage. It did not authenticate a genuine provider key or submit inference.
 
 Browser identities above were explicit disposable fixtures, not genuine Google consent. Not established: deployed multi-account Google acceptance, real authenticated model/Buildr coding/capacity, 35-attempt live Spice thresholds, packaged/signed desktop interaction or production rollout. OMP source was a reference, not a wire-compatible RPC/desktop dependency; notices remain in `agent/LICENSE-THIRD-PARTY`.
 

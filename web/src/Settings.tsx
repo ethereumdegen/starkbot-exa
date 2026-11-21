@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
-import { NavLink, useParams } from 'react-router-dom';
+import { Link, NavLink, useParams } from 'react-router-dom';
 import { z } from 'zod';
-import { api, native } from './transport';
+import { api, native, serverOrigin } from './transport';
 import { date, integrationSchema, memberSchema, policySchema } from './models';
 import { ErrorNotice, Loading, SecondarySidebar, useAction, useProjectScope, useResource } from './state';
 import { InvitationManagement, SessionManagement } from './IdentitySettings';
@@ -12,9 +12,10 @@ const usageSchema=z.object({period_start:z.string(),input_tokens:z.number(),outp
 const settingsSchema=z.object({budget:z.object({monthly_token_limit:z.number().nullish()}),policy:policySchema});
 
 export function SettingsPage() {
-  const {projectId}=useProjectScope();const {section='members'}=useParams();
+  const {projectId,admin}=useProjectScope();const {section='members'}=useParams();
   return <main className="workspace split"><SecondarySidebar label="Project settings"><h2>Project settings</h2>
     {[['members','Members & invites'],['integrations','Integrations'],['keys','Keys & account'],['usage','Budget & policy']].map(([path,label])=><NavLink className="resource-link" key={path} to={`/projects/${projectId}/settings/${path}`}>{label}</NavLink>)}
+    {admin&&<NavLink className="resource-link" to={`/projects/${projectId}/admin`}>Admin dashboard</NavLink>}
     </SecondarySidebar><section className="main-panel settings-page">{section==='members'?<Members/>:section==='integrations'?<Integrations/>:section==='keys'?<Keys/>:section==='usage'?<Usage/>:<h1>Settings section not found</h1>}</section></main>;
 }
 function Members() {
@@ -49,13 +50,27 @@ function Keys() {
     </>}<SessionManagement/>
   </>;
 }
-function Integrations() {
-  const {base,admin}=useProjectScope();const integrations=useResource(`${base}/integrations`,integrationsSchema);
-  const [kind,setKind]=useState('buildr');const [name,setName]=useState('');const [secret,setSecret]=useState('');const action=useAction();
-  return <><h1>Project integrations</h1><p className="muted">Credentials are encrypted by the server and write-only. Each project connects its own provider and Buildr accounts.</p><ErrorNotice message={action.error||integrations.error}/><Loading loading={integrations.loading}/>
-    <div className="integration-grid">{integrations.data?.map(item=><article className="settings-card" key={item.id}><div className="eyebrow">{item.kind}</div><h2>{item.name}</h2><p>Version {item.version} · connected {date(item.created_at)}</p>{admin&&<button className="danger" onClick={()=>{if(confirm('Revoke this integration? New remote effects using it will be blocked. Existing runs will not switch accounts.'))void action.run(async()=>{await api(`${base}/integrations/${item.id}`,'DELETE');await integrations.refresh();});}}>Revoke integration</button>}</article>)}</div>
-    {admin&&<form className="settings-card" onSubmit={e=>{e.preventDefault();void action.run(async()=>{await api(`${base}/integrations`,'POST',{kind,name,secret});setSecret('');setName('');await integrations.refresh();});}}><h2>Connect an integration</h2><div className="form-row"><label>Service<select value={kind} onChange={e=>setKind(e.target.value)}><option value="buildr">Buildr remote workspaces</option><option value="anthropic">Anthropic inference</option><option value="openai">OpenAI inference</option></select></label><label>Display name<input required value={name} onChange={e=>setName(e.target.value)}/></label></div><label>API credential<input type="password" required autoComplete="off" value={secret} onChange={e=>setSecret(e.target.value)}/></label><p className="muted">One active connection per service. Revoke an existing integration before replacing it. Adding compute takes effect on a new turn, never an existing run.</p><button className="primary" disabled={action.busy}>Verify and connect</button></form>}
+export function AdminDashboard() {
+  const {admin,projectId}=useProjectScope();
+  return <main className="workspace project-picker settings-page"><header className="page-header"><div><h1>Admin dashboard</h1><p>Provider credentials and remote compute for this project.</p></div><Link to={`/projects/${projectId}/settings`}>Project settings</Link></header>{admin?<Integrations dashboard/>:<section className="notice"><h2>Project admin access required</h2><p>Ask a project admin to connect or revoke provider credentials. Your project role does not allow credential changes.</p></section>}</main>;
+}
+function Integrations({dashboard=false}:{dashboard?:boolean}) {
+  const {base,admin,projectId}=useProjectScope();const integrations=useResource(`${base}/integrations`,integrationsSchema);
+  return <>{!dashboard&&<h1>Project integrations</h1>}<p className="muted">Credentials are verified upstream, encrypted by the server and write-only. Each project connects its own provider and Buildr accounts. Model availability depends on the connected provider account.</p><ErrorNotice message={integrations.error}/><Loading loading={integrations.loading}/>
+    {native&&<p className="notice">Project keys cannot manage integrations. <a href={`${serverOrigin()}/projects/${projectId}/admin`} target="_blank" rel="noreferrer">Open the admin dashboard in your browser</a> and sign in with Google as a project admin.</p>}
+    {!admin&&<p className="notice">Ask a project admin to connect or revoke provider credentials.</p>}
+    <div className="integration-grid">{([{kind:'openai',label:'OpenAI',description:'Inference for GPT models, including the default GPT-6 Luna.'},{kind:'anthropic',label:'Anthropic',description:'Inference for Claude models.'},{kind:'buildr',label:'Buildr',description:'Remote workspaces for coding tools. Not required for conversational inference.'}] as const).map(service=><IntegrationCard key={service.kind} {...service} connections={integrations.data?.filter(item=>item.kind===service.kind)||[]} ready={!!integrations.data&&!integrations.loading&&!integrations.error} changed={integrations.refresh}/>)}</div>
   </>;
+}
+function IntegrationCard({kind,label,description,connections,ready,changed}:{kind:string;label:string;description:string;connections:z.infer<typeof integrationSchema>[];ready:boolean;changed:()=>Promise<void>}) {
+  const {base,admin}=useProjectScope();const [name,setName]=useState('');const [secret,setSecret]=useState('');const action=useAction();
+  const canManage=admin&&!native;
+  return <article className="settings-card integration-card" data-provider={kind}><h2>{label}{kind==='buildr'?' remote workspaces':' API key'}</h2><p>{description}</p><p className="badge" role="status">{!ready?'Connection status unavailable':connections.length?'Connected':'Not connected'}</p><ErrorNotice message={action.error}/>
+    {connections.map(item=><section key={item.id}><h3>{item.name}</h3><p>Version {item.version} · connected {date(item.created_at)}</p>{canManage&&<button className="danger" disabled={action.busy||!ready} onClick={()=>{if(confirm(`Revoke ${label} integration? New remote effects using it will be blocked. Existing runs will not switch accounts.`))void action.run(async()=>{await api(`${base}/integrations/${item.id}`,'DELETE');await changed();});}}>Revoke {label} integration</button>}</section>)}
+    {canManage&&connections.length===0&&<form aria-label={`Connect ${label}`} onSubmit={e=>{e.preventDefault();void action.run(async()=>{await api(`${base}/integrations`,'POST',{kind,name:name.trim(),secret});setSecret('');setName('');await changed();});}}><fieldset disabled={action.busy||!ready}><legend>Connect {label}</legend><label>{label} display name<input required maxLength={100} autoComplete="off" value={name} onChange={e=>setName(e.target.value)}/></label><label>{label} API key<input type="password" required autoComplete="off" spellCheck={false} value={secret} onChange={e=>setSecret(e.target.value)}/></label><p className="muted">Write-only: this key is never shown again after saving. Do not paste credentials into chat or task notes.</p><button className="primary" disabled={!name.trim()||!secret.trim()}>Verify and connect {label}</button></fieldset></form>}
+    {connections.length>0&&<p className="muted">Revoke the current connection before replacing it. Existing runs never silently switch accounts.</p>}
+    {kind==='buildr'&&<p className="muted">Adding compute applies to a new turn, not an existing run.</p>}
+  </article>;
 }
 function Usage() {
   const {base,admin}=useProjectScope();const usage=useResource(`${base}/usage`,usageSchema);const settings=useResource(`${base}/settings`,settingsSchema);

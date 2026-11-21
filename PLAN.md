@@ -24,6 +24,7 @@ Canonical routes:
 - `/projects/:projectId/tasks/:boardId?note=:noteId`
 - `/projects/:projectId/chat/:channelId?` with message hashes
 - `/projects/:projectId/settings/{members,integrations,keys,usage}`
+- `/projects/:projectId/admin` for project-admin provider keys and remote compute.
 - Global Google sign-in, device approval and verified invitation acceptance.
 
 Resource IDs, selected-note query parameters and message hashes remain intact. Authoritative project detail controls route admission; stale account summaries must not bounce a just-created project back to selection. Project creation/invitation acceptance refreshes identity. Remembered selection/drafts are validated against the current account/server, not trusted as authorization.
@@ -76,9 +77,11 @@ Submission and membership mutation must not acquire exclusive project/member loc
 
 ### Agent Chat
 
-Each project has many sessions. New saves a draft immediately without model or Buildr keys. Select the initial provider/model before sending; later provider-context rewrites are rejected. Credential-shaped binding data is rejected before storage, response or broadcast.
+Each project has many sessions. New saves immediately without keys, defaulting server-side to OpenAI / `gpt-6-luna`. Provider/model dropdowns use a curated documented project catalog, not freeform model text. Selection can change before any run or consumed provider context; afterward a new session is required. Credential-shaped binding data is rejected before storage, response or broadcast.
 
 All five requested execution permissions default true; they remain requests, intersected with project policy, actor/key authority, exact funding, quotas and approvals. Restrictive internal defaults and explicit evaluation policies remain unchanged.
+
+The project-admin dashboard has separate OpenAI and Anthropic password forms plus Buildr. Existing verified, encrypted, write-only integration APIs remain authoritative. Members cannot mutate credentials; native users receive browser guidance. `GET /models` is project-readable metadata with defaults, choices and active-connection flags, not secrets or entitlement proof. Missing provider keys are setup guidance, not a prerequisite for saving a session.
 
 Shared sessions retain attributed inputs, pending next-turn queues, steering, exact-action approvals, cancellation and live tool evidence. One active root run per session; queued input enters executable context only at authorized first claim. Rejected instructions remain audit, not later model context. A disconnected viewer does not cancel work.
 
@@ -126,13 +129,14 @@ Fresh setup: install the one schema as owner, provision a restricted runtime rol
 
 Observed locally for this implementation:
 
-- 73 deterministic workspace tests; 50 dependency-backed tests ignored there.
-- 58 real-Postgres/Redis backend tests, including role/scoped-key boundaries, creator/admin/invite behavior, last-admin concurrency, current funding/revocation/recovery, realtime, private reads and schema FKs/RLS.
+- 73 deterministic workspace tests; 51 dependency-backed tests ignored there.
+- 59 real-Postgres/Redis backend tests, including role/scoped-key boundaries, creator/admin/invite behavior, last-admin concurrency, current funding/revocation/recovery, realtime, private reads, model defaults and schema FKs/RLS.
 - 2 native transport tests, shared TypeScript/Vite build and Rust binary build.
 - Actual Chrome project creation/selection, creator admin, immediate drafts/default requests, task creation, canonical deep links, all three secondary sidebars, collapse and persisted preference.
 - Two isolated browser identities joined via a real invitation and exchanged live project chat. Viewer downgrade denied writes while retaining reads. Foreign-project and same-user foreign-project key requests were denied.
 - Actual CLI project-key login, 0600 profile, draft creation and real collaboration scenario passed with zero model calls.
 - Protected-binding and submission/revocation regressions failed before fixes and passed after.
+- Actual model/dashboard Chrome smoke confirmed OpenAI/Luna defaults, pre-run dropdown changes, separate password fields, nonadmin denial and upstream rejection of an invalid OpenAI credential without persistence; no genuine key authentication/inference was claimed.
 
 Those browser identities were disposable fixtures, not genuine Google consent. Remaining acceptance: real deployed Google accounts, authenticated provider/Buildr coding and restart recovery, 35-attempt Spice thresholds, packaged desktop interaction, production rollout and measured authenticated small-instance capacity. No test/demo fallback substitutes for these prerequisites.
 

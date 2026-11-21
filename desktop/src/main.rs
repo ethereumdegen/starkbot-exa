@@ -116,7 +116,7 @@ fn allow_request(method: &str, path: &str) -> Result<Option<Uuid>> {
         ("POST", ["runs", id, "steer" | "cancel" | "reconcile"]) => is_uuid(id),
         ("POST", ["approvals", id, "resolve"]) => is_uuid(id),
         ("GET", ["channels" | "boards" | "members" | "keys"]) => true,
-        ("GET", ["usage" | "settings" | "budget" | "policy"]) => true,
+        ("GET", ["usage" | "settings" | "budget" | "policy" | "models"]) => true,
         ("PUT", ["budget" | "policy"]) => true,
         ("GET", ["channels" | "boards" | "notes", id]) => is_uuid(id),
         ("GET", ["channels", id, "messages"]) => is_uuid(id),
