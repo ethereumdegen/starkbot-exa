@@ -32,7 +32,7 @@ use std::{
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, broadcast};
 use uuid::Uuid;
 
-const HINT_CHANNEL: &str = "starkbot:realtime:v2";
+const HINT_CHANNEL: &str = "starkbot:realtime:project:v3";
 const MAX_INBOUND: usize = 65_536;
 const MAX_EVENT: usize = 262_144;
 const MAX_BATCH_BYTES: i64 = 524_288;
@@ -123,13 +123,13 @@ impl Hub {
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Hint {
     Head {
-        org_id: Uuid,
+        project_id: Uuid,
         stream: String,
         resource_id: Uuid,
         position: String,
     },
     Ephemeral {
-        org_id: Uuid,
+        project_id: Uuid,
         stream: String,
         resource_id: Uuid,
         user_id: Uuid,
@@ -188,17 +188,17 @@ async fn publisher(state: AppState) {
         for row in rows {
             let decoded = (
                 row.try_get::<Uuid, _>("event_id"),
-                row.try_get::<Uuid, _>("org_id"),
+                row.try_get::<Uuid, _>("project_id"),
                 row.try_get::<String, _>("stream"),
                 row.try_get::<Uuid, _>("resource_id"),
                 row.try_get::<i64, _>("position"),
             );
-            let (Ok(event_id), Ok(org_id), Ok(stream), Ok(resource_id), Ok(position)) = decoded
+            let (Ok(event_id), Ok(project_id), Ok(stream), Ok(resource_id), Ok(position)) = decoded
             else {
                 continue;
             };
             let hint = Hint::Head {
-                org_id,
+                project_id,
                 stream,
                 resource_id,
                 position: position.to_string(),
@@ -286,9 +286,9 @@ async fn redis_subscriber(state: AppState) {
     }
 }
 
-fn valid_stream(stream: &str, org_id: Uuid, resource_id: Uuid) -> bool {
-    matches!(stream, "org" | "channel" | "board" | "session")
-        && (stream != "org" || org_id == resource_id)
+fn valid_stream(stream: &str, project_id: Uuid, resource_id: Uuid) -> bool {
+    matches!(stream, "project" | "channel" | "board" | "session")
+        && (stream != "project" || project_id == resource_id)
 }
 
 /// Call inside the domain transaction. The head row lock is held through COMMIT, so
@@ -296,14 +296,14 @@ fn valid_stream(stream: &str, org_id: Uuid, resource_id: Uuid) -> bool {
 /// Multi-resource writers must acquire heads in (stream,resource_id) order.
 pub async fn emit(
     tx: &mut Transaction<'_, Postgres>,
-    org_id: Uuid,
+    project_id: Uuid,
     stream: &str,
     resource_id: Uuid,
     kind: &str,
     data: Value,
 ) -> anyhow::Result<Value> {
     anyhow::ensure!(
-        valid_stream(stream, org_id, resource_id),
+        valid_stream(stream, project_id, resource_id),
         "invalid realtime resource stream"
     );
     anyhow::ensure!(
@@ -317,34 +317,34 @@ pub async fn emit(
         serde_json::to_vec(&data)?.len() <= MAX_EVENT - 1024,
         "realtime event payload exceeds frame limit"
     );
-    sqlx::query("INSERT INTO realtime_heads(org_id,stream,resource_id) VALUES($1,$2,$3) ON CONFLICT DO NOTHING")
-        .bind(org_id).bind(stream).bind(resource_id).execute(&mut **tx).await?;
-    let position: i64 = sqlx::query_scalar("UPDATE realtime_heads SET position=position+1 WHERE org_id=$1 AND stream=$2 AND resource_id=$3 AND position<9223372036854775806 RETURNING position")
-        .bind(org_id).bind(stream).bind(resource_id).fetch_one(&mut **tx).await?;
-    sqlx::query("INSERT INTO realtime_events(id,org_id,stream,resource_id,position,kind,data,created_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8)")
-        .bind(id).bind(org_id).bind(stream).bind(resource_id).bind(position).bind(kind).bind(&data).bind(created_at).execute(&mut **tx).await?;
-    sqlx::query("INSERT INTO realtime_outbox(event_id,org_id,stream,resource_id,position) VALUES($1,$2,$3,$4,$5)")
-        .bind(id).bind(org_id).bind(stream).bind(resource_id).bind(position).execute(&mut **tx).await?;
+    sqlx::query("INSERT INTO realtime_heads(project_id,stream,resource_id) VALUES($1,$2,$3) ON CONFLICT DO NOTHING")
+        .bind(project_id).bind(stream).bind(resource_id).execute(&mut **tx).await?;
+    let position: i64 = sqlx::query_scalar("UPDATE realtime_heads SET position=position+1 WHERE project_id=$1 AND stream=$2 AND resource_id=$3 AND position<9223372036854775806 RETURNING position")
+        .bind(project_id).bind(stream).bind(resource_id).fetch_one(&mut **tx).await?;
+    sqlx::query("INSERT INTO realtime_events(id,project_id,stream,resource_id,position,kind,data,created_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8)")
+        .bind(id).bind(project_id).bind(stream).bind(resource_id).bind(position).bind(kind).bind(&data).bind(created_at).execute(&mut **tx).await?;
+    sqlx::query("INSERT INTO realtime_outbox(event_id,project_id,stream,resource_id,position) VALUES($1,$2,$3,$4,$5)")
+        .bind(id).bind(project_id).bind(stream).bind(resource_id).bind(position).execute(&mut **tx).await?;
     Ok(
-        json!({"id":id,"org_id":org_id,"stream":stream,"resource_id":resource_id,"position":position.to_string(),"kind":kind,"data":data,"created_at":created_at}),
+        json!({"id":id,"project_id":project_id,"stream":stream,"resource_id":resource_id,"position":position.to_string(),"kind":kind,"data":data,"created_at":created_at}),
     )
 }
 
 /// Read a watermark in the same REPEATABLE READ transaction as a domain snapshot.
 pub async fn head(
     tx: &mut Transaction<'_, Postgres>,
-    org_id: Uuid,
+    project_id: Uuid,
     stream: &str,
     resource_id: Uuid,
 ) -> anyhow::Result<i64> {
     anyhow::ensure!(
-        valid_stream(stream, org_id, resource_id),
+        valid_stream(stream, project_id, resource_id),
         "invalid realtime resource stream"
     );
     Ok(sqlx::query_scalar(
-        "SELECT position FROM realtime_heads WHERE org_id=$1 AND stream=$2 AND resource_id=$3",
+        "SELECT position FROM realtime_heads WHERE project_id=$1 AND stream=$2 AND resource_id=$3",
     )
-    .bind(org_id)
+    .bind(project_id)
     .bind(stream)
     .bind(resource_id)
     .fetch_optional(&mut **tx)
@@ -363,18 +363,18 @@ pub struct Replay {
 /// are bounded by count AND encoded payload bytes. Decimal cursors are never floats.
 pub async fn read_events(
     tx: &mut Transaction<'_, Postgres>,
-    org_id: Uuid,
+    project_id: Uuid,
     stream: &str,
     resource_id: Uuid,
     after: i64,
     limit: i64,
 ) -> anyhow::Result<Replay> {
     anyhow::ensure!(
-        valid_stream(stream, org_id, resource_id),
+        valid_stream(stream, project_id, resource_id),
         "invalid realtime resource stream"
     );
-    let row = sqlx::query("SELECT position,replay_floor FROM realtime_heads WHERE org_id=$1 AND stream=$2 AND resource_id=$3")
-        .bind(org_id).bind(stream).bind(resource_id).fetch_optional(&mut **tx).await?;
+    let row = sqlx::query("SELECT position,replay_floor FROM realtime_heads WHERE project_id=$1 AND stream=$2 AND resource_id=$3")
+        .bind(project_id).bind(stream).bind(resource_id).fetch_optional(&mut **tx).await?;
     let (position, floor) = match row {
         Some(row) => (
             row.try_get::<i64, _>("position")?,
@@ -390,8 +390,8 @@ pub async fn read_events(
             resync_required: true,
         });
     }
-    let rows = sqlx::query("WITH candidates AS (SELECT * FROM realtime_events WHERE org_id=$1 AND stream=$2 AND resource_id=$3 AND position>$4 AND position<=$5 ORDER BY position LIMIT $6), bounded AS (SELECT *,sum(octet_length(data::text)+1024) OVER (ORDER BY position) AS bytes,row_number() OVER (ORDER BY position) AS ordinal FROM candidates) SELECT id,org_id,stream,resource_id,position,kind,data,created_at FROM bounded WHERE bytes<=$7 OR ordinal=1 ORDER BY position")
-        .bind(org_id).bind(stream).bind(resource_id).bind(after).bind(position).bind(limit.clamp(1, REPLAY_BATCH)).bind(MAX_BATCH_BYTES).fetch_all(&mut **tx).await?;
+    let rows = sqlx::query("WITH candidates AS (SELECT * FROM realtime_events WHERE project_id=$1 AND stream=$2 AND resource_id=$3 AND position>$4 AND position<=$5 ORDER BY position LIMIT $6), bounded AS (SELECT *,sum(octet_length(data::text)+1024) OVER (ORDER BY position) AS bytes,row_number() OVER (ORDER BY position) AS ordinal FROM candidates) SELECT id,project_id,stream,resource_id,position,kind,data,created_at FROM bounded WHERE bytes<=$7 OR ordinal=1 ORDER BY position")
+        .bind(project_id).bind(stream).bind(resource_id).bind(after).bind(position).bind(limit.clamp(1, REPLAY_BATCH)).bind(MAX_BATCH_BYTES).fetch_all(&mut **tx).await?;
     let mut events = Vec::with_capacity(rows.len());
     let mut expected = after + 1;
     for row in rows {
@@ -405,7 +405,7 @@ pub async fn read_events(
             });
         }
         expected += 1;
-        events.push(json!({"id":row.try_get::<Uuid,_>("id")?,"org_id":org_id,"stream":stream,"resource_id":resource_id,"position":event_position.to_string(),"kind":row.try_get::<String,_>("kind")?,"data":row.try_get::<Value,_>("data")?,"created_at":row.try_get::<DateTime<Utc>,_>("created_at")?}));
+        events.push(json!({"id":row.try_get::<Uuid,_>("id")?,"project_id":project_id,"stream":stream,"resource_id":resource_id,"position":event_position.to_string(),"kind":row.try_get::<String,_>("kind")?,"data":row.try_get::<Value,_>("data")?,"created_at":row.try_get::<DateTime<Utc>,_>("created_at")?}));
     }
     let missing = events.is_empty() && after < position;
     Ok(Replay {
@@ -417,7 +417,7 @@ pub async fn read_events(
 }
 
 pub fn router() -> Router<AppState> {
-    Router::new().route("/api/v2/orgs/{org_id}/realtime", get(upgrade))
+    Router::new().route("/api/v2/projects/{project_id}/realtime", get(upgrade))
 }
 async fn upgrade(
     State(state): State<AppState>,
@@ -580,7 +580,7 @@ async fn connection(
     let mut rate_epoch = Instant::now();
     let mut rate_count = 0_u32;
     let mut announced_available = state.realtime.presence_available();
-    if send(&mut socket, json!({"type":"hello","org_id":principal.org_id,"user_id":principal.user_id,"version":2,"presence_available":announced_available,"replay_retention_seconds":604800})).await.is_err() { return; }
+    if send(&mut socket, json!({"type":"hello","project_id":principal.project_id,"user_id":principal.user_id,"version":2,"presence_available":announced_available,"replay_retention_seconds":604800})).await.is_err() { return; }
     'connected: loop {
         tokio::select! {
             _ = state.shutdown.cancelled() => { close(&mut socket, 1012, "server restarting; reconnect and replay").await; break; }
@@ -607,7 +607,7 @@ async fn connection(
                 match frame {
                     ClientFrame::Subscribe { stream, resource_id, after } => {
                         let result = async {
-                            if !valid_stream(&stream, principal.org_id, resource_id) { return Err(ApiError::bad("invalid resource stream")); }
+                            if !valid_stream(&stream, principal.project_id, resource_id) { return Err(ApiError::bad("invalid resource stream")); }
                             let after = parse_cursor(&after)?;
                             let key = StreamKey { stream, resource_id };
                             if !subscriptions.contains_key(&key) && subscriptions.len() >= MAX_SUBSCRIPTIONS { return Err(ApiError::bad("maximum 16 subscriptions per connection")); }
@@ -627,7 +627,7 @@ async fn connection(
                         let key=StreamKey{stream,resource_id};
                         subscriptions.remove(&key);
                         ephemeral.retain(|(candidate,_),_| candidate != &key);
-                        remove_presence(&state, principal.org_id, principal.user_id, connection_id, &[key]).await;
+                        remove_presence(&state, principal.project_id, principal.user_id, connection_id, &[key]).await;
                     }
                     ClientFrame::Command { id, operation, resource_id, payload } => {
                         let result = tokio::time::timeout(DB_TIMEOUT, async {
@@ -649,10 +649,10 @@ async fn connection(
             }
             hint = hints.recv() => {
                 match hint {
-                    Ok(Hint::Head { org_id,stream,resource_id,.. }) if org_id == principal.org_id => {
+                    Ok(Hint::Head { project_id,stream,resource_id,.. }) if project_id == principal.project_id => {
                         if let Some(subscription)=subscriptions.get_mut(&StreamKey{stream,resource_id}) { subscription.dirty=true; }
                     }
-                    Ok(Hint::Ephemeral {org_id,stream,resource_id,user_id,connection_id:source,kind,data,expires_at}) if org_id == principal.org_id => {
+                    Ok(Hint::Ephemeral {project_id,stream,resource_id,user_id,connection_id:source,kind,data,expires_at}) if project_id == principal.project_id => {
                         let key=StreamKey{stream,resource_id};
                         if subscriptions.contains_key(&key) && source != connection_id && expires_at>Utc::now() {
                             // Recheck real authority before protected delivery; Redis is never an ACL.
@@ -696,9 +696,9 @@ async fn connection(
                         Err(_)=>{close(&mut socket,1013,"replay database timeout; reconnect").await;break 'connected;}
                     };
                     if replay.resync_required {
-                        if send(&mut socket,json!({"type":"resync_required","stream":key.stream,"resource_id":key.resource_id,"position":replay.head.to_string(),"replay_floor":replay.replay_floor.to_string(),"reason":"cursor_unknown_or_expired","snapshot_url":snapshot_url(principal.org_id,&key)})).await.is_err(){break 'connected;}
+                        if send(&mut socket,json!({"type":"resync_required","stream":key.stream,"resource_id":key.resource_id,"position":replay.head.to_string(),"replay_floor":replay.replay_floor.to_string(),"reason":"cursor_unknown_or_expired","snapshot_url":snapshot_url(principal.project_id,&key)})).await.is_err(){break 'connected;}
                         subscriptions.remove(&key);
-                        remove_presence(&state,principal.org_id,principal.user_id,connection_id,&[key]).await;
+                        remove_presence(&state,principal.project_id,principal.user_id,connection_id,&[key]).await;
                         continue;
                     }
                     for event in replay.events {
@@ -728,7 +728,7 @@ async fn connection(
                             Err(_)=>{close(&mut socket,1008,"subscription authority revoked or unavailable").await;break 'connected;}
                         }
                     }
-                    let presence=refresh_presence(&state,principal.org_id,principal.user_id,connection_id,&keys).await;
+                    let presence=refresh_presence(&state,principal.project_id,principal.user_id,connection_id,&keys).await;
                     for (key,users,truncated) in presence {
                         if send(&mut socket,json!({"type":"presence","stream":key.stream,"resource_id":key.resource_id,"users":users,"truncated":truncated,"available":true,"ttl_seconds":PRESENCE_TTL})).await.is_err(){break 'connected;}
                     }
@@ -740,7 +740,7 @@ async fn connection(
     let keys: Vec<_> = subscriptions.into_keys().collect();
     remove_presence(
         &state,
-        principal.org_id,
+        principal.project_id,
         principal.user_id,
         connection_id,
         &keys,
@@ -779,7 +779,7 @@ async fn authorized_replay(
     // READ COMMITTED reads. Concurrent retention is detected as a cursor gap.
     let result = read_events(
         &mut tx,
-        current.org_id,
+        current.project_id,
         &key.stream,
         key.resource_id,
         after,
@@ -793,12 +793,12 @@ async fn authorized_replay(
     tx.commit().await?;
     Ok(result)
 }
-fn snapshot_url(org_id: Uuid, key: &StreamKey) -> String {
+fn snapshot_url(project_id: Uuid, key: &StreamKey) -> String {
     match key.stream.as_str() {
-        "channel" => format!("/api/v2/orgs/{org_id}/channels/{}", key.resource_id),
-        "board" => format!("/api/v2/orgs/{org_id}/boards/{}", key.resource_id),
-        "session" => format!("/api/v2/orgs/{org_id}/sessions/{}", key.resource_id),
-        _ => format!("/api/v2/orgs/{org_id}/channels"),
+        "channel" => format!("/api/v2/projects/{project_id}/channels/{}", key.resource_id),
+        "board" => format!("/api/v2/projects/{project_id}/boards/{}", key.resource_id),
+        "session" => format!("/api/v2/projects/{project_id}/sessions/{}", key.resource_id),
+        _ => format!("/api/v2/projects/{project_id}/channels"),
     }
 }
 fn queue_ephemeral(
@@ -820,9 +820,9 @@ fn queue_ephemeral(
     }
     pending.insert((key.clone(), kind), PendingEphemeral { key, kind, data });
 }
-fn presence_keys(org_id: Uuid, key: &StreamKey, connection_id: Uuid) -> (String, String) {
+fn presence_keys(project_id: Uuid, key: &StreamKey, connection_id: Uuid) -> (String, String) {
     let prefix = format!(
-        "starkbot:presence:v2:{org_id}:{}:{}",
+        "starkbot:presence:project:v3:{project_id}:{}:{}",
         key.stream, key.resource_id
     );
     (
@@ -839,7 +839,7 @@ async fn publish_ephemeral(
     let Some(mut connection) = state.realtime.connection().await else {
         return false;
     };
-    let (_, connection_key) = presence_keys(principal.org_id, &pending.key, connection_id);
+    let (_, connection_key) = presence_keys(principal.project_id, &pending.key, connection_id);
     let ttl = match pending.kind {
         "typing" => 6,
         "drag" => 3,
@@ -866,7 +866,7 @@ async fn publish_ephemeral(
     state
         .realtime
         .publish(&Hint::Ephemeral {
-            org_id: principal.org_id,
+            project_id: principal.project_id,
             stream: pending.key.stream,
             resource_id: pending.key.resource_id,
             user_id: principal.user_id,
@@ -891,7 +891,7 @@ return redis.call('ZRANGEBYSCORE',KEYS[1],now+1,'+inf','LIMIT',0,513)
 "#;
 async fn refresh_presence(
     state: &AppState,
-    org_id: Uuid,
+    project_id: Uuid,
     user_id: Uuid,
     connection_id: Uuid,
     keys: &[StreamKey],
@@ -904,7 +904,7 @@ async fn refresh_presence(
     };
     let mut pipeline = redis::pipe();
     for key in keys {
-        let (index, lease) = presence_keys(org_id, key, connection_id);
+        let (index, lease) = presence_keys(project_id, key, connection_id);
         pipeline
             .cmd("EVAL")
             .arg(PRESENCE_REFRESH)
@@ -951,7 +951,7 @@ async fn refresh_presence(
 }
 async fn remove_presence(
     state: &AppState,
-    org_id: Uuid,
+    project_id: Uuid,
     user_id: Uuid,
     connection_id: Uuid,
     keys: &[StreamKey],
@@ -964,7 +964,7 @@ async fn remove_presence(
     };
     let mut pipeline = redis::pipe();
     for key in keys {
-        let (index, lease) = presence_keys(org_id, key, connection_id);
+        let (index, lease) = presence_keys(project_id, key, connection_id);
         pipeline
             .cmd("ZREM")
             .arg(index)

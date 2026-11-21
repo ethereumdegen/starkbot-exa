@@ -1,0 +1,184 @@
+.chat-composer {
+  flex: 0 0 auto;
+  min-width: 0;
+  padding: .85rem clamp(1rem, 3vw, 2rem);
+  border-top: 1px solid var(--line);
+  background: var(--panel);
+}
+
+.chat-composer-input-wrap {
+  position: relative;
+  min-width: 0;
+}
+
+.chat-composer textarea {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  min-height: 44px;
+  max-height: min(12rem, 30dvh);
+  margin: 0;
+  padding: .65rem .8rem;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--text);
+  line-height: 1.5;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  resize: none;
+}
+
+.chat-composer textarea::placeholder {
+  color: var(--muted);
+  opacity: 1;
+}
+
+.chat-composer textarea:focus-visible,
+.chat-composer button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.chat-composer-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .75rem;
+  margin-top: .5rem;
+}
+
+.chat-composer-footer p {
+  min-width: 0;
+  margin: 0;
+  color: var(--muted);
+  font-size: .7rem;
+  line-height: 1.5;
+}
+
+.chat-composer-send {
+  flex: 0 0 auto;
+  min-height: 44px;
+  background: var(--accent-bg);
+  color: var(--text);
+  font-size: .8rem;
+}
+
+.chat-composer-send:disabled {
+  cursor: default;
+}
+
+.chat-composer-reply {
+  display: flex;
+  align-items: center;
+  gap: .75rem;
+  margin-bottom: .65rem;
+  padding: .35rem 0 .35rem .7rem;
+  border-left: 3px solid var(--accent);
+  font-size: .75rem;
+}
+
+.chat-composer-reply > div {
+  flex: 1;
+  min-width: 0;
+}
+
+.chat-composer-reply strong {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chat-composer-reply p {
+  margin: .2rem 0 0;
+  overflow: hidden;
+  color: var(--muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chat-composer-reply button {
+  flex: 0 0 auto;
+  min-height: 44px;
+  padding: .4rem .6rem;
+  background: transparent;
+  font-size: .75rem;
+}
+
+.chat-composer-mentions {
+  position: absolute;
+  z-index: 8;
+  right: 0;
+  bottom: calc(100% + .5rem);
+  left: 0;
+  max-width: 25rem;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+  box-shadow: 0 6px 20px #0002;
+}
+
+.chat-composer-mentions-title {
+  padding: .55rem .75rem;
+  color: var(--muted);
+  font-size: .7rem;
+}
+
+.chat-composer-mentions ul {
+  max-height: min(18rem, 35dvh);
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  list-style: none;
+  touch-action: pan-y;
+}
+
+.chat-composer-mentions li {
+  min-height: 44px;
+  padding: .7rem .75rem;
+  overflow: hidden;
+  color: var(--text);
+  font-size: .8rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.chat-composer-mentions li[aria-selected=true] {
+  background: var(--accent-bg);
+}
+
+.chat-composer-no-mentions {
+  margin: 0;
+  padding: .7rem .75rem;
+  color: var(--muted);
+  font-size: .8rem;
+}
+
+@media (max-width: 600px) {
+  .chat-composer {
+    padding: .65rem 1rem max(.65rem, env(safe-area-inset-bottom));
+  }
+
+  .chat-composer textarea {
+    font-size: 1rem;
+  }
+
+  .chat-composer-footer {
+    align-items: flex-end;
+    gap: .5rem;
+  }
+
+  .chat-composer-footer p {
+    font-size: .65rem;
+  }
+
+  .chat-composer-send {
+    padding-right: .65rem;
+    padding-left: .65rem;
+    font-size: .75rem;
+  }
+}

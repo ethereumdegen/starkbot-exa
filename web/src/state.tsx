@@ -1,16 +1,16 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
+import { useLocation, useNavigate, type NavigateOptions, type To } from 'react-router-dom';
 import { z } from 'zod';
 import { api, ApiError, errorText, Realtime, uuid, type Stream, type Data } from './transport';
 import { commandResult, type Me } from './models';
-interface OrgState { orgId:string; me:Me; realtime:Realtime | null; status:string; base:string; canWrite:boolean; admin:boolean; command:(operation:string,resource_id:string,payload:Data,id?:string)=>Promise<z.infer<typeof commandResult>> }
-const OrgContext = createContext<OrgState | null>(null);
-export function OrganizationProvider({orgId,me,children}:{orgId:string;me:Me;children:ReactNode}) {
+interface ProjectState { projectId:string; me:Me; realtime:Realtime | null; status:string; base:string; canWrite:boolean; admin:boolean; refreshAuthority:()=>Promise<void>; command:(operation:string,resource_id:string,payload:Data,id?:string)=>Promise<z.infer<typeof commandResult>> }
+const ProjectScopeContext = createContext<ProjectState | null>(null);
+export function ProjectProvider({projectId,role,me,refreshAuthority,children}:{projectId:string;role:'admin'|'member'|'viewer';me:Me;refreshAuthority:()=>Promise<void>;children:ReactNode}) {
   const [status,setStatus] = useState('Connecting');
   const [realtime,setRealtime] = useState<Realtime|null>(null);
   const unresolved=useRef(new Map<string,string>());
-  const base = `/api/v2/orgs/${orgId}`;
-  useEffect(() => { const connection = new Realtime(orgId,setStatus); setRealtime(connection); return () => { connection.close(); }; },[orgId]);
-  const role = me.organizations.find(org => org.id === orgId)?.role;
+  const base = `/api/v2/projects/${projectId}`;
+  useEffect(() => { const connection = new Realtime(projectId,setStatus); setRealtime(connection); return () => { connection.close(); }; },[projectId]);
   const command = useCallback(async(operation:string,resource_id:string,payload:Data,id?:string)=>{
     const fingerprint=JSON.stringify([operation,resource_id,payload]);
     const existing=unresolved.current.get(fingerprint);
@@ -20,18 +20,28 @@ export function OrganizationProvider({orgId,me,children}:{orgId:string;me:Me;chi
     try{const result=await api(`${base}/commands`,'POST',{id:commandId,operation,resource_id,payload},undefined,commandResult);unresolved.current.delete(fingerprint);return result;}
     catch(reason){if(reason instanceof ApiError&&reason.status>=400&&reason.status<500)unresolved.current.delete(fingerprint);throw reason;}
   },[base]);
-  return <OrgContext.Provider value={{orgId,me,realtime,status,base,canWrite:role !== 'viewer',admin:role === 'admin' || role === 'owner',command}}>{children}</OrgContext.Provider>;
+  return <ProjectScopeContext.Provider value={{projectId,me,realtime,status,base,canWrite:role !== 'viewer',admin:role === 'admin',refreshAuthority,command}}>{children}</ProjectScopeContext.Provider>;
 }
-export function useOrg() { const org = useContext(OrgContext); if (!org) throw new Error('Organization context missing'); return org; }
+export function useProjectScope() { const project = useContext(ProjectScopeContext); if (!project) throw new Error('Project context missing'); return project; }
+export function ProjectConnection() {
+  const {status,refreshAuthority}=useProjectScope();const refresh=useRef(refreshAuthority);refresh.current=refreshAuthority;
+  useEffect(()=>{if(status.startsWith('Connected'))void refresh.current().catch(()=>{});},[status]);
+  return <span className={`connection${status.startsWith('Connected')?' online':''}`} role="status" title={status} aria-label={status}><span className="primary-label">{status}</span></span>;
+}
+export function useProjectNavigate() {
+  const navigate=useNavigate();const active=useRef(true);
+  useEffect(()=>{active.current=true;return()=>{active.current=false;};},[]);
+  return useCallback((to:To,options?:NavigateOptions)=>{if(active.current)navigate(to,options);},[navigate]);
+}
 export function useResource<T>(path:string|null,schema:z.ZodType<T,z.ZodTypeDef,unknown>,stream?:Stream,resourceId?:string,pagination?:'header'|'tail'|'id'|'read-state'|'channels'|'boards'|'notes'|'projects') {
-  const {realtime} = useOrg();
+  const {realtime} = useContext(ProjectScopeContext) || {realtime:null};
   const [data,setData] = useState<T>(); const [error,setError] = useState(''); const [loading,setLoading] = useState(true);
-  const [loadedPath,setLoadedPath] = useState<string|null>();
+  const [loadedPath,setLoadedPath] = useState<string|null>();const [errorPath,setErrorPath]=useState<string|null>();
   const loader = useRef<()=>Promise<void>>(async()=>{});
   const pages = useRef(1); const [hasMore,setHasMore] = useState(false);
   useEffect(() => {
     let live = true; let chain = Promise.resolve(); const abort = new AbortController();
-    setData(undefined); setError(''); setLoading(true);
+    setData(undefined); setError(''); setLoading(!!path); setHasMore(false);
     pages.current=1;
     const load = () => {
       chain = chain.catch(()=>{}).then(async()=> {
@@ -61,7 +71,7 @@ export function useResource<T>(path:string|null,schema:z.ZodType<T,z.ZodTypeDef,
           }
           if(live)setHasMore(!!pagination&&more);
           if (live) { setData(value); setLoadedPath(path); setError(''); if (stream && resourceId && typeof value === 'object' && value !== null && 'cursor' in value) realtime?.snapshot(stream,resourceId,value.cursor); }
-        } catch (reason) { if (live && !abort.signal.aborted) { setError(errorText(reason)); throw reason; } }
+        } catch (reason) { if (live && !abort.signal.aborted) { setErrorPath(path); setError(errorText(reason)); if(reason instanceof ApiError&&[401,403,404].includes(reason.status))setData(undefined); throw reason; } }
         finally { if (live) setLoading(false); }
       });
       return chain;
@@ -73,8 +83,86 @@ export function useResource<T>(path:string|null,schema:z.ZodType<T,z.ZodTypeDef,
   },[path,schema,realtime,stream,resourceId,pagination]);
   const refresh = useCallback(()=>loader.current(),[]);
   const loadMore=useCallback(()=>{pages.current++;return loader.current();},[]);
-  return {data:loadedPath===path?data:undefined,error,loading:loading||(loadedPath!==path&&!error&&!!path),refresh,setData,hasMore:loadedPath===path&&hasMore,loadMore};
+  return {data:loadedPath===path?data:undefined,error:errorPath===path?error:'',loading:!!path&&(loading||(loadedPath!==path&&!(errorPath===path&&error))),refresh,setData,hasMore:loadedPath===path&&hasMore,loadMore};
 }
 export function useAction() { const [error,setError] = useState(''); const [busy,setBusy] = useState(false); const run = async <T,>(action:()=>Promise<T>):Promise<T|undefined> => {setError('');setBusy(true);try{return await action();}catch(reason){setError(errorText(reason));return undefined;}finally{setBusy(false);}}; return {error,setError,busy,run}; }
 export function ErrorNotice({message}:{message?:string}) { return message ? <div className="notice error" role="alert">{message}</div> : null; }
 export function Loading({loading}:{loading:boolean}) { return loading ? <p className="muted" role="status">Loading workspace…</p> : null; }
+
+const focusableSelector = 'a[href],button:not(:disabled),input:not(:disabled),textarea:not(:disabled),select:not(:disabled),[tabindex]:not([tabindex="-1"])';
+
+export function useDialogFocus(active: boolean, onClose: () => void, returnId: string, initialId?: string) {
+  const ref = useRef<HTMLElement>(null);
+  const close = useRef(onClose);
+  close.current = onClose;
+  useEffect(() => {
+    if (!active || !ref.current) return;
+    const panel = ref.current;
+    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const targets = () => Array.from(panel.querySelectorAll<HTMLElement>(focusableSelector)).filter(item => item.getClientRects().length > 0);
+    const focusFirst = () => (targets()[0] || panel).focus();
+    const initial = initialId ? document.getElementById(initialId) : panel.querySelector<HTMLElement>('[aria-current="page"]');
+    if (initial && panel.contains(initial)) initial.focus();
+    else focusFirst();
+    const keydown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        close.current();
+      } else if (event.key === 'Tab') {
+        const items = targets();
+        const first = items[0];
+        const last = items.at(-1);
+        if (!first) {
+          event.preventDefault();
+          panel.focus();
+        } else if (event.shiftKey && (document.activeElement === first || document.activeElement === panel || !panel.contains(document.activeElement))) {
+          event.preventDefault();
+          last?.focus();
+        } else if (!event.shiftKey && (document.activeElement === last || document.activeElement === panel || !panel.contains(document.activeElement))) {
+          event.preventDefault();
+          first.focus();
+        }
+      }
+    };
+    const focusin = (event: FocusEvent) => {
+      if (event.target instanceof Node && !panel.contains(event.target)) focusFirst();
+    };
+    document.addEventListener('keydown', keydown, true);
+    document.addEventListener('focusin', focusin);
+    return () => {
+      document.removeEventListener('keydown', keydown, true);
+      document.removeEventListener('focusin', focusin);
+      const target = document.getElementById(returnId);
+      if (target?.getClientRects().length) target.focus();
+      else if (previous?.isConnected && previous.getClientRects().length) previous.focus();
+    };
+  }, [active, returnId, initialId]);
+  return ref;
+}
+
+export function useMobileNavigation() {
+  const [mobile, setMobile] = useState(() => window.matchMedia('(max-width: 700px)').matches);
+  useEffect(() => {
+    const media = window.matchMedia('(max-width: 700px)');
+    const update = () => setMobile(media.matches);
+    update();
+    media.addEventListener('change', update);
+    return () => media.removeEventListener('change', update);
+  }, []);
+  return mobile;
+}
+
+export function SecondarySidebar({label,children}:{label:string;children:ReactNode}) {
+  const mobile=useMobileNavigation();const [open,setOpen]=useState(false);const location=useLocation();
+  const panel=useDialogFocus(mobile&&open,()=>setOpen(false),'secondary-toggle');
+  useEffect(()=>{if(!mobile)setOpen(false);},[mobile]);
+  useEffect(()=>{setOpen(false);},[location.pathname]);
+  return <>
+    <button id="secondary-toggle" className="secondary-toggle" aria-controls="secondary-sidebar" aria-expanded={open} onClick={()=>setOpen(value=>!value)}>{label}</button>
+    {mobile&&open&&<div className="secondary-backdrop" aria-hidden="true" onClick={()=>setOpen(false)}/>}
+    <aside id="secondary-sidebar" ref={panel} className={`sidebar secondary-sidebar${open?' secondary-open':''}`} aria-label={label} role={mobile&&open?'dialog':undefined} aria-modal={mobile&&open?true:undefined} tabIndex={-1} onClick={event=>{if(mobile&&event.target instanceof Element&&event.target.closest('a[href]'))setOpen(false);}}>
+      <button className="secondary-close" aria-label={`Close ${label}`} onClick={()=>setOpen(false)}>Close</button>{children}
+    </aside>
+  </>;
+}

@@ -1,49 +1,89 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
-import { BrowserRouter, Link, Navigate, NavLink, Route, Routes, useLocation, useNavigate, useParams } from 'react-router-dom';
+import { useCallback, useEffect, useState, type ReactNode } from 'react';
+import { BrowserRouter, Link, Navigate, NavLink, Route, Routes, useLocation, useParams } from 'react-router-dom';
 import { z } from 'zod';
 import { ApiError, api, disconnect, errorText, native, nativeConnect, setCsrf } from './transport';
-import { meSchema, organization, type Me } from './models';
-import { ErrorNotice, OrganizationProvider, useAction, useOrg } from './state';
+import { meSchema, projectSchema, type Me } from './models';
+import { ErrorNotice, Loading, ProjectConnection, ProjectProvider, useAction, useResource } from './state';
 import { ChatPage } from './Chat';
 import { AgentPage } from './Agent';
 import { BoardsPage } from './Boards';
 import { SettingsPage } from './Settings';
-import { ProjectEntry, ProjectPicker, ProjectWorkspace } from './Projects';
+import { ProjectPicker, ProjectWorkspace } from './Projects';
 
 export function App() { return <BrowserRouter><IdentityApp/></BrowserRouter>; }
 function IdentityApp() {
-  const [me,setMe] = useState<Me|null>(null); const [loading,setLoading]=useState(true);const [error,setError]=useState('');
+  const [me,setMe]=useState<Me|null>(null);const [loading,setLoading]=useState(true);const [error,setError]=useState('');
   const location=useLocation();
-  const refresh=useCallback(async()=>{setLoading(true);try{const identity=await api('/api/v2/me','GET',undefined,undefined,meSchema);setCsrf(identity.csrf_token);setMe(identity);setError('');}catch(reason){setMe(null);setError(reason instanceof ApiError && reason.status===401?'':errorText(reason));}finally{setLoading(false);}},[]);
-  useEffect(()=>{if(native){setLoading(false);}else void refresh();},[refresh]);
+  const refresh=useCallback(async()=>{try{const identity=await api('/api/v2/me','GET',undefined,undefined,meSchema);setCsrf(identity.csrf_token||undefined);setMe(identity);setError('');}catch(reason){setMe(null);setCsrf(undefined);setError(reason instanceof ApiError&&reason.status===401?'':errorText(reason));}finally{setLoading(false);}},[]);
+  useEffect(()=>{if(native)setLoading(false);else void refresh();},[refresh]);
+  const logout=async()=>{await disconnect();setMe(null);setCsrf(undefined);};
   if(loading)return <main className="welcome" role="status">Connecting to your workspace…</main>;
+  const login=<Login error={error} connected={refresh} returnPath={location.pathname+location.search+location.hash}/>;
   return <Routes>
-    <Route path="/login" element={me?<Navigate to="/onboarding" replace/>:<Login error={error} connected={refresh}/>}/>
+    <Route path="/login" element={me?<Navigate to="/projects" replace/>:<Login error={error} connected={refresh}/>}/>
     <Route path="/invites/:token" element={<Invite me={me} refresh={refresh}/>}/>
-    <Route path="/device" element={me?<>{native?<main className="welcome"><h1>Approve in your browser</h1><p>Open the device verification URL in a browser signed in with Google. API keys cannot approve new credentials.</p></main>:<Device me={me}/>}</>:<Login error={error} connected={refresh} returnPath={location.pathname+location.search}/>}/>
-    <Route path="/onboarding" element={me?<Onboarding me={me} refresh={refresh}/>:<Login error={error} connected={refresh}/>}/>
-    <Route path="/orgs/:orgId/*" element={me?<OrgRoute me={me} logout={async()=>{await disconnect();setMe(null);}}/>:<Login error={error} connected={refresh} returnPath={location.pathname+location.search}/>}/>
-    <Route path="*" element={<Navigate to={me?'/onboarding':'/login'} replace/>}/>
+    <Route path="/device" element={me?(native?<main className="welcome"><h1>Approve in your browser</h1><p>Open the device verification URL in a browser signed in with Google. API keys cannot approve new credentials.</p></main>:<Device me={me}/>):login}/>
+    <Route path="/projects" element={me?<Shell me={me} logout={logout}><ProjectPicker me={me} refresh={refresh}/></Shell>:login}/>
+    <Route path="/projects/:projectId/*" element={me?<ProjectRoute key={me.user.id} me={me} logout={logout} refresh={refresh}/>:login}/>
+    <Route path="*" element={<Navigate to={me?'/projects':'/login'} replace/>}/>
   </Routes>;
 }
-function Login({error,connected,returnPath='/onboarding'}:{error:string;connected:()=>Promise<void>;returnPath?:string}) {
-  const action=useAction(); const [baseUrl,setBaseUrl]=useState('https://');const [key,setKey]=useState('');
-  return <main className="welcome"><div className="brand">S<span>starkbot</span></div><h1>Your team, in sync.</h1><p className="muted">Shared conversations, remote coding agents, and a living task board.</p><ErrorNotice message={error||action.error}/>{native?<form onSubmit={event=>{event.preventDefault();void action.run(async()=>{await nativeConnect(baseUrl,key);setKey('');await connected();});}}><label>Server origin<input type="url" required value={baseUrl} onChange={e=>setBaseUrl(e.target.value)} placeholder="https://your-workspace.example"/></label><label>Organization API key<input type="password" required autoComplete="off" value={key} onChange={e=>setKey(e.target.value)}/></label><button className="primary" disabled={action.busy}>Connect securely</button><p className="muted">Create a scoped key in browser Settings. Credentials stay in the native bridge, not browser storage.</p></form>:<><a className="button primary" href={`/auth/google/start?return_to=${encodeURIComponent(returnPath)}`}>Continue with Google</a><p className="muted">Sign-in requires the server's Google OIDC configuration. No model or remote workspace credentials are needed to join your team.</p></>}</main>;
+function Login({error,connected,returnPath='/projects'}:{error:string;connected:()=>Promise<void>;returnPath?:string}) {
+  const action=useAction();const [baseUrl,setBaseUrl]=useState('https://');const [key,setKey]=useState('');
+  return <main className="welcome"><div className="brand">S<span>starkbot</span></div><h1>Your team, in sync.</h1><p className="muted">Shared conversations, remote coding agents, and living task boards.</p><ErrorNotice message={error||action.error}/>{native?<form onSubmit={event=>{event.preventDefault();void action.run(async()=>{await nativeConnect(baseUrl,key);setKey('');await connected();});}}><label>Server origin<input type="url" required value={baseUrl} onChange={e=>setBaseUrl(e.target.value)} placeholder="https://your-workspace.example"/></label><label>Project API key<input type="password" required autoComplete="off" value={key} onChange={e=>setKey(e.target.value)}/></label><button className="primary" disabled={action.busy}>Connect securely</button><p className="muted">Create a scoped key in browser project settings. Credentials stay in the operating system keychain.</p></form>:<a className="button primary" href={`/auth/google/start?return_to=${encodeURIComponent(returnPath)}`}>Continue with Google</a>}</main>;
 }
-function Onboarding({me,refresh}:{me:Me;refresh:()=>Promise<void>}) {
-  const action=useAction();const [name,setName]=useState('');const navigate=useNavigate();
-  return <main className="welcome wide"><div className="eyebrow">Welcome, {me.user.display_name}</div><h1>Choose your workspace</h1><div className="org-grid">{me.organizations.map(org=><Link className="org-card" to={`/orgs/${org.id}/chat`} key={org.id}><strong>{org.name}</strong><span>{org.role}</span></Link>)}</div><h2>Create an organization</h2><ErrorNotice message={action.error}/><>{native?<p className="notice">Create organizations in a browser Google session. Your native key can open its authorized organization above.</p>:<form onSubmit={event=>{event.preventDefault();void action.run(async()=>{const org=await api('/api/v2/orgs','POST',{name},undefined,organization);await refresh();navigate(`/orgs/${org.id}/chat`);});}}><label>Organization name<input required maxLength={120} value={name} onChange={e=>setName(e.target.value)}/></label><button className="primary" disabled={action.busy}>Create workspace</button></form>}</><p className="muted">Have an invitation? Open its link to join the right organization.</p></main>;
-}
-const inviteSchema=z.object({org_name:z.string(),email:z.string(),role:z.string(),expires_at:z.string()});
+const inviteSchema=z.object({project_name:z.string(),email:z.string(),role:z.string(),expires_at:z.string()});
 function Invite({me,refresh}:{me:Me|null;refresh:()=>Promise<void>}) {
-  const {token}=useParams();const [invite,setInvite]=useState<z.infer<typeof inviteSchema>>(); const action=useAction();const navigate=useNavigate();
-  useEffect(()=>{let active=true;void api(`/auth/invites/${encodeURIComponent(token||'')}`,'GET',undefined,undefined,inviteSchema).then(value=>{if(active)setInvite(value);}).catch(reason=>{if(active)action.setError(errorText(reason));});return()=>{active=false;};},[token]);
-  return <main className="welcome"><h1>You're invited</h1><ErrorNotice message={action.error}/>{invite&&<><p>Join <strong>{invite.org_name}</strong> as {invite.role}.</p><p>For {invite.email} · expires {new Date(invite.expires_at).toLocaleString()}</p>{me?<><p>Signed in as {me.user.email}</p><button className="primary" disabled={action.busy} onClick={()=>void action.run(async()=>{const accepted=await api('/api/v2/invitations/accept','POST',{token},undefined,z.object({org_id:z.string()}));await refresh();navigate(`/orgs/${accepted.org_id}/chat`);})}>Accept invitation</button></>:<a className="button primary" href={`/auth/google/start?return_to=${encodeURIComponent(`/invites/${token}`)}`}>Sign in to accept</a>}</>}</main>;
+  const {token}=useParams();const [invite,setInvite]=useState<z.infer<typeof inviteSchema>>();const action=useAction();const [accepted,setAccepted]=useState<string>();
+  useEffect(()=>{let active=true;setInvite(undefined);action.setError('');void api(`/auth/invites/${encodeURIComponent(token||'')}`,'GET',undefined,undefined,inviteSchema).then(value=>{if(active)setInvite(value);}).catch(reason=>{if(active)action.setError(errorText(reason));});return()=>{active=false;};},[token]);
+  if(accepted)return <Navigate to={`/projects/${accepted}/chat`} replace/>;
+  return <main className="welcome"><h1>You're invited</h1><ErrorNotice message={action.error}/>{invite&&<><p>Join <strong>{invite.project_name}</strong> as {invite.role}.</p><p>For {invite.email} · expires {new Date(invite.expires_at).toLocaleString()}</p>{native?<p className="notice">Open this invitation in a browser signed in with Google. Project keys cannot accept invitations.</p>:me?<><p>Signed in as {me.user.email}</p><button className="primary" disabled={action.busy} onClick={()=>void action.run(async()=>{const value=await api('/api/v2/invitations/accept','POST',{token},undefined,z.object({project_id:z.string()}));await refresh();setAccepted(value.project_id);})}>Accept invitation</button></>:<a className="button primary" href={`/auth/google/start?return_to=${encodeURIComponent(`/invites/${token}`)}`}>Sign in to accept</a>}</>}</main>;
 }
-function Device({me}:{me:Me}) {const [code,setCode]=useState(new URLSearchParams(location.search).get('user_code')||'');const [org,setOrg]=useState(me.organizations[0]?.id||'');const [scope,setScope]=useState('control');const [approved,setApproved]=useState(false);const action=useAction();return <main className="welcome"><h1>Approve a device</h1><p>Only approve a code shown by a device you are signing in to. This issues an organization-scoped credential.</p><ErrorNotice message={action.error}/>{approved?<p role="status">Device approved. Return to your device.</p>:<form onSubmit={e=>{e.preventDefault();void action.run(async()=>{await api('/api/v2/device/approve','POST',{user_code:code,org_id:org,scope,name:'Approved device'});setApproved(true);});}}><label>Device code<input required value={code} onChange={e=>setCode(e.target.value)} autoComplete="off"/></label><label>Organization<select required value={org} onChange={e=>setOrg(e.target.value)}>{me.organizations.map(item=><option key={item.id} value={item.id}>{item.name}</option>)}</select></label><label>Access<select value={scope} onChange={e=>setScope(e.target.value)}><option value="read">Read only</option><option value="control">Read and control</option></select></label><button className="primary" disabled={action.busy}>Approve device</button></form>}</main>;}
-function OrgRoute({me,logout}:{me:Me;logout:()=>Promise<void>}) {const {orgId}=useParams();if(!orgId||!me.organizations.some(org=>org.id===orgId))return <Navigate to="/onboarding" replace/>;return <OrganizationProvider key={orgId} me={me} orgId={orgId}><Shell logout={logout}/></OrganizationProvider>;}
-function Shell({logout}:{logout:()=>Promise<void>}) {
-  const {orgId,me,status}=useOrg();const navigate=useNavigate();const action=useAction();
-  const [theme,setTheme]=useState(()=>localStorage.getItem('starkbot-theme')||'dark');useEffect(()=>{document.documentElement.dataset.theme=theme;localStorage.setItem('starkbot-theme',theme);},[theme]);
-  return <div className="app-shell"><header className="topbar"><Link className="brand" to="/onboarding">S<span>starkbot</span></Link><label className="sr-only" htmlFor="organization">Organization</label><select id="organization" value={orgId} onChange={e=>navigate(`/orgs/${e.target.value}/chat`)}>{me.organizations.map(org=><option key={org.id} value={org.id}>{org.name}</option>)}</select><span className={`connection ${status==='Connected'?'online':''}`} role="status">{status}</span><span className="user-name">{me.user.display_name}</span><button aria-label={`Switch to ${theme==='dark'?'light':'dark'} theme`} onClick={()=>setTheme(theme==='dark'?'light':'dark')}>{theme==='dark'?'Light':'Dark'}</button><button onClick={()=>void action.run(logout)}>Sign out</button></header><nav className="primary-nav" aria-label="Workspace"><NavLink to={`/orgs/${orgId}/chat`}>Team chat</NavLink><NavLink to={`/orgs/${orgId}/projects`}>Projects / switch project</NavLink><NavLink to={`/orgs/${orgId}/agent`}>Agent sessions</NavLink><NavLink to={`/orgs/${orgId}/boards`}>Task boards</NavLink><NavLink to={`/orgs/${orgId}/settings/members`}>Settings</NavLink></nav><ErrorNotice message={action.error}/><Routes><Route path="chat/:channelId?" element={<ChatPage/>}/><Route path="projects" element={<ProjectPicker/>}/><Route path="projects/:projectId/agent/:sessionId?" element={<ProjectWorkspace><AgentPage/></ProjectWorkspace>}/><Route path="projects/:projectId/boards/:boardId?" element={<ProjectWorkspace><BoardsPage/></ProjectWorkspace>}/><Route path="agent/:sessionId?" element={<ProjectEntry area="agent"/>}/><Route path="boards/:boardId?" element={<ProjectEntry area="boards"/>}/><Route path="settings/:section?" element={<SettingsPage/>}/><Route path="*" element={<Navigate to="chat" replace/>}/></Routes></div>;
+function Device({me}:{me:Me}) {
+  const [code,setCode]=useState(new URLSearchParams(location.search).get('user_code')||'');const [projectId,setProjectId]=useState(me.projects[0]?.id||'');const [scope,setScope]=useState('control');const [approved,setApproved]=useState(false);const action=useAction();
+  return <main className="welcome"><h1>Approve a device</h1><p>Only approve a code shown by a device you are signing in to. This issues a project-scoped credential.</p><ErrorNotice message={action.error}/>{approved?<p role="status">Device approved. Return to your device.</p>:<form onSubmit={e=>{e.preventDefault();void action.run(async()=>{await api('/api/v2/device/approve','POST',{user_code:code,project_id:projectId,scope,name:'Approved device'});setApproved(true);});}}><label>Device code<input required value={code} onChange={e=>setCode(e.target.value)}/></label><label>Project<select required value={projectId} onChange={e=>setProjectId(e.target.value)}>{me.projects.map(project=><option key={project.id} value={project.id}>{project.name}</option>)}</select></label><label>Scope<select value={scope} onChange={e=>setScope(e.target.value)}><option value="read">Read</option><option value="control">Control</option></select></label><button className="primary" disabled={action.busy||!projectId}>Approve device</button></form>}</main>;
+}
+function ProjectRoute({me,logout,refresh}:{me:Me;logout:()=>Promise<void>;refresh:()=>Promise<void>}) {
+  const {projectId}=useParams();const location=useLocation();const project=useResource(projectId?`/api/v2/projects/${encodeURIComponent(projectId)}`:null,projectSchema);
+  const valid=project.data?.id===projectId?project.data:undefined;
+  if(project.error)return <Shell me={me} logout={logout}><main className="workspace project-picker"><h1>Project unavailable</h1><ErrorNotice message={project.error}/><p>This project may have been deleted or your access changed.</p><button onClick={()=>void project.refresh().catch(()=>{})}>Try again</button><Link className="button" to="/projects">Choose a project</Link></main></Shell>;
+  if(!valid)return <Shell me={me} logout={logout}><Loading loading/></Shell>;
+  return <ProjectProvider key={`${me.user.id}:${valid.id}:${valid.role}`} me={me} projectId={valid.id} role={valid.role} refreshAuthority={async()=>{await Promise.all([refresh(),project.refresh()]);}}><ProjectWorkspace project={valid}><Shell me={me} project={valid} logout={logout}><Routes>
+    <Route index element={<Navigate to={{pathname:"agent",search:location.search,hash:location.hash}} replace/>}/>
+    <Route path="agent/:sessionId?" element={<AgentPage/>}/>
+    <Route path="tasks/:boardId?" element={<BoardsPage/>}/>
+    <Route path="chat/:channelId?" element={<ChatPage/>}/>
+    <Route path="settings/:section?" element={<SettingsPage/>}/>
+    <Route path="*" element={<main className="workspace project-picker"><h1>Page not found</h1><Link to={`/projects/${valid.id}/agent`}>Open Agent Chat</Link></main>}/>
+  </Routes></Shell></ProjectWorkspace></ProjectProvider>;
+}
+function preference(key:string,fallback:string){try{return localStorage.getItem(key)||fallback;}catch{return fallback;}}
+function Shell({me,project,logout,children}:{me:Me;project?:z.infer<typeof projectSchema>;logout:()=>Promise<void>;children:ReactNode}) {
+  const action=useAction();const [collapsed,setCollapsed]=useState(()=>preference('starkbot-sidebar-collapsed',window.matchMedia('(max-width:700px)').matches?'true':'false')==='true');const [theme,setTheme]=useState(()=>preference('starkbot-theme','dark'));
+  useEffect(()=>{try{localStorage.setItem('starkbot-sidebar-collapsed',String(collapsed));}catch{}},[collapsed]);
+  useEffect(()=>{document.documentElement.dataset.theme=theme;try{localStorage.setItem('starkbot-theme',theme);}catch{}},[theme]);
+  const root=project?`/projects/${project.id}`:null;
+  return <div className={`app-shell${collapsed?' primary-collapsed':''}`}><aside className="primary-sidebar" aria-label="Main navigation">
+    <Link className="brand" to="/projects" aria-label="starkbot projects">S<span>starkbot</span></Link>
+    <button className="sidebar-collapse" aria-label={collapsed?'Expand navigation':'Collapse navigation'} aria-expanded={!collapsed} aria-controls="primary-links" onClick={()=>setCollapsed(value=>!value)}><span aria-hidden="true">{collapsed?'»':'«'}</span><span className="primary-label">Collapse</span></button>
+    <nav id="primary-links"><Link className="primary-pill project-pill" to="/projects" title={project?.name||'Select a project'} aria-label={project?`${project.name}: select or create a project`:'Select or create a project'}><NavIcon name="project"/><span className="primary-label">{project?.name||'Select project'}</span></Link>
+      {([['agent','Agent Chat'],['tasks','Tasks'],['chat','Chat']] as const).map(([area,label])=>root?<NavLink key={area} className={({isActive})=>`primary-pill${isActive?' active':''}`} to={`${root}/${area}`} title={label} aria-label={label}><NavIcon name={area}/><span className="primary-label">{label}</span></NavLink>:<span className="primary-pill disabled" key={area} aria-disabled="true" aria-label={`${label}: select a project first`} title="Select a project first"><NavIcon name={area}/><span className="primary-label">{label}</span></span>)}
+    </nav><div className="primary-bottom">{root&&<NavLink className="primary-pill" to={`${root}/settings`} title="Project settings" aria-label="Project settings"><NavIcon name="settings"/><span className="primary-label">Settings</span></NavLink>}
+      <span className="primary-account" title={`${me.user.display_name} (${me.user.email})`}>{me.user.display_name}</span>
+      {project&&<ProjectConnection/>}
+      <button className="primary-pill" aria-label={`Switch to ${theme==='dark'?'light':'dark'} theme`} title="Switch theme" onClick={()=>setTheme(theme==='dark'?'light':'dark')}><NavIcon name="theme"/><span className="primary-label">{theme==='dark'?'Light':'Dark'}</span></button>
+      <button className="primary-pill" aria-label="Sign out" title="Sign out" disabled={action.busy} onClick={()=>void action.run(logout)}><NavIcon name="logout"/><span className="primary-label">Sign out</span></button><ErrorNotice message={action.error}/>
+    </div></aside><div className="shell-content">{children}</div></div>;
+}
+const iconPaths={
+  project:'M3 7h7l2-3h9v16H3Z M3 8h18',
+  agent:'M4 4h16v12H9l-5 4Z M8 8h8 M8 12h5',
+  tasks:'m3 6 2 2 3-4 M11 6h10 m-18 7 2 2 3-4 M11 13h10 M4 20h17',
+  chat:'M3 3h16v12H8l-5 4Z M9 19h7l5 3V8',
+  settings:'M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8 M12 2v3 m0 14v3 M2 12h3 m14 0h3 M5 5l2 2 m10 10 2 2 M5 19l2-2 M17 7l2-2',
+  theme:'M12 3a9 9 0 1 0 0 18V3Z M12 3a9 9 0 0 1 0 18',
+  logout:'M10 4H4v16h6 M9 12h12 m-5-5 5 5-5 5',
+} as const;
+function NavIcon({name}:{name:keyof typeof iconPaths}) {
+  return <span className="primary-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" focusable="false"><path d={iconPaths[name]}/></svg></span>;
 }

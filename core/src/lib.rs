@@ -79,7 +79,6 @@ pub struct CreateSession {
     pub repo: Option<String>,
     #[serde(default)]
     pub title: Option<String>,
-    pub project_id: Uuid,
     #[serde(default)]
     pub task_id: Option<Uuid>,
     #[serde(default)]
@@ -96,10 +95,9 @@ pub struct CreateSession {
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct Session {
     pub id: Uuid,
-    pub org_id: Uuid,
     pub user_id: Option<Uuid>,
     pub title: String,
-    pub project_id: Option<Uuid>,
+    pub project_id: Uuid,
     pub task_id: Option<Uuid>,
     pub archived: bool,
     #[serde(default)]

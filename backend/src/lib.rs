@@ -6,7 +6,7 @@ mod collaboration;
 pub mod config;
 mod identity;
 mod integrations;
-mod orgs;
+pub mod projects;
 mod realtime;
 mod runtime;
 mod scheduler;
@@ -88,7 +88,7 @@ impl AppState {
     pub async fn validate_runtime_database(&self) -> anyhow::Result<()> {
         if let Some(pool) = &self.db {
             let unsafe_role: bool = sqlx::query_scalar(
-                "SELECT r.rolsuper OR r.rolbypassrls OR r.rolcreaterole OR r.rolcreatedb OR has_schema_privilege(current_user,'public','CREATE') OR EXISTS(SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relkind IN ('r','p') AND c.relname IN ('organizations','memberships','sessions','runs','channels','boards','notes') AND pg_has_role(r.oid,c.relowner,'MEMBER')) FROM pg_roles r WHERE r.rolname=current_user"
+                "SELECT r.rolsuper OR r.rolbypassrls OR r.rolcreaterole OR r.rolcreatedb OR has_schema_privilege(current_user,'public','CREATE') OR EXISTS(SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relkind IN ('r','p') AND c.relname IN ('projects','memberships','sessions','runs','channels','boards','notes') AND pg_has_role(r.oid,c.relowner,'MEMBER')) FROM pg_roles r WHERE r.rolname=current_user"
             ).fetch_one(pool).await?;
             anyhow::ensure!(
                 !unsafe_role,
@@ -171,11 +171,11 @@ fn routes(state: AppState) -> Router {
         .unwrap_or_else(|_| header::HeaderValue::from_static("default-src 'self'; object-src 'none'; frame-ancestors 'none'"));
     Router::new()
         .merge(identity::router())
-        .merge(orgs::router())
+        .merge(projects::router())
         .merge(collaboration::router())
         .merge(realtime::router())
-        .nest("/api/v2/orgs/{org_id}", api::router().merge(integrations::router()))
-        .route("/docs", get(|| async { Html("<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><title>Starkbot API</title><h1>Starkbot organization API</h1><p><a href=\"/api/v2/openapi.json\">OpenAPI contract</a></p><p>Browser requests use revocable Google-backed sessions and CSRF protection. Native clients use organization-bound Bearer keys. WebSockets: /api/v2/orgs/{org_id}/realtime. Keys never belong in URL queries.</p></html>") }))
+        .nest("/api/v2/projects/{project_id}", api::router().merge(integrations::router()))
+        .route("/docs", get(|| async { Html("<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><title>Starkbot API</title><h1>Starkbot project API</h1><p><a href=\"/api/v2/openapi.json\">OpenAPI contract</a></p><p>Browser requests use revocable Google-backed sessions and CSRF protection. Native clients use project-bound Bearer keys. WebSockets: /api/v2/projects/{project_id}/realtime. Keys never belong in URL queries.</p></html>") }))
         .route("/health/live", get(api::live))
         .route("/health/ready", get(api::ready))
         .route("/api/v2/health/live", get(api::live))
@@ -184,7 +184,7 @@ fn routes(state: AppState) -> Router {
             let mut doc = ApiDoc::openapi();
             doc.merge(collaboration::CollaborationDoc::openapi());
             doc.merge(identity::IdentityDoc::openapi());
-            doc.merge(orgs::OrgDoc::openapi());
+            doc.merge(projects::ProjectDoc::openapi());
             doc.merge(integrations::IntegrationDoc::openapi());
             Json(doc)
         }))

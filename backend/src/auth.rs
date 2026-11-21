@@ -173,7 +173,7 @@ impl Identity {
         {
             return Err(ApiError::forbidden());
         }
-        sqlx::query("SELECT set_config('starkbot.user_id',$1,true)")
+        sqlx::query("SELECT set_config('app.user_id',$1,true)")
             .bind(self.user_id.to_string())
             .execute(&mut *tx)
             .await?;
@@ -244,7 +244,7 @@ impl FromRequestParts<AppState> for Identity {
 }
 #[derive(Clone, Debug)]
 pub struct Principal {
-    pub org_id: Uuid,
+    pub project_id: Uuid,
     pub user_id: Uuid,
     pub membership_id: Uuid,
     pub membership_version: i64,
@@ -255,7 +255,7 @@ pub struct Principal {
 }
 impl Principal {
     pub fn control(&self) -> ApiResult<()> {
-        if matches!(self.role.as_str(), "owner" | "admin" | "member")
+        if matches!(self.role.as_str(), "admin" | "member")
             && matches!(self.scope.as_str(), "control" | "admin")
         {
             Ok(())
@@ -264,7 +264,7 @@ impl Principal {
         }
     }
     pub fn admin(&self) -> ApiResult<()> {
-        if matches!(self.role.as_str(), "owner" | "admin") && self.scope == "admin" {
+        if self.role == "admin" && self.scope == "admin" {
             Ok(())
         } else {
             Err(ApiError::forbidden())
@@ -282,7 +282,7 @@ impl Principal {
             state,
             self.credential_id,
             &self.credential_kind,
-            self.org_id,
+            self.project_id,
         )
         .await
     }
@@ -290,11 +290,40 @@ impl Principal {
         &self,
         state: &'a AppState,
     ) -> ApiResult<Transaction<'a, Postgres>> {
+        self.begin_transaction(state, false).await
+    }
+    /// Membership mutations serialize on the project before locking caller authority.
+    /// Taking these locks in reverse order deadlocks concurrent admin self-removals.
+    pub async fn membership_transaction<'a>(
+        &self,
+        state: &'a AppState,
+    ) -> ApiResult<Transaction<'a, Postgres>> {
+        self.begin_transaction(state, true).await
+    }
+    async fn begin_transaction<'a>(
+        &self,
+        state: &'a AppState,
+        lock_project: bool,
+    ) -> ApiResult<Transaction<'a, Postgres>> {
         let mut tx = state.pool()?.begin().await?;
+        sqlx::query(
+            "SELECT set_config('app.project_id',$1,true),set_config('app.user_id',$2,true)",
+        )
+        .bind(self.project_id.to_string())
+        .bind(self.user_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+        if lock_project {
+            sqlx::query("SELECT id FROM projects WHERE id=$1 FOR NO KEY UPDATE")
+                .bind(self.project_id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(ApiError::forbidden)?;
+        }
         let row = sqlx::query("SELECT * FROM starkbot_lock_principal($1,$2,$3)")
             .bind(self.credential_id)
             .bind(&self.credential_kind)
-            .bind(self.org_id)
+            .bind(self.project_id)
             .fetch_optional(&mut *tx)
             .await?
             .ok_or_else(ApiError::forbidden)?;
@@ -306,26 +335,19 @@ impl Principal {
         {
             return Err(ApiError::forbidden());
         }
-        sqlx::query(
-            "SELECT set_config('starkbot.org_id',$1,true),set_config('starkbot.user_id',$2,true)",
-        )
-        .bind(self.org_id.to_string())
-        .bind(self.user_id.to_string())
-        .execute(&mut *tx)
-        .await?;
         Ok(tx)
     }
 }
-async fn resolve(state: &AppState, id: Uuid, kind: &str, org: Uuid) -> ApiResult<Principal> {
+async fn resolve(state: &AppState, id: Uuid, kind: &str, project: Uuid) -> ApiResult<Principal> {
     let row = sqlx::query("SELECT * FROM starkbot_principal($1,$2,$3)")
         .bind(id)
         .bind(kind)
-        .bind(org)
+        .bind(project)
         .fetch_optional(state.pool()?)
         .await?
         .ok_or_else(ApiError::forbidden)?;
     Ok(Principal {
-        org_id: org,
+        project_id: project,
         user_id: row.try_get("user_id")?,
         membership_id: row.try_get("membership_id")?,
         membership_version: row.try_get("membership_version")?,
@@ -336,21 +358,21 @@ async fn resolve(state: &AppState, id: Uuid, kind: &str, org: Uuid) -> ApiResult
     })
 }
 #[derive(Deserialize)]
-struct OrgPath {
-    org_id: Uuid,
+struct ProjectPath {
+    project_id: Uuid,
 }
 impl FromRequestParts<AppState> for Principal {
     type Rejection = ApiError;
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> ApiResult<Self> {
         let identity = Identity::from_request_parts(parts, state).await?;
-        let Path(path) = Path::<OrgPath>::from_request_parts(parts, state)
+        let Path(path) = Path::<ProjectPath>::from_request_parts(parts, state)
             .await
-            .map_err(|_| ApiError::bad("organization path required"))?;
+            .map_err(|_| ApiError::bad("project path required"))?;
         resolve(
             state,
             identity.credential_id,
             &identity.credential_kind,
-            path.org_id,
+            path.project_id,
         )
         .await
     }

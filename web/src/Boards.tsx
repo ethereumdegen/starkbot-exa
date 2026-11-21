@@ -1,22 +1,24 @@
-import { useEffect, useRef, useState, type PointerEvent } from 'react';
-import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { useEffect, useId, useRef, useState, type PointerEvent } from 'react';
+import { Link, useLocation, useParams, useSearchParams } from 'react-router-dom';
 import { z } from 'zod';
 import { api, errorText, uuid, type Data } from './transport';
 import { boardListSchema, boardSnapshot, date, memberSchema, noteDetail, sessionSchema, type Note } from './models';
-import { ErrorNotice, Loading, useAction, useOrg, useResource } from './state';
+import { ErrorNotice, Loading, SecondarySidebar, useAction, useProjectNavigate, useProjectScope, useResource } from './state';
 import { useProject } from './Projects';
+import './Boards.css';
 const boardsSchema=boardListSchema,membersSchema=z.array(memberSchema),sessionsSchema=z.array(sessionSchema);
 const colors=['yellow','blue','green','pink','purple','orange'];
 const placementFields: ('x'|'y'|'width'|'height')[]=['x','y','width','height'];
 type Move = {note:Note;payload:Data;error?:string};
 export function BoardsPage() {
- const {base,orgId,command,realtime,canWrite}=useOrg();const project=useProject();const {boardId}=useParams();const [params,setParams]=useSearchParams();const navigate=useNavigate();const projectPath=`/orgs/${orgId}/projects/${project.id}`;
- const boards=useResource(`${base}/boards?project_id=${encodeURIComponent(project.id)}&limit=100`,boardsSchema,'org',orgId,'boards');const board=useResource(boardId?`${base}/boards/${boardId}?limit=100`:null,boardSnapshot,'board',boardId,'notes');
+ const {base,projectId,command,realtime,canWrite}=useProjectScope();const project=useProject();const {boardId}=useParams();const [params]=useSearchParams();const navigate=useProjectNavigate();const location=useLocation();const projectPath=`/projects/${project.id}`;
+ const selectNote=(id?:string)=>{const next=new URLSearchParams(params);if(id)next.set('note',id);else next.delete('note');navigate({pathname:location.pathname,search:next.toString(),hash:location.hash});};
+ const boards=useResource(`${base}/boards?limit=100`,boardsSchema,'project',projectId,'boards');const board=useResource(boardId?`${base}/boards/${boardId}?limit=100`:null,boardSnapshot,'board',boardId,'notes');
  const currentBoard=board.data&&board.data.board.id===boardId&&board.data.board.project_id===project.id?board.data:undefined;
  const boardMismatch=board.data&&board.data.board.id===boardId&&board.data.board.project_id!==project.id?board.data.board:undefined;
  const [view,setView]=useState('canvas');const [zoom,setZoom]=useState(1);const [showArchived,setShowArchived]=useState(false);const [moves,setMoves]=useState<Record<string,Move>>({});const [viewport,setViewport]=useState({x:0,y:0,width:1800,height:1200});const [dragging,setDragging]=useState<Record<string,{x:number;y:number;user:string;until:number}>>({});const canvas=useRef<HTMLDivElement>(null);const action=useAction();const dragAt=useRef(0);
  const [edits,setEdits]=useState<Record<string,Note>>({});
- useEffect(()=>{const first=boards.data?.boards.find(item=>item.project_id===project.id);if(!boardId&&first)navigate(`${projectPath}/boards/${first.id}`,{replace:true});},[boardId,boards.data?.boards,project.id,projectPath,navigate]);
+ useEffect(()=>{const first=boards.data?.boards.find(item=>item.project_id===project.id);if(!boardId&&first)navigate({pathname:`${projectPath}/tasks/${first.id}`,search:location.search,hash:location.hash},{replace:true});},[boardId,boards.data?.boards,project.id,projectPath,navigate]);
  useEffect(()=>{setMoves({});setEdits({});setDragging({});},[boardId,project.id]);
  useEffect(()=>{if(!realtime||!currentBoard)return;const off=realtime.ephemeral(frame=>{if(frame.type!=='ephemeral'||frame.kind!=='drag'||frame.resource_id!==currentBoard.board.id)return;const parsed=z.object({value:z.object({note_id:z.string(),x:z.number(),y:z.number()})}).safeParse(frame.data);if(parsed.success){const value=parsed.data.value;setDragging(current=>({...current,[value.note_id]:{x:value.x,y:value.y,user:typeof frame.user_id==='string'?frame.user_id:'Teammate',until:Date.now()+3000}}));}});const timer=window.setInterval(()=>setDragging(current=>Object.fromEntries(Object.entries(current).filter(([,entry])=>entry.until>Date.now()))),1000);return()=>{off();clearInterval(timer);};},[realtime,currentBoard?.board.id]);
  const notes=(currentBoard?.notes||[]).map(note=>{const placed=moves[note.id]?.note||note;const edit=edits[note.id];return edit?{...placed,title:edit.title,body:edit.body,color:edit.color,labels:edit.labels,checklist:edit.checklist,assignee_id:edit.assignee_id,due_date:edit.due_date}:placed;}).filter(note=>showArchived||!note.archived);
@@ -32,55 +34,105 @@ export function BoardsPage() {
   const cancel=()=>{element.removeEventListener('pointermove',move);element.removeEventListener('pointerup',finish);element.removeEventListener('pointercancel',cancel);setMoves(current=>{const next={...current};delete next[note.id];return next;});};
   element.addEventListener('pointermove',move);element.addEventListener('pointerup',finish,{once:true});element.addEventListener('pointercancel',cancel,{once:true});
  };
- const createNote=(column?:string)=>{const title=prompt('Task title');if(title)void action.run(async()=>{const result=await command('note.create',boardId!,{title,body:'',color:'yellow',x:viewport.x/zoom+40,y:viewport.y/zoom+40,...(column?{column_id:column}:{})});await board.refresh();if(result.note)setParams({note:result.note.id});});};
+ const createNote=async(text:string,column?:string)=>{
+  const body=text.trim();
+  let title='',length=0;
+  for(const character of body){if(character==='\n'||character==='\r'||length===300)break;title+=character;length++;}
+  const result=await command('note.create',boardId!,{title,body,color:'yellow',x:viewport.x/zoom+40,y:viewport.y/zoom+40,...(column?{column_id:column}:{})});
+  if(result.note){const note=result.note;board.setData(current=>current&&current.board.id===boardId&&current.board.project_id===project.id?{...current,notes:[...current.notes.filter(item=>item.id!==note.id),note]}:current);}
+  void board.refresh().catch(()=>{});
+ };
  const sorted=(column:string|null)=>notes.filter(note=>(note.column_id||null)===column).sort((a,b)=>BigInt(a.rank)<BigInt(b.rank)?-1:1);
- const taskCard=(note:Note)=><><div className="note-title" onPointerDown={event=>view==='canvas'&&pointer(event,note)}><strong>{note.title}</strong><button aria-label={`Open ${note.title}`} onPointerDown={e=>e.stopPropagation()} onClick={()=>setParams({note:note.id})}>Open</button></div><p>{note.body.slice(0,220)}</p><div className="note-tags">{note.labels.map(label=><span key={label}>{label}</span>)}{note.due_date&&<time>{note.due_date.slice(0,10)}</time>}{note.archived&&<span>Archived</span>}</div>{view==='kanban'&&canWrite&&<><label className="sr-only" htmlFor={`column-${note.id}`}>Move {note.title} to column</label><select id={`column-${note.id}`} value={note.column_id||''} onChange={e=>void commit(note,{column_id:e.target.value||null})}><option value="">Unassigned</option>{board.data?.columns.map(column=><option key={column.id} value={column.id}>{column.name}</option>)}</select><div className="inline-actions"><button onClick={()=>{const previous=sorted(note.column_id||null);const index=previous.findIndex(item=>item.id===note.id);if(index>0)void commit(note,{column_id:note.column_id,before_id:previous[index-1].id});}}>Move earlier</button><button onClick={()=>{const next=sorted(note.column_id||null);const index=next.findIndex(item=>item.id===note.id);if(index>=0&&index<next.length-1)void commit(note,{column_id:note.column_id,after_id:next[index+1].id});}}>Move later</button></div></>}{moves[note.id]?.error&&<div className="move-conflict" role="alert"><p>Move not saved: {moves[note.id].error}. Your proposed placement is retained.</p><button onClick={()=>{const current=board.data?.notes.find(item=>item.id===note.id);if(current)void commit(current,moves[note.id].payload);}}>Reapply to current revision</button><button onClick={()=>setMoves(current=>{const next={...current};delete next[note.id];return next;})}>Use server placement</button></div>}{view==='canvas'&&canWrite&&<button className="resize-handle" aria-label={`Resize ${note.title}; use details for numeric dimensions`} onPointerDown={e=>pointer(e,note,true)}>↘</button>}</>;
- return <main className="workspace split">
-  <aside className="sidebar"><h2>Task boards</h2><ErrorNotice message={boards.error}/>
-   {boards.data?.boards.filter(item=>item.project_id===project.id).map(item=><Link className={`resource-link ${item.id===boardId?'selected':''}`} to={`${projectPath}/boards/${item.id}`} key={item.id}>{item.name}</Link>)}
-   {canWrite&&<form className="compact-form" onSubmit={e=>{e.preventDefault();const form=e.currentTarget;const name=String(new FormData(form).get('name')||'');void action.run(async()=>{const created=await command('board.create',orgId,{name,project_id:project.id});await boards.refresh();form.reset();if(created.board)navigate(`/orgs/${orgId}/projects/${created.board.project_id}/boards/${created.board.id}`);});}}><label>New board<input name="name" required maxLength={120}/></label><button disabled={action.busy}>Create board</button></form>}
-   {boards.hasMore&&<button onClick={()=>void action.run(boards.loadMore)}>Load more boards</button>}
-  </aside>
+ const taskCard=(note:Note)=><><div className="note-title" onPointerDown={event=>view==='canvas'&&pointer(event,note)}><strong>{note.title}</strong><button className="task-open" aria-label={`Open ${note.title}`} aria-expanded={params.get('note')===note.id} onPointerDown={e=>e.stopPropagation()} onClick={()=>selectNote(note.id)}>Open</button></div>{note.body.trim()!==note.title.trim()&&<p>{note.body.slice(0,220)}</p>}<div className="note-tags">{note.labels.map(label=><span key={label}>{label}</span>)}{note.due_date&&<time>{note.due_date.slice(0,10)}</time>}{note.archived&&<span>Archived</span>}</div>{view==='kanban'&&canWrite&&<><label className="sr-only" htmlFor={`column-${note.id}`}>Move {note.title} to column</label><select id={`column-${note.id}`} value={note.column_id||''} onChange={e=>void commit(note,{column_id:e.target.value||null})}><option value="">Unassigned</option>{board.data?.columns.map(column=><option key={column.id} value={column.id}>{column.name}</option>)}</select><div className="inline-actions"><button onClick={()=>{const previous=sorted(note.column_id||null);const index=previous.findIndex(item=>item.id===note.id);if(index>0)void commit(note,{column_id:note.column_id,before_id:previous[index-1].id});}}>Move earlier</button><button onClick={()=>{const next=sorted(note.column_id||null);const index=next.findIndex(item=>item.id===note.id);if(index>=0&&index<next.length-1)void commit(note,{column_id:note.column_id,after_id:next[index+1].id});}}>Move later</button></div></>}{moves[note.id]?.error&&<div className="move-conflict" role="alert"><p>Move not saved: {moves[note.id].error}. Your proposed placement is retained.</p><button onClick={()=>{const current=board.data?.notes.find(item=>item.id===note.id);if(current)void commit(current,moves[note.id].payload);}}>Reapply to current revision</button><button onClick={()=>setMoves(current=>{const next={...current};delete next[note.id];return next;})}>Use server placement</button></div>}{view==='canvas'&&canWrite&&<button className="resize-handle" aria-label={`Resize ${note.title}; use details for numeric dimensions`} onPointerDown={e=>pointer(e,note,true)}>↘</button>}</>;
+ return <main className="workspace split board-workspace">
+  <SecondarySidebar label="Task boards"><h2>Task boards</h2><ErrorNotice message={boards.error}/>
+   {boards.data?.boards.filter(item=>item.project_id===project.id).map(item=><Link className={`resource-link ${item.id===boardId?'selected':''}`} to={`${projectPath}/tasks/${item.id}`} key={item.id}>{item.name}</Link>)}
+   {canWrite&&<form className="compact-form" onSubmit={e=>{e.preventDefault();const form=e.currentTarget;const name=String(new FormData(form).get('name')||'');void action.run(async()=>{const created=await command('board.create',projectId,{name});await boards.refresh();form.reset();if(created.board)navigate(`/projects/${created.board.project_id}/tasks/${created.board.id}`);});}}><label>New board<input name="name" required maxLength={120}/></label><button disabled={action.busy}>Create board</button></form>}
+   {boards.hasMore&&<button onClick={()=>void action.run(boards.loadMore)}>Load more boards</button>}</SecondarySidebar>
   <section className="main-panel board-panel"><ErrorNotice message={action.error||board.error}/><Loading loading={board.loading&&!!boardId}/>
-   {boardMismatch?<div className="empty" role="alert"><h1>Board belongs to another project</h1><p>This board is not in {project.name}. Open its project to view and edit it.</p><Link className="button" to={`/orgs/${orgId}/projects/${boardMismatch.project_id}/boards/${boardMismatch.id}`}>Open board in its project</Link></div>:currentBoard?<>
-    <header className="page-header"><div><h1>{currentBoard.board.name}</h1><p className="muted">One task model. Two ways to work.</p></div><div className="toolbar"><div className="segmented" role="group" aria-label="Board view"><button aria-pressed={view==='canvas'} onClick={()=>setView('canvas')}>Canvas</button><button aria-pressed={view==='kanban'} onClick={()=>setView('kanban')}>Kanban</button></div><label className="check"><input type="checkbox" checked={showArchived} onChange={e=>setShowArchived(e.target.checked)}/>Archived</label>{view==='canvas'&&<label>Zoom<select value={zoom} onChange={e=>setZoom(Number(e.target.value))}>{[0.5,0.75,1,1.25,1.5].map(value=><option key={value} value={value}>{value*100}%</option>)}</select></label>}{canWrite&&<button className="primary" onClick={()=>createNote()}>New task</button>} {board.hasMore&&<button onClick={()=>void action.run(board.loadMore)}>Load more tasks</button>}</div></header>
+   {boardMismatch?<div className="empty" role="alert"><h1>Board belongs to another project</h1><p>This board is not in {project.name}. Open its project to view and edit it.</p><Link className="button" to={{pathname:`/projects/${boardMismatch.project_id}/tasks/${boardMismatch.id}`,search:location.search,hash:location.hash}}>Open board in its project</Link></div>:currentBoard?<>
+    <header className="page-header"><div><h1>{currentBoard.board.name}</h1><p className="muted">Capture a task. Add the details when you need them.</p></div><div className="toolbar"><div className="segmented" role="group" aria-label="Board view"><button aria-pressed={view==='canvas'} onClick={()=>setView('canvas')}>Canvas</button><button aria-pressed={view==='kanban'} onClick={()=>setView('kanban')}>Kanban</button></div><label className="check"><input type="checkbox" checked={showArchived} onChange={e=>setShowArchived(e.target.checked)}/>Archived</label>{view==='canvas'&&<label>Zoom<select value={zoom} onChange={e=>setZoom(Number(e.target.value))}>{[0.5,0.75,1,1.25,1.5].map(value=><option key={value} value={value}>{value*100}%</option>)}</select></label>} {board.hasMore&&<button onClick={()=>void action.run(board.loadMore)}>Load more tasks</button>}</div></header>
+    {canWrite&&<QuickAddTask key={`${boardId}:quick-add`} onCreate={text=>createNote(text)}/>}
     {view==='canvas'?<>
      <p className="canvas-help">Drag a title to move, use the corner to resize, or focus a note and use arrow keys (Shift: 50px). Enter opens details. Scroll to pan.</p>
      <div className="canvas-scroll" ref={canvas} onScroll={e=>setViewport({x:e.currentTarget.scrollLeft,y:e.currentTarget.scrollTop,width:e.currentTarget.clientWidth,height:e.currentTarget.clientHeight})}><div className="canvas-space" style={{width:Math.max(2400,...notes.map(note=>note.x+note.width+400))*zoom,height:Math.max(1600,...notes.map(note=>note.y+note.height+400))*zoom}}><div className="canvas-scaled" style={{transform:`scale(${zoom})`}}>
-      {notes.filter(note=>note.x*zoom<(viewport.x+viewport.width+500)&&(note.x+note.width)*zoom>viewport.x-500&&note.y*zoom<viewport.y+viewport.height+500&&(note.y+note.height)*zoom>viewport.y-500).map(note=><article tabIndex={0} role="group" aria-label={`${note.title}. Use arrows to move and Enter for details.`} className={`sticky color-${colors.includes(note.color)?note.color:'yellow'} ${moves[note.id]?'pending':''}`} key={note.id} style={{left:note.x,top:note.y,width:note.width,height:note.height}} onKeyDown={e=>{if(e.target!==e.currentTarget)return;if(e.key==='Enter'){setParams({note:note.id});return;}if(!canWrite||!['ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].includes(e.key))return;e.preventDefault();const step=e.shiftKey?50:10;void commit(note,{x:Math.max(0,note.x+(e.key==='ArrowRight'?step:e.key==='ArrowLeft'?-step:0)),y:Math.max(0,note.y+(e.key==='ArrowDown'?step:e.key==='ArrowUp'?-step:0))});}}>{taskCard(note)}</article>)}
+      {notes.filter(note=>note.x*zoom<(viewport.x+viewport.width+500)&&(note.x+note.width)*zoom>viewport.x-500&&note.y*zoom<(viewport.y+viewport.height+500)&&(note.y+note.height)*zoom>viewport.y-500).map(note=><article tabIndex={0} role="group" data-note-id={note.id} aria-label={`${note.title}. Use arrows to move and Enter for details.`} className={`sticky color-${colors.includes(note.color)?note.color:'yellow'} ${moves[note.id]?'pending':''} ${params.get('note')===note.id?'task-selected':''}`} key={note.id} style={{left:note.x,top:note.y,width:note.width,height:note.height}} onKeyDown={e=>{if(e.target!==e.currentTarget)return;if(e.key==='Enter'){selectNote(note.id);return;}if(!canWrite||!['ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].includes(e.key))return;e.preventDefault();const step=e.shiftKey?50:10;void commit(note,{x:Math.max(0,note.x+(e.key==='ArrowRight'?step:e.key==='ArrowLeft'?-step:0)),y:Math.max(0,note.y+(e.key==='ArrowDown'?step:e.key==='ArrowUp'?-step:0))});}}>{taskCard(note)}</article>)}
       {Object.entries(dragging).map(([id,value])=><div key={id} className="drag-ghost" style={{left:value.x,top:value.y}}>Teammate moving task</div>)}
      </div></div></div>
     </>:<div className="kanban">
      {[{id:'',name:'Unassigned',version:0},...currentBoard.columns].map((column,index)=><section className="kanban-column" key={column.id} aria-label={column.name} onDragOver={e=>e.preventDefault()} onDrop={e=>{e.preventDefault();const id=e.dataTransfer.getData('text/plain');const note=notes.find(item=>item.id===id);if(note&&canWrite)void commit(note,{column_id:column.id||null});}}>
       <header><h2>{column.name} <span className="badge">{sorted(column.id||null).length}</span></h2>{canWrite&&column.id&&<details><summary>Column actions</summary><button onClick={()=>{const name=prompt('Column name',column.name);if(name)void action.run(async()=>{await command('column.update',boardId!,{column_id:column.id,name,expected_version:column.version});await board.refresh();});}}>Rename</button>{index>1&&<button onClick={()=>void action.run(async()=>{await command('column.move',boardId!,{column_id:column.id,expected_version:column.version,before_id:currentBoard.columns[index-2].id});await board.refresh();})}>Move left</button>}<button onClick={()=>{if(confirm('Delete column? Its tasks will move to Unassigned.'))void action.run(async()=>{await command('column.delete',boardId!,{column_id:column.id,expected_version:column.version});await board.refresh();});}}>Delete column</button></details>}</header>
-      {sorted(column.id||null).map(note=><article className={`kanban-card color-${colors.includes(note.color)?note.color:'yellow'}`} key={note.id} draggable={canWrite} onDragStart={e=>e.dataTransfer.setData('text/plain',note.id)}>{taskCard(note)}</article>)}
-      {canWrite&&<button onClick={()=>createNote(column.id||undefined)}>Add task</button>}
+      {sorted(column.id||null).map(note=><article data-note-id={note.id} className={`kanban-card color-${colors.includes(note.color)?note.color:'yellow'} ${params.get('note')===note.id?'task-selected':''}`} key={note.id} draggable={canWrite} onDragStart={e=>e.dataTransfer.setData('text/plain',note.id)}>{taskCard(note)}</article>)}
+      {canWrite&&<QuickAddTask key={`${boardId}:${column.id}`} compact onCreate={text=>createNote(text,column.id||undefined)}/>}
      </section>)}
      {canWrite&&<button className="add-column" onClick={()=>{const name=prompt('Column name');if(name)void action.run(async()=>{await command('column.create',boardId!,{name});await board.refresh();});}}>Add column</button>}
     </div>}
    </>:<div className="empty"><h1>Make work visible</h1><p>Select a board or create your team's first canvas.</p></div>}
   </section>
-  {params.get('note')&&currentBoard&&<NoteDetails key={`${project.id}:${currentBoard.board.id}:${params.get('note')}`} id={params.get('note')!} boardId={currentBoard.board.id} close={()=>setParams({})} refreshed={board.refresh} optimistic={note=>setEdits(current=>{const next={...current};const id=params.get('note')!;if(note)next[id]=note;else delete next[id];return next;})}/>}
+  {params.get('note')&&currentBoard&&<TaskSidebar key={`${project.id}:${currentBoard.board.id}:${params.get('note')}`} id={params.get('note')!} boardId={currentBoard.board.id} close={()=>selectNote()} refreshed={board.refresh} optimistic={note=>setEdits(current=>{const next={...current};const id=params.get('note')!;if(note)next[id]=note;else delete next[id];return next;})}/>}
  </main>;
 }
-function NoteDetails({id,boardId,close,refreshed,optimistic}:{id:string;boardId:string;close:()=>void;refreshed:()=>Promise<void>;optimistic:(note:Note|null)=>void}) {
- const {orgId,base,command,canWrite}=useOrg();const project=useProject();const navigate=useNavigate();const detail=useResource(`${base}/notes/${id}`,noteDetail,'board',boardId);const members=useResource(`${base}/members`,membersSchema);const sessions=useResource(`${base}/sessions?project_id=${encodeURIComponent(project.id)}&limit=100`,sessionsSchema,undefined,undefined,'id');const [draft,setDraft]=useState<Note>();const [baseVersion,setBaseVersion]=useState(0);const [comment,setComment]=useState('');const [session,setSession]=useState('');const [message,setMessage]=useState('');const [saving,setSaving]=useState(false);const action=useAction();
+
+function QuickAddTask({onCreate,compact=false}:{onCreate:(text:string)=>Promise<void>;compact?:boolean}) {
+ const [text,setText]=useState('');const [open,setOpen]=useState(!compact);const [saving,setSaving]=useState(false);const [error,setError]=useState('');
+ const field=useRef<HTMLTextAreaElement>(null);const trigger=useRef<HTMLButtonElement>(null);const submitting=useRef(false);const id=useId();
+ useEffect(()=>{if(compact&&open)field.current?.focus();},[compact,open]);
+ const submit=async()=>{
+  if(!text.trim()||submitting.current)return;
+  submitting.current=true;setSaving(true);setError('');
+  try{await onCreate(text);setText('');}
+  catch(reason){setError(errorText(reason));}
+  finally{submitting.current=false;setSaving(false);requestAnimationFrame(()=>field.current?.focus());}
+ };
+ if(!open)return <button ref={trigger} className="task-quick-add-toggle" onClick={()=>setOpen(true)}>+ Add task</button>;
+ return <form className={`task-quick-add ${compact?'task-quick-add-compact':''}`} aria-label="Add a task" onSubmit={event=>{event.preventDefault();void submit();}}>
+  <label className="sr-only" htmlFor={id}>Task text</label>
+  <textarea id={id} ref={field} rows={compact?3:1} value={text} maxLength={64000} disabled={saving} placeholder="Add a task…" onChange={event=>setText(event.target.value)} onKeyDown={event=>{
+   if(event.nativeEvent.isComposing||event.nativeEvent.keyCode===229)return;
+   if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();void submit();}
+   if(event.key==='Escape'&&compact&&!saving){event.preventDefault();setOpen(false);requestAnimationFrame(()=>trigger.current?.focus());}
+  }}/>
+  <div className="task-quick-add-actions"><button className="primary" disabled={saving||!text.trim()}>{saving?'Adding…':'Add task'}</button>{compact&&<button type="button" disabled={saving} onClick={()=>{setOpen(false);requestAnimationFrame(()=>trigger.current?.focus());}}>Cancel</button>}</div>
+  {error&&<p className="task-quick-add-error" role="alert">{error}</p>}
+ </form>;
+}
+
+function TaskSidebar({id,boardId,close,refreshed,optimistic}:{id:string;boardId:string;close:()=>void;refreshed:()=>Promise<void>;optimistic:(note:Note|null)=>void}) {
+ const {projectId,base,command,canWrite}=useProjectScope();const project=useProject();const navigate=useProjectNavigate();const detail=useResource(`${base}/notes/${id}`,noteDetail,'board',boardId);const members=useResource(`${base}/members`,membersSchema);const sessions=useResource(`${base}/sessions?limit=100`,sessionsSchema,undefined,undefined,'id');const [draft,setDraft]=useState<Note>();const [baseVersion,setBaseVersion]=useState(0);const [comment,setComment]=useState('');const [session,setSession]=useState('');const [message,setMessage]=useState('');const [saving,setSaving]=useState(false);const action=useAction();
  const currentDetail=detail.data?.note.id===id&&detail.data.note.board_id===boardId?detail.data:undefined;
  const [placementRevision,setPlacementRevision]=useState<number>();
+ const sidebar=useRef<HTMLElement>(null);const [mobile,setMobile]=useState(()=>window.matchMedia('(max-width:800px)').matches);
+ useEffect(()=>{const media=window.matchMedia('(max-width:800px)');const change=()=>setMobile(media.matches);media.addEventListener('change',change);return()=>media.removeEventListener('change',change);},[]);
+ useEffect(()=>{if(!mobile)return;const overflow=document.body.style.overflow;document.body.style.overflow='hidden';return()=>{document.body.style.overflow=overflow;};},[mobile]);
+ useEffect(()=>{
+  const panel=sidebar.current;if(!panel)return;
+  panel.focus({preventScroll:true});
+  const controls=()=>[...panel.querySelectorAll<HTMLElement>('button:not(:disabled),input:not(:disabled),textarea:not(:disabled),select:not(:disabled),summary,a[href]')].filter(element=>element.getClientRects().length);
+  const keys=(event:KeyboardEvent)=>{
+   if(event.key==='Escape'&&(mobile||panel.contains(event.target as Node))){event.preventDefault();close();}
+   if(mobile&&event.key==='Tab'){const items=controls();const first=items[0],last=items.at(-1);if(event.shiftKey&&(document.activeElement===first||document.activeElement===panel)){event.preventDefault();last?.focus();}else if(!event.shiftKey&&(document.activeElement===last||document.activeElement===panel)){event.preventDefault();first?.focus();}}
+  };
+  const focus=(event:FocusEvent)=>{if(mobile&&event.target instanceof Node&&!panel.contains(event.target))panel.focus({preventScroll:true});};
+  document.addEventListener('keydown',keys);document.addEventListener('focusin',focus);
+  return()=>{document.removeEventListener('keydown',keys);document.removeEventListener('focusin',focus);document.querySelector<HTMLButtonElement>(`[data-note-id="${id}"] .task-open`)?.focus({preventScroll:true});};
+ },[id,mobile]);
  useEffect(()=>{if(currentDetail&&!draft){setDraft(currentDetail.note);setBaseVersion(currentDetail.note.version);setPlacementRevision(currentDetail.note.placement_version);}},[currentDetail,draft]);
  const update=(value:Partial<Note>)=>setDraft(current=>current?{...current,...value}:current);
- return <div className="modal-backdrop"><section className="modal note-details" role="dialog" aria-modal="true" aria-labelledby="task-heading">
-  <div className="section-title"><h2 id="task-heading">Task details</h2><button onClick={close} aria-label="Close task details">Close</button></div>
+ return <aside ref={sidebar} className="task-detail-sidebar" role={mobile?'dialog':undefined} aria-modal={mobile?true:undefined} aria-labelledby="task-heading" tabIndex={-1}>
+  <header className="task-detail-header"><div><span className="task-detail-eyebrow">On the board</span><h2 id="task-heading">Task details</h2></div><button onClick={close} aria-label="Close task details">×</button></header>
+  <div className="task-detail-content">
   <ErrorNotice message={action.error||detail.error}/><Loading loading={detail.loading}/>
   {detail.data&&!currentDetail&&<ErrorNotice message="This task does not belong to the selected board. Open it from its own board."/>}
   {draft&&currentDetail&&<>
    <form onSubmit={e=>{e.preventDefault();(setSaving(true),optimistic(draft));void action.run(async()=>{await command('note.update',boardId,{note_id:id,expected_version:baseVersion,title:draft.title,body:draft.body,color:draft.color,assignee_id:draft.assignee_id||null,due_date:draft.due_date||null,labels:draft.labels,checklist:draft.checklist}).catch(async reason=>{await detail.refresh();throw reason;});await Promise.all([detail.refresh(),refreshed()]);setBaseVersion(baseVersion+1);}).finally(()=>{setSaving(false);optimistic(null);});}}>
     <fieldset disabled={!canWrite||saving}><legend className="sr-only">Task content</legend>
      <label>Title<input required value={draft.title} maxLength={300} onChange={e=>update({title:e.target.value})}/></label><label>Description<textarea value={draft.body} onChange={e=>update({body:e.target.value})} rows={6}/></label>
+     <details className="task-extra-fields"><summary>More details</summary>
      <div className="form-row"><label>Color<select value={draft.color} onChange={e=>update({color:e.target.value})}>{colors.map(color=><option key={color}>{color}</option>)}</select></label><label>Assignee<select value={draft.assignee_id||''} onChange={e=>update({assignee_id:e.target.value||null})}><option value="">Unassigned</option>{members.data?.map(member=><option key={member.user_id} value={member.user_id}>{member.display_name||member.email||member.user_id}</option>)}</select></label><label>Due date<input type="date" value={draft.due_date?.slice(0,10)||''} onChange={e=>update({due_date:e.target.value||null})}/></label></div>
      <label>Labels (comma separated)<input defaultValue={draft.labels.join(', ')} onChange={e=>update({labels:e.target.value.split(',').map(value=>value.trim()).filter(Boolean)})}/></label>
      <h3>Checklist</h3>{draft.checklist.map(item=><div className="checklist-item" key={item.id}><input aria-label={`Complete ${item.text}`} type="checkbox" checked={item.checked} onChange={e=>update({checklist:draft.checklist.map(value=>value.id===item.id?{...value,checked:e.target.checked}:value)})}/><input aria-label="Checklist item text" value={item.text} onChange={e=>update({checklist:draft.checklist.map(value=>value.id===item.id?{...value,text:e.target.value}:value)})}/><button type="button" onClick={()=>update({checklist:draft.checklist.filter(value=>value.id!==item.id)})}>Remove</button></div>)}
      <button type="button" onClick={()=>update({checklist:[...draft.checklist,{id:uuid(),text:'',checked:false}]})}>Add checklist item</button>
+     </details>
     </fieldset>
     {currentDetail.note.version!==baseVersion&&<div className="notice conflict" role="alert"><h3>A teammate changed this task</h3><p>Your draft has not been overwritten. Compare with the current content:</p><strong>{currentDetail.note.title}</strong><pre className="prose">{currentDetail.note.body}</pre><button type="button" onClick={()=>setBaseVersion(currentDetail.note.version)}>Keep my draft, reapply to current revision</button><button type="button" onClick={()=>{setDraft(currentDetail.note);setBaseVersion(currentDetail.note.version);}}>Replace draft with current task</button></div>}
     {canWrite&&<button className="primary" disabled={saving}>Save task draft</button>}
@@ -91,20 +143,21 @@ function NoteDetails({id,boardId,close,refreshed,optimistic}:{id:string;boardId:
     </form>
     {placementRevision!==currentDetail.note.placement_version&&<div className="notice" role="alert">Placement changed; your numeric draft is retained. Current position: {currentDetail.note.x}, {currentDetail.note.y}; size: {currentDetail.note.width} × {currentDetail.note.height}.<button type="button" onClick={()=>setPlacementRevision(currentDetail.note.placement_version)}>Reapply draft to current placement revision</button></div>}
    </details>
-   <section><h3>Linked context</h3>
-    {currentDetail.links.messages.map(item=><Link key={item.id} to={`/orgs/${orgId}/chat/${item.channel_id}#message-${item.id}`}>Chat · {item.body.slice(0,100)}</Link>)}
-    {currentDetail.links.sessions.map(item=>item.project_id?<Link key={item.id} to={`/orgs/${orgId}/projects/${item.project_id}/agent/${item.id}`}>Agent · {item.title}</Link>:<p className="muted" key={item.id}>Agent · {item.title} (legacy session has no project)</p>)}
+   <details className="task-linked-context"><summary>Linked context</summary>
+    {currentDetail.links.messages.map(item=><Link key={item.id} to={`/projects/${projectId}/chat/${item.channel_id}#message-${item.id}`}>Chat · {item.body.slice(0,100)}</Link>)}
+    {currentDetail.links.sessions.map(item=><Link key={item.id} to={`/projects/${item.project_id}/agent/${item.id}`}>Agent · {item.title}</Link>)}
     {canWrite&&<>
-     <button className="button" disabled={action.busy} onClick={()=>void action.run(async()=>{const created=await api(`${base}/sessions`,'POST',{project_id:project.id,task_id:id},undefined,sessionSchema);navigate(`/orgs/${orgId}/projects/${project.id}/agent/${created.id}`);})}>Start coding from task</button>
+     <button className="button" disabled={action.busy} onClick={()=>void action.run(async()=>{const created=await api(`${base}/sessions`,'POST',{task_id:id},undefined,sessionSchema);navigate(`/projects/${project.id}/agent/${created.id}`);})}>Start coding from task</button>
      <ErrorNotice message={sessions.error}/>
      <form onSubmit={e=>{e.preventDefault();void action.run(async()=>{await command('link.create',boardId,{note_id:id,session_id:session});await detail.refresh();setSession('');});}}>
       <label>Attach existing session<select required value={session} onChange={e=>setSession(e.target.value)}><option value="">Select session</option>{sessions.data?.filter(item=>item.project_id===project.id).map(item=><option key={item.id} value={item.id}>{item.title}</option>)}</select>{sessions.hasMore&&<button type="button" onClick={()=>void action.run(sessions.loadMore)}>Load more sessions</button>}</label><button>Attach session</button>
      </form>
      <form onSubmit={e=>{e.preventDefault();void action.run(async()=>{await command('link.create',boardId,{note_id:id,chat_message_id:message});await detail.refresh();setMessage('');});}}><label>Attach chat message ID<input required value={message} onChange={e=>setMessage(e.target.value)}/></label><button>Attach message</button></form>
     </>}
-   </section>
+   </details>
    <section><h3>Comments</h3>{currentDetail.comments.map(item=><article className="comment" key={item.id}><strong>{item.author_name}</strong><time>{date(item.created_at)}</time><p>{item.body}</p></article>)}{canWrite&&<form onSubmit={e=>{e.preventDefault();void action.run(async()=>{await command('note.comment',boardId,{note_id:id,body:comment});setComment('');await detail.refresh();});}}><label>Add a comment<textarea required value={comment} onChange={e=>setComment(e.target.value)}/></label><button disabled={action.busy}>Post comment</button></form>}</section>
    {canWrite&&<button className="danger" onClick={()=>void action.run(async()=>{await command('note.archive',boardId,{note_id:id,expected_version:currentDetail.note.version,archived:!currentDetail.note.archived});await refreshed();close();})}>{currentDetail.note.archived?'Restore task':'Archive task'}</button>}
   </>}
- </section></div>;
+  </div>
+ </aside>;
 }

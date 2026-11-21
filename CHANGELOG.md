@@ -2,28 +2,34 @@
 
 ## Unreleased
 
-### Project-first workspaces
+### Quick-add tasks and sidebar editing
 
-- Add organization project selection before Agent/Task boards, remembered per organization. Each project owns many sessions and boards; directories and native/CLI/evaluation callers require an explicit project.
-- Create projects with a name only and atomically create their same-name chat channel. Backfill project channels without merging ordinary same-name channels; retain historical boards/notes in an explicit Imported legacy boards project.
-- Save draft sessions immediately and select provider/model inside the session. Keep model funding independent of optional Buildr funding; pin exact credentials and preserve revocation, approvals and unknown-outcome fences.
-- Default all five requested execution permissions to on, with CLI opt-outs. Organization policy and current actor authority remain enforced; restrictive internal policy defaults and explicit Spice policies are unchanged.
-- Do not advertise unavailable remote tools on provider-only turns; prevent the implicit repository-instructions read from blocking conversation before its first model response.
+- Replace task-title prompts and automatic editor opening with single-text quick add on Canvas and Kanban. Preserve the full task body, derive a short heading, retain failed drafts and return focus for repeated capture.
+- Replace the centered task modal with a right-docked, nonmodal desktop sidebar. Show title/description first and collapse metadata and linked-context controls until needed.
+- Preserve task fields, comments, placement, archiving, project/session links, viewer restrictions and draft-preserving conflict resolution. Use a full-width, focus-contained editor on narrow screens.
 
-Verification: 69 workspace tests, 53 real-Postgres/Redis backend tests and 2 desktop transport tests passed. Actual Chrome/CLI smoke exercised name-only projects, immediate drafts, two sessions/two boards, project isolation, default requests, automatic channels, migration-preserved notes and corrected project links. The live organization evaluation passed with zero model calls. A controlled streaming-provider regression failed before and passed after the provider-only bootstrap fix; real provider/Buildr acceptance remains separate.
+Verification: TypeScript/Vite production build passed. Chrome with disposable HTTP/WebSocket fixtures exercised single/multiline creation without editor opening, column quick add, failure/empty-input handling, repeated-capture focus, right-docked editing, metadata/checklists, comments, concurrent-edit reapply, read-only permissions and responsive keyboard dismissal. Light/dark layouts were visually inspected. Real-backend and packaged-native acceptance were not rerun for this UI-only change.
 
-### Organization collaboration
+### Project-only workspaces and RBAC
 
-- Replace the single-owner v1 control surface with organization-scoped v2 APIs, Google OIDC accounts, roles, email-bound invitations, revocable browser sessions and membership-version-bound API keys/device approval.
-- Add durable Postgres commands/events/outbox and Redis-assisted WebSockets, replay/resnapshot, bounded subscriptions and temporary multiplayer presence.
-- Add shared channels/replies/search and one sticky-note task model with Canvas/Kanban, assignments, checklists, comments, links and draft-preserving concurrent edits.
-- Add the shared React web/Tauri interface, organization settings, session sidebar and attributed agent controls; migrate CLI, native bridge and Spice clients without v1 aliases.
-- Scope execution to encrypted organization integrations and explicit projects, including empty apps; preserve workspace/branch checks, approval authority, effect journals and unknown-outcome fences.
-- Admit initial instructions only at authorized first claim, retaining rejected submissions as audit rather than executable context. Keep read cursors private; forward migrations safely invalidate old leaked replay prefixes and guard/reset ambiguous derived context caches.
+- Replace organizations with projects as the sole membership, security and execution-policy boundary. Project creators become admins; admin/member/viewer roles, verified-email invitations and last-admin protection are project-scoped.
+- Add the collapsible primary sidebar with selected-project, Agent Chat, Tasks and Chat pills. Project selection/creation opens from the project pill; each domain's secondary sidebar sits immediately to its right.
+- Atomically create name-only projects, creator membership and same-name default chat. Preserve immediate saved sessions, many boards/channels/sessions, inline model selection and all-on requested permissions without bypassing current project policy.
+- Replace all API, CLI, native and Spice scope contracts with project-only paths/keys. Keys cannot create tenants/memberships or access another project of the same user. Keep model/Buildr funding pinned per run, including intentionally absent compute.
+- Replace incremental schema history and imported containers with one clean project-only baseline. The user explicitly authorized the local database/Redis reset; Google/environment configuration remains. This is greenfield-only, not an automatic production upgrade.
+- Reject protected credential data during inline model setup. Remove the obsolete exclusive project lock that could deadlock member turn submission against administrator revocation; retain current authority and funding checks.
 
-Verification: 65 deterministic workspace tests, 44 real-Postgres/Redis backend tests and 2 native transport tests passed. Actual two-user Chrome/CLI smoke exercised invitation, live chat, canvas drag, Kanban movement, conflict-draft preservation, issued/device keys, Redis-loss catch-up, restart durability and blocked-credential claim isolation. The real organization-evaluation command passed with zero model calls. Local identities/connections were explicit disposable fixtures, not genuine Google/model/Buildr acceptance.
+Verification: 73 workspace tests, 58 real-Postgres/Redis backend tests and 2 desktop transport tests passed. Shared UI and Rust binaries built. Actual Chrome/CLI smoke exercised creator admin, invitation acceptance, viewer write denial, same-user key isolation, two-user live chat, saved drafts/default requests, tasks, project selection, persistent sidebar collapse and canonical deep links. The real collaboration scenario passed with zero model calls. Both targeted regressions failed before and passed after fixes. Genuine deployed Google/model/Buildr, paid Spice thresholds and packaged desktop acceptance remain separate.
 
-Deployment: private feature cutover, not silently applied to production. Requires genuine Google credentials/callback access, restricted runtime role, private Redis and valid encryption key; live remote coding/Spice capacity and packaged desktop acceptance remain unverified.
+### Conversation-first chat
+
+- Add grouped author messages, initials, day/unread separators, quieter message actions and warm light/dark conversation styling.
+- Replace the large composer and member dropdown with bounded auto-growth, IME-safe Enter/Shift+Enter handling, inline mention selection and memory-only account/project/channel drafts.
+- Preserve history anchors during pagination and incoming messages; add jump-to-latest and viewport/visibility-aware read tracking instead of marking the unseen tail read.
+- Add a compact channel sidebar, mobile channel drawer, channel creation toggle and dedicated project search with attributed results, exact-message jumps and stale-request cancellation.
+- Keep task/project/agent flows and edit-conflict drafts intact; retain original command IDs on failed-send retries. Copied links use the connected server origin in the native client.
+
+Verification: TypeScript/Vite production build passed. The compiled UI was visually inspected in Chrome in light/dark themes, at desktop/mobile widths and in a reduced-height viewport. Disposable HTTP/WebSocket fixtures exercised two-user delivery, history/read boundaries, draft switching, keyboard/IME/mention input, retries, replies, search, channel creation, edit conflicts, deletion and viewer restrictions. The native origin lifecycle used a simulated bridge. This does not establish real-backend, packaged-native or physical software-keyboard acceptance for this UI change.
 
 ### Prior Buildr/runtime changes
 

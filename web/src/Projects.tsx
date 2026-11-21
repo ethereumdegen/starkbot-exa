@@ -1,16 +1,28 @@
-import { createContext, useContext, useEffect, useState, type ReactNode } from 'react';
-import { Link, Navigate, useLocation, useNavigate, useParams } from 'react-router-dom';
+import { createContext, useContext, useState, type ReactNode } from 'react';
+import { useLocation } from 'react-router-dom';
 import { z } from 'zod';
-import { api } from './transport';
-import { projectListSchema, projectSchema, sessionSchema } from './models';
-import { ErrorNotice, Loading, useAction, useOrg, useResource } from './state';
+import { api, native } from './transport';
+import { projectListSchema, projectSchema, type Me } from './models';
+import { ErrorNotice, Loading, useAction, useProjectNavigate, useResource } from './state';
 import './Projects.css';
 type Project=z.infer<typeof projectSchema>;
-const projectsSchema=projectListSchema;
 const ProjectContext=createContext<Project|null>(null);
 export function useProject(){const project=useContext(ProjectContext);if(!project)throw new Error('Select a project first');return project;}
-export function useSelectedProject(){const {base,orgId}=useOrg();const [id,setId]=useState(()=>localStorage.getItem(`starkbot-project:${orgId}`));useEffect(()=>{const change=()=>setId(localStorage.getItem(`starkbot-project:${orgId}`));window.addEventListener('starkbot-project',change);return()=>window.removeEventListener('starkbot-project',change);},[orgId]);return useResource(id?`${base}/projects/${encodeURIComponent(id)}`:null,projectSchema,'org',orgId);}
-function remember(orgId:string,id:string){localStorage.setItem(`starkbot-project:${orgId}`,id);window.dispatchEvent(new Event('starkbot-project'));}
-export function ProjectWorkspace({children}:{children:ReactNode}){const {projectId}=useParams();const {base,orgId}=useOrg();const project=useResource(projectId?`${base}/projects/${projectId}`:null,projectSchema,'org',orgId);useEffect(()=>{if(project.data && project.data.id === projectId) remember(orgId,project.data.id);},[orgId,projectId,project.data]);if(project.error)return <main className="workspace project-picker"><ErrorNotice message={project.error}/><Link to={`/orgs/${orgId}/projects`}>Choose another project</Link></main>;if(!project.data||project.data.id!==projectId)return <Loading loading/>;return <ProjectContext.Provider value={project.data}><div className="section-title project-context"><strong>{project.data.name}</strong><Link to={`/orgs/${orgId}/projects`}>Switch project</Link><Link to={`/orgs/${orgId}/chat/${project.data.channel_id}`}>Project chat</Link></div>{children}</ProjectContext.Provider>;}
-export function ProjectEntry({area}:{area:'agent'|'boards'}){const {orgId}=useOrg();const selected=useSelectedProject();if(selected.loading&&localStorage.getItem(`starkbot-project:${orgId}`))return <Loading loading/>;return <Navigate replace to={selected.data?`/orgs/${orgId}/projects/${selected.data.id}/${area}`:`/orgs/${orgId}/projects`}/>;}
-export function ProjectPicker(){const {base,orgId,canWrite}=useOrg();const projects=useResource(`${base}/projects?limit=100`,projectsSchema,'org',orgId,'projects');const [name,setName]=useState('');const action=useAction();const navigate=useNavigate();const location=useLocation();const intent=z.object({newSession:z.boolean().optional(),context:z.string().optional(),chatMessage:z.string().optional()}).safeParse(location.state);const open=async(project:Project,area:'agent'|'boards')=>{remember(orgId,project.id);if(area==='agent'&&intent.success&&intent.data.newSession){const session=await api(`${base}/sessions`,'POST',{project_id:project.id},undefined,sessionSchema);navigate(`/orgs/${orgId}/projects/${project.id}/agent/${session.id}`,{state:intent.data});}else navigate(`/orgs/${orgId}/projects/${project.id}/${area}`,{state:location.state});};return <main className="workspace project-picker"><h1>Projects</h1><p>Select a project to open its agent sessions and task boards. Team chat remains organization-wide.</p><ErrorNotice message={projects.error||action.error}/><Loading loading={projects.loading}/><div className="org-grid">{projects.data?.projects.map(project=><section className="org-card" key={project.id}><h2>{project.name}</h2><button disabled={action.busy} onClick={()=>void action.run(()=>open(project,'agent'))}>{intent.success&&intent.data.newSession?'Start session here':'Agent sessions'}</button><button disabled={action.busy} onClick={()=>void action.run(()=>open(project,'boards'))}>Task boards</button><Link to={`/orgs/${orgId}/chat/${project.channel_id}`}>Project chat</Link></section>)}</div>{projects.hasMore&&<button onClick={()=>void action.run(projects.loadMore)}>Load more projects</button>}{canWrite&&<form onSubmit={e=>{e.preventDefault();void action.run(async()=>{const project=await api(`${base}/projects`,'POST',{name:name.trim()},undefined,projectSchema);await open(project,'agent');});}}><h2>Create a project</h2><label>Project name<input required maxLength={200} value={name} onChange={e=>setName(e.target.value)}/></label><p className="muted">Creates a matching project chat. No provider credentials or compute are needed.</p><button className="primary" disabled={action.busy||!name.trim()}>Create project</button></form>}</main>;}
+export function ProjectWorkspace({project,children}:{project:Project;children:ReactNode}){return <ProjectContext.Provider value={project}>{children}</ProjectContext.Provider>;}
+export function ProjectPicker({me,refresh}:{me:Me;refresh:()=>Promise<void>}) {
+  const projects=useResource('/api/v2/projects?limit=100',projectListSchema,undefined,undefined,'projects');
+  const [name,setName]=useState('');const action=useAction();const navigate=useProjectNavigate();const location=useLocation();
+  return <main className="workspace project-picker"><div className="eyebrow">Welcome, {me.user.display_name}</div><h1>Projects</h1>
+    <p>Choose a project for its agent sessions, task boards and conversations.</p>
+    <ErrorNotice message={projects.error||action.error}/><Loading loading={projects.loading}/>
+    {projects.error&&<button disabled={action.busy} onClick={()=>void action.run(projects.refresh)}>Retry loading projects</button>}
+    {!projects.loading&&!projects.error&&projects.data?.projects.length===0&&<p className="notice">You do not belong to a project yet. Create one below or ask a project admin for an invitation.</p>}
+    <div className="project-grid">{projects.data?.projects.map(project=><button className="project-card" key={project.id} disabled={action.busy} onClick={()=>navigate(`/projects/${project.id}/agent`,{state:location.state})}><strong>{project.name}</strong><span>{project.role}</span></button>)}</div>
+    {projects.hasMore&&<button disabled={action.busy} onClick={()=>void action.run(projects.loadMore)}>Load more projects</button>}
+    {native?<p className="notice">Create projects in a browser signed in with Google. Native project keys can only open their authorized project and cannot create accounts or credentials.</p>:<form onSubmit={e=>{e.preventDefault();void action.run(async()=>{const project=await api('/api/v2/projects','POST',{name:name.trim()},undefined,projectSchema);await refresh();navigate(`/projects/${project.id}/agent`);});}}>
+      <h2>Create a project</h2><label>Project name<input required maxLength={200} value={name} onChange={e=>setName(e.target.value)}/></label>
+      <p className="muted">You become its admin. A matching chat channel is created automatically; no credentials or compute are needed.</p>
+      <button className="primary" disabled={action.busy||!name.trim()}>Create project</button>
+    </form>}
+  </main>;
+}

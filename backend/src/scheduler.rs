@@ -55,16 +55,16 @@ pub(crate) async fn claim(state: &AppState) -> Result<Option<(starkbot_core::Ses
         return Ok(None);
     };
     let id: Uuid = selected.try_get("id")?;
-    let org_id: Uuid = selected.try_get("org_id")?;
-    sqlx::query("SELECT set_config('starkbot.org_id',$1,true)")
-        .bind(org_id.to_string())
+    let project_id: Uuid = selected.try_get("project_id")?;
+    sqlx::query("SELECT set_config('app.project_id',$1,true)")
+        .bind(project_id.to_string())
         .execute(&mut *tx)
         .await?;
     let current = sqlx::query(
-        "SELECT status,session_id,fence FROM runs WHERE id=$1 AND org_id=$2 FOR UPDATE",
+        "SELECT status,session_id,fence FROM runs WHERE id=$1 AND project_id=$2 FOR UPDATE",
     )
     .bind(id)
-    .bind(org_id)
+    .bind(project_id)
     .fetch_one(&mut *tx)
     .await?;
     if !matches!(
@@ -74,8 +74,8 @@ pub(crate) async fn claim(state: &AppState) -> Result<Option<(starkbot_core::Ses
         tx.commit().await?;
         return Ok(None);
     }
-    sqlx::query("INSERT INTO agent_queue_fairness(org_id,served_at) VALUES($1,clock_timestamp()) ON CONFLICT(org_id) DO UPDATE SET served_at=EXCLUDED.served_at")
-        .bind(org_id).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO agent_queue_fairness(project_id,served_at) VALUES($1,clock_timestamp()) ON CONFLICT(project_id) DO UPDATE SET served_at=EXCLUDED.served_at")
+        .bind(project_id).execute(&mut *tx).await?;
     if !store::run_authorized(&mut tx, id).await? {
         sqlx::query("UPDATE runs SET status='cancelled',cancel_requested=true,error='Initiating authority or integration revoked before claim' WHERE id=$1").bind(id).execute(&mut *tx).await?;
         store::repair_terminal_tools(&mut tx, current.try_get("session_id")?).await?;
@@ -122,7 +122,7 @@ pub(crate) async fn claim(state: &AppState) -> Result<Option<(starkbot_core::Ses
         store::session(&row)?,
         Fence {
             pool: pool.clone(),
-            org_id,
+            project_id,
             run_id: id,
             holder,
             token,
@@ -150,7 +150,7 @@ async fn drive(state: AppState, session: starkbot_core::Session, fence: Fence) -
                         .bind(hb_fence.holder).bind(hb_fence.token).bind(hb_fence.run_id).execute(&hb_fence.pool)).await;
                     if !matches!(renewal,Ok(Ok(r)) if r.rows_affected()==1) {hb_cancel.cancel();break;}
                     let cancellation=async {
-                        let mut tx=store::tenant_tx(&hb_fence.pool,hb_fence.org_id).await?;
+                        let mut tx=store::tenant_tx(&hb_fence.pool,hb_fence.project_id).await?;
                         let requested:bool=sqlx::query_scalar("SELECT cancel_requested FROM runs WHERE id=$1").bind(hb_fence.run_id).fetch_one(&mut *tx).await?;
                         Ok::<_,anyhow::Error>(requested || !store::run_authorized(&mut tx,hb_fence.run_id).await?)
                     };
@@ -174,7 +174,7 @@ async fn drive(state: AppState, session: starkbot_core::Session, fence: Fence) -
                     instructions: if state.executor.is_some() {
                         INSTRUCTIONS.into()
                     } else {
-                        [INSTRUCTIONS, "\nNo Buildr funding is available for this run. Provide conversational assistance only; remote coding tools become available in a new turn after an organization Buildr connection is configured. Never claim to have executed commands or inspected a repository."].concat()
+                        [INSTRUCTIONS, "\nNo Buildr funding is available for this run. Provide conversational assistance only; remote coding tools become available in a new turn after a project Buildr connection is configured. Never claim to have executed commands or inspected a repository."].concat()
                     },
                     max_turns: state.config.max_turns,
                     context_bytes: state.config.context_bytes,
@@ -249,17 +249,17 @@ async fn promote_input(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> Result
     else {
         return Ok(());
     };
-    let org: Uuid = candidate.try_get("org_id")?;
-    sqlx::query("SELECT set_config('starkbot.org_id',$1,true)")
-        .bind(org.to_string())
+    let project: Uuid = candidate.try_get("project_id")?;
+    sqlx::query("SELECT set_config('app.project_id',$1,true)")
+        .bind(project.to_string())
         .execute(&mut **tx)
         .await?;
-    let Some(input)=sqlx::query("SELECT * FROM pending_inputs WHERE org_id=$1 AND id=$2 AND status='pending' FOR UPDATE SKIP LOCKED")
-        .bind(org).bind(candidate.try_get::<Uuid,_>("id")?).fetch_optional(&mut **tx).await? else {return Ok(());};
+    let Some(input)=sqlx::query("SELECT * FROM pending_inputs WHERE project_id=$1 AND id=$2 AND status='pending' FOR UPDATE SKIP LOCKED")
+        .bind(project).bind(candidate.try_get::<Uuid,_>("id")?).fetch_optional(&mut **tx).await? else {return Ok(());};
     let session_id: Uuid = input.try_get("session_id")?;
     let valid = store::actor_authorized(
         tx,
-        org,
+        project,
         Some(input.try_get("user_id")?),
         Some(input.try_get("membership_id")?),
         Some(input.try_get("membership_version")?),
@@ -272,12 +272,12 @@ async fn promote_input(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> Result
             .bind(input.try_get::<Uuid, _>("id")?)
             .execute(&mut **tx)
             .await?;
-        crate::realtime::emit(tx,org,"org",org,"session.input_rejected",json!({"session_id":session_id,"input_id":input.try_get::<Uuid,_>("id")?,"reason":"contributor authority revoked"})).await?;
-        crate::realtime::emit(tx,org,"session",session_id,"session.input_rejected",json!({"input_id":input.try_get::<Uuid,_>("id")?,"reason":"contributor authority revoked"})).await?;
+        crate::realtime::emit(tx,project,"project",project,"session.input_rejected",json!({"session_id":session_id,"input_id":input.try_get::<Uuid,_>("id")?,"reason":"contributor authority revoked"})).await?;
+        crate::realtime::emit(tx,project,"session",session_id,"session.input_rejected",json!({"input_id":input.try_get::<Uuid,_>("id")?,"reason":"contributor authority revoked"})).await?;
         return Ok(());
     }
-    let row = sqlx::query("SELECT * FROM sessions WHERE org_id=$1 AND id=$2 FOR UPDATE")
-        .bind(org)
+    let row = sqlx::query("SELECT * FROM sessions WHERE project_id=$1 AND id=$2 FOR UPDATE")
+        .bind(project)
         .bind(session_id)
         .fetch_one(&mut **tx)
         .await?;
@@ -290,7 +290,7 @@ async fn promote_input(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> Result
     {
         return Ok(());
     }
-    if crate::integrations::execution_allowed(tx, org)
+    if crate::integrations::execution_allowed(tx, project)
         .await
         .is_err()
     {
@@ -299,11 +299,11 @@ async fn promote_input(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> Result
     let actor = sqlx::query("SELECT * FROM starkbot_principal($1,$2,$3)")
         .bind(input.try_get::<Uuid, _>("credential_id")?)
         .bind(input.try_get::<String, _>("credential_kind")?)
-        .bind(org)
+        .bind(project)
         .fetch_one(&mut **tx)
         .await?;
     let principal = crate::auth::Principal {
-        org_id: org,
+        project_id: project,
         user_id: actor.try_get("user_id")?,
         membership_id: actor.try_get("membership_id")?,
         membership_version: actor.try_get("membership_version")?,

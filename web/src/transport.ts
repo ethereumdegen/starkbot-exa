@@ -3,10 +3,12 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 
 export type Data = Record<string, unknown>;
-const frameSchema = z.object({type:z.string(),org_id:z.string().optional(),message:z.string().optional(),resource_id:z.string().optional(),error:z.object({message:z.string()}).optional(),event:z.object({id:z.string(),org_id:z.string(),stream:z.enum(['org','channel','board','session']),resource_id:z.string(),position:z.string().regex(/^\d+$/),kind:z.string(),data:z.record(z.unknown())}).optional()}).passthrough();
+const frameSchema = z.object({type:z.string(),project_id:z.string().optional(),message:z.string().optional(),resource_id:z.string().optional(),error:z.object({message:z.string()}).optional(),event:z.object({id:z.string(),project_id:z.string(),stream:z.enum(['project','channel','board','session']),resource_id:z.string(),position:z.string().regex(/^\d+$/),kind:z.string(),data:z.record(z.unknown())}).optional()}).passthrough();
 type Frame = z.infer<typeof frameSchema>;
 export const native = '__TAURI_INTERNALS__' in window;
 let csrf = '';
+let connectedOrigin = window.location.origin;
+export function serverOrigin() { return connectedOrigin; }
 export function setCsrf(value?: string) { csrf = value || ''; }
 export class ApiError extends Error {
   constructor(public status: number, public detail: Data) { super(typeof detail.message === 'string' ? detail.message : 'Request failed'); }
@@ -42,13 +44,22 @@ export async function api(path: string, method = 'GET', body?: unknown, signal?:
   onCursor?.(response.headers.get(previous?'x-prev-cursor':'x-next-cursor'));
   return schema ? schema.parse(result) : result;
 }
-export async function nativeConnect(baseUrl: string, apiKey: string) { return invoke<Data>('starkbot_connect', {baseUrl, apiKey}); }
-export async function disconnect() { if (native) await invoke('starkbot_disconnect'); else await api('/auth/logout', 'POST', {}); setCsrf(); }
+export async function nativeConnect(baseUrl: string, apiKey: string) {
+  const result = await invoke<Data>('starkbot_connect', {baseUrl, apiKey});
+  connectedOrigin = new URL(baseUrl).origin;
+  return result;
+}
+export async function disconnect() {
+  if (native) await invoke('starkbot_disconnect');
+  else await api('/auth/logout', 'POST', {});
+  connectedOrigin = window.location.origin;
+  setCsrf();
+}
 export function errorText(error: unknown): string { return error instanceof Error ? error.message : String(error); }
 export function position(value: unknown): bigint { return typeof value === 'string' && /^\d+$/.test(value) ? BigInt(value) : 0n; }
 export function uuid() { return crypto.randomUUID(); }
-export type Stream = 'org' | 'channel' | 'board' | 'session';
-export type Envelope = {id: string; org_id: string; stream: Stream; resource_id: string; position: string; kind: string; data: Data};
+export type Stream = 'project' | 'channel' | 'board' | 'session';
+export type Envelope = {id: string; project_id: string; stream: Stream; resource_id: string; position: string; kind: string; data: Data};
 type Subscription = {stream: Stream; id: string; cursor: string; handlers: Set<(event?: Envelope) => Promise<void>>; chain: Promise<void>};
 let nativeClosing:Promise<unknown>=Promise.resolve();
 
@@ -63,7 +74,7 @@ export class Realtime {
   private timer?: number;
   private generation = 0;
   private ephemeralListeners = new Set<(frame: Data) => void>();
-  constructor(public orgId: string, private status: (state: string) => void) { void this.connect(); }
+  constructor(public projectId: string, private status: (state: string) => void) { void this.connect(); }
   private async connect() {
     if (this.stopped) return;
     const generation = ++this.generation;
@@ -74,9 +85,9 @@ export class Realtime {
         if(this.stopped||generation!==this.generation)return;
         this.unlisten = await listen<unknown>('starkbot-realtime', event => { const frame = frameSchema.safeParse(event.payload); if (frame.success) this.receive(frame.data); });
         if (this.stopped || generation !== this.generation) { this.unlisten(); return; }
-        await invoke('starkbot_realtime_connect', {orgId: this.orgId});
+        await invoke('starkbot_realtime_connect', {projectId: this.projectId});
       } else {
-        const url = new URL(`/api/v2/orgs/${this.orgId}/realtime`, location.origin);
+        const url = new URL(`/api/v2/projects/${this.projectId}/realtime`, location.origin);
         url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
         const socket = new WebSocket(url);
         this.socket = socket;
@@ -94,13 +105,13 @@ export class Realtime {
   }
   private receive(frame: Frame) {
     if (this.stopped) return;
-    if (frame.org_id && frame.org_id !== this.orgId) return;
+    if (frame.project_id && frame.project_id !== this.projectId) return;
     if (frame.type === 'hello') {
       this.retry = 0; this.status(frame.presence_available===false?'Connected · presence unavailable':'Connected');
       for (const sub of this.subscriptions.values()) this.send({type:'subscribe', stream:sub.stream, resource_id:sub.id, after:sub.cursor});
     } else if (frame.type === 'event') {
       const event = frame.event;
-      if (!event || event.org_id !== this.orgId || !/^\d+$/.test(event.position)) return;
+      if (!event || event.project_id !== this.projectId || !/^\d+$/.test(event.position)) return;
       for(const listener of this.ephemeralListeners)listener({...frame,resource_id:event.resource_id,stream:event.stream});
       const sub = this.subscriptions.get(`${event.stream}:${event.resource_id}`);
       if (!sub) return;

@@ -39,10 +39,10 @@ pub struct HttpApi {
     pub client: reqwest::Client,
     pub base: String,
     pub token: String,
-    pub org_id: Uuid,
+    pub project_id: Uuid,
 }
 impl HttpApi {
-    pub async fn new(base: String, token: String, org_id: Uuid) -> Result<Self> {
+    pub async fn new(base: String, token: String, project_id: Uuid) -> Result<Self> {
         let url = reqwest::Url::parse(&base)?;
         if url.host_str().is_none()
             || !url.username().is_empty()
@@ -55,7 +55,10 @@ impl HttpApi {
         }
         if url.scheme() != "https"
             && !(url.scheme() == "http"
-                && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "::1")))
+                && matches!(
+                    url.host_str(),
+                    Some("localhost" | "127.0.0.1" | "[::1]" | "::1")
+                ))
         {
             bail!("control API requires HTTPS except loopback");
         }
@@ -66,7 +69,7 @@ impl HttpApi {
                 .build()?,
             base: base.trim_end_matches('/').into(),
             token,
-            org_id,
+            project_id,
         };
         let response = api
             .client
@@ -78,19 +81,14 @@ impl HttpApi {
             bail!("control API rejected evaluation credential");
         }
         let me: Value = response.json().await?;
-        let org = org_id.to_string();
-        if me
-            .get("org_id")
-            .and_then(Value::as_str)
-            .is_some_and(|id| id != org)
-            || !me["organizations"].as_array().is_some_and(|items| {
-                items.iter().any(|item| {
-                    item["id"].as_str() == Some(org.as_str())
-                        && matches!(item["role"].as_str(), Some("owner" | "admin" | "member"))
-                })
+        let project = project_id.to_string();
+        if !me["projects"].as_array().is_some_and(|items| {
+            items.iter().any(|item| {
+                item["id"].as_str() == Some(project.as_str())
+                    && matches!(item["role"].as_str(), Some("admin" | "member"))
             })
-        {
-            bail!("evaluation credential must have control authority in STARKBOT_ORG_ID");
+        }) {
+            bail!("evaluation credential must have control authority in STARKBOT_PROJECT_ID");
         }
         Ok(api)
     }
@@ -100,18 +98,18 @@ impl HttpApi {
         path: &str,
         body: Option<Value>,
     ) -> Result<T> {
-        if !path.starts_with('/')
+        if (!path.is_empty() && !path.starts_with('/'))
             || path.starts_with("//")
             || path.contains("..")
             || path.contains('#')
         {
-            bail!("invalid organization-relative evaluation API path");
+            bail!("invalid project-relative evaluation API path");
         }
         let mut request = self
             .client
             .request(
                 method.parse()?,
-                format!("{}/api/v2/orgs/{}{path}", self.base, self.org_id),
+                format!("{}/api/v2/projects/{}{path}", self.base, self.project_id),
             )
             .bearer_auth(&self.token);
         if let Some(body) = body {
@@ -206,7 +204,6 @@ pub struct HttpAgent {
     pub api: HttpApi,
     pub buildr: starkbot_buildr::BuildrClient,
     pub repo: String,
-    pub project_id: Uuid,
     pub provider: String,
     pub model: String,
     pub timeout: Duration,
@@ -509,8 +506,8 @@ impl HttpAgent {
             .api
             .command(
                 "board.create",
-                self.api.org_id,
-                json!({"name":format!("Evaluation {owned}"),"project_id":self.project_id}),
+                self.api.project_id,
+                json!({"name":format!("Evaluation {owned}")}),
             )
             .await?;
         let board_id = resource_uuid(&board, "board")?;
@@ -530,7 +527,6 @@ impl HttpAgent {
             workspace_id: Some(allocation.workspace_id),
             branch: Some(branch.clone()),
             title: Some(format!("Evaluation {case} {owned}")),
-            project_id: self.project_id,
             task_id: Some(task_id),
             policy: Policy {
                 allow_write: !readonly,

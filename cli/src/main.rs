@@ -1,9 +1,9 @@
-//! Organization-bound v2 client. `login --device` uses real browser approval;
+//! Project-bound v2 client. `login --device` uses real browser approval;
 //! `login` otherwise consumes an issued key from STARKBOT_API_KEY or piped
-//! stdin. STARKBOT_ORG_ID/--org selects a verified membership. Keys and the
-//! selected organization profile are saved atomically in a private 0600 file;
+//! stdin. STARKBOT_PROJECT_ID/--project-id selects a verified project.
+//! Keys and the project profile are saved atomically in a private 0600 file;
 //! credentials are never sent to an overridden origin without a new key.
-//! Sessions inherit the selected project and may start without inference setup.
+//! Create projects and manage invitations/keys in the browser at /projects.
 //! Watches reconnect from durable event IDs; queued inputs stay separate from the active transcript.
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
@@ -29,10 +29,7 @@ use uuid::Uuid;
 struct Cli {
     #[arg(long, env = "STARKBOT_URL", global = true)]
     url: Option<String>,
-    /// Organization selected from your verified memberships (required if ambiguous).
-    #[arg(long, env = "STARKBOT_ORG_ID", global = true)]
-    org: Option<Uuid>,
-    /// Project for session/task directories and new sessions; overrides the saved selection.
+    /// Project selected from your verified memberships; overrides the saved profile.
     #[arg(long, env = "STARKBOT_PROJECT_ID", global = true)]
     project_id: Option<Uuid>,
     #[command(subcommand)]
@@ -46,9 +43,9 @@ enum Command {
         #[arg(long)]
         device: bool,
     },
-    /// Print your current verified user and organization memberships.
+    /// Print your current verified user and project memberships.
     Me,
-    Org,
+    /// List/select projects. Create projects in the browser at SERVER/projects.
     Project {
         #[command(subcommand)]
         command: ProjectCommand,
@@ -117,9 +114,7 @@ enum ProjectCommand {
         #[arg(long, default_value_t=50, value_parser=clap::value_parser!(u32).range(1..=100))]
         limit: u32,
     },
-    /// Create a metadata-only project and its same-name chat, then select it.
-    Create { name: String },
-    /// Validate and save the project for this server and organization.
+    /// Validate and save the project for this server and credential.
     Select { project: Uuid },
 }
 #[derive(Subcommand)]
@@ -257,7 +252,7 @@ struct NewSession {
     no_public_preview: bool,
 }
 impl NewSession {
-    fn into_request(self, project_id: Uuid) -> CreateSession {
+    fn into_request(self) -> CreateSession {
         CreateSession {
             repo: self.repo,
             provider: self.provider,
@@ -265,7 +260,6 @@ impl NewSession {
             workspace_id: self.workspace_id,
             branch: self.branch,
             title: self.title,
-            project_id,
             task_id: self.task_id,
             policy: Policy {
                 allow_provision: !self.no_provision,
@@ -282,17 +276,15 @@ impl NewSession {
 struct Config {
     url: String,
     api_key: String,
-    org_id: Uuid,
+    project_id: Uuid,
     profile: Value,
-    #[serde(default)]
-    project_id: Option<Uuid>,
 }
 
 struct Api {
     http: reqwest::Client,
     url: String,
     key: String,
-    org_id: Option<Uuid>,
+    project_id: Option<Uuid>,
 }
 impl Api {
     fn new(url: &str, key: String) -> Result<Self> {
@@ -303,12 +295,14 @@ impl Api {
                 .build()?,
             url: validate_url(url)?,
             key,
-            org_id: None,
+            project_id: None,
         })
     }
-    fn org_path(&self, path: &str) -> Result<String> {
-        let org = self.org_id.context("Select an organization with --org")?;
-        Ok(format!("/api/v2/orgs/{org}{path}"))
+    fn project_path(&self, path: &str) -> Result<String> {
+        let project = self.project_id.context(
+            "Select a project with --project-id or `starkbot project select UUID`; create projects in the browser at /projects",
+        )?;
+        Ok(format!("/api/v2/projects/{project}{path}"))
     }
     async fn global(
         &self,
@@ -322,34 +316,32 @@ impl Api {
         let profile = self
             .global(reqwest::Method::GET, "/api/v2/me", None)
             .await?;
-        let organizations = profile["organizations"]
+        self.bind_profile(&profile, selected)?;
+        Ok(profile)
+    }
+    fn bind_profile(&mut self, profile: &Value, selected: Option<Uuid>) -> Result<()> {
+        let projects = profile["projects"]
             .as_array()
-            .context("Invalid membership profile")?;
-        let bound = profile
-            .get("org_id")
-            .and_then(Value::as_str)
-            .map(Uuid::parse_str)
-            .transpose()?;
-        let org = selected.or(bound).or_else(|| {
-            (organizations.len() == 1)
+            .context("Invalid project membership profile")?;
+        let project = selected.or_else(|| {
+            (projects.len() == 1)
                 .then(|| {
-                    organizations[0]["id"]
+                    projects[0]["id"]
                         .as_str()
                         .and_then(|id| Uuid::parse_str(id).ok())
                 })
                 .flatten()
         });
-        if let Some(org) = org {
-            if bound.is_some_and(|id| id != org)
-                || !organizations
-                    .iter()
-                    .any(|item| item["id"].as_str() == Some(org.to_string().as_str()))
-            {
-                bail!("Credential is not authorized for the selected organization");
+        if let Some(project) = project {
+            if !projects.iter().any(|item| {
+                item["id"].as_str() == Some(project.to_string().as_str())
+                    && matches!(item["role"].as_str(), Some("admin" | "member" | "viewer"))
+            }) {
+                bail!("Credential is not authorized for the selected project");
             }
-            self.org_id = Some(org);
+            self.project_id = Some(project);
         }
-        Ok(profile)
+        Ok(())
     }
     async fn command(&self, operation: &str, resource_id: Uuid, payload: Value) -> Result<Value> {
         self.post("/commands", json!({"id":Uuid::new_v4(),"operation":operation,"resource_id":resource_id,"payload":payload})).await
@@ -393,37 +385,27 @@ impl Api {
     }
     async fn get(&self, path: &str) -> Result<Value> {
         Ok(self
-            .response(reqwest::Method::GET, &self.org_path(path)?, None)
+            .response(reqwest::Method::GET, &self.project_path(path)?, None)
             .await?
             .0)
-    }
-    async fn selected_project(&self, project: Option<Uuid>) -> Result<Uuid> {
-        let project = project.context(
-            "Select a project with `starkbot project select UUID`, or pass --project-id UUID",
-        )?;
-        self.get(&format!("/projects/{project}")).await.context(
-            "Selected project is unavailable in this organization; select another project",
-        )?;
-        Ok(project)
     }
     fn save_project(&self, project: Uuid, profile: &Value) -> Result<()> {
         save_config(&Config {
             url: self.url.clone(),
             api_key: self.key.clone(),
-            org_id: self.org_id.context("No selected organization")?,
             profile: profile.clone(),
-            project_id: Some(project),
+            project_id: project,
         })
     }
     async fn post(&self, path: &str, body: Value) -> Result<Value> {
         Ok(self
-            .response(reqwest::Method::POST, &self.org_path(path)?, Some(body))
+            .response(reqwest::Method::POST, &self.project_path(path)?, Some(body))
             .await?
             .0)
     }
     async fn page(&self, path: &str) -> Result<Value> {
         let (value, cursor) = self
-            .response(reqwest::Method::GET, &self.org_path(path)?, None)
+            .response(reqwest::Method::GET, &self.project_path(path)?, None)
             .await?;
         if let Some(cursor) = cursor {
             eprintln!("Next cursor: {cursor} (use --after)");
@@ -440,7 +422,7 @@ impl Api {
                 page_path.push_str(&format!("&after={cursor}"));
             }
             let (value, next) = self
-                .response(reqwest::Method::GET, &self.org_path(&page_path)?, None)
+                .response(reqwest::Method::GET, &self.project_path(&page_path)?, None)
                 .await?;
             let Value::Array(page) = value else {
                 bail!("Expected paginated array");
@@ -474,7 +456,7 @@ impl Api {
                 .get(format!(
                     "{}{}",
                     self.url,
-                    self.org_path(&format!("/runs/{id}/events?after={cursor}"))?
+                    self.project_path(&format!("/runs/{id}/events?after={cursor}"))?
                 ))
                 .bearer_auth(&self.key)
                 .header("Accept", "text/event-stream")
@@ -646,7 +628,9 @@ fn load_config() -> Result<Option<Config>> {
             );
         }
     }
-    let config = serde_json::from_slice(&fs::read(path)?).context("Invalid client config")?;
+    let config = serde_json::from_slice(&fs::read(path)?).context(
+        "Invalid client config; log in again with a new project key using `starkbot login`",
+    )?;
     Ok(Some(config))
 }
 #[cfg(unix)]
@@ -688,7 +672,7 @@ fn load_config() -> Result<Option<Config>> {
 #[cfg(not(unix))]
 fn save_config(_: &Config) -> Result<()> {
     bail!(
-        "Secure persisted login requires Unix permissions; use STARKBOT_API_KEY, STARKBOT_ORG_ID and STARKBOT_URL on this platform"
+        "Secure persisted login requires Unix permissions; use STARKBOT_API_KEY, STARKBOT_PROJECT_ID and STARKBOT_URL on this platform"
     )
 }
 fn print_json(value: &Value) -> Result<()> {
@@ -791,19 +775,20 @@ async fn main() -> Result<()> {
         }
         let mut api = Api::new(&url, key.clone())?;
         let profile = api
-            .verify(cli.org)
+            .verify(cli.project_id)
             .await
             .context("Login authentication failed; config was not changed")?;
-        let org_id = api.org_id.context("No selected organization")?;
+        let project_id = api
+            .project_id
+            .context("No authorized project; create one in the browser at /projects")?;
         save_config(&Config {
             url,
             api_key: key,
-            org_id,
             profile,
-            project_id: None,
+            project_id,
         })?;
         eprintln!(
-            "Authenticated for organization {org_id}. Saved permission-restricted client config."
+            "Authenticated for project {project_id}. Saved permission-restricted client config."
         );
         return Ok(());
     }
@@ -817,9 +802,17 @@ async fn main() -> Result<()> {
         .url
         .or_else(|| config.as_ref().map(|c| c.url.clone()))
         .unwrap_or_else(|| "http://127.0.0.1:8080".into());
-    let selected = cli
-        .org
-        .or_else(|| config.as_ref().filter(|c| c.url == url).map(|c| c.org_id));
+    let selected = match &cli.command {
+        Command::Project {
+            command: ProjectCommand::Select { project },
+        } => Some(*project),
+        _ => cli.project_id.or_else(|| {
+            config
+                .as_ref()
+                .filter(|c| c.url == url)
+                .map(|c| c.project_id)
+        }),
+    };
     let key = environment_key
         .or_else(|| {
             config
@@ -830,41 +823,26 @@ async fn main() -> Result<()> {
         .context("Not logged in: use starkbot login --url URL, or STARKBOT_API_KEY")?;
     let mut api = Api::new(&url, key)?;
     let profile = api.verify(selected).await?;
-    let selected_project = cli.project_id.or_else(|| {
-        config
-            .as_ref()
-            .filter(|c| c.url == api.url && Some(c.org_id) == api.org_id)
-            .and_then(|c| c.project_id)
-    });
     let value = match cli.command {
         Command::Login { .. } => unreachable!(),
         Command::Me => profile,
-        Command::Org => {
-            api.global(reqwest::Method::GET, "/api/v2/orgs", None)
-                .await?
-        }
         Command::Project { command } => match command {
             ProjectCommand::List { after, limit } => {
-                let mut path = format!("/projects?limit={limit}");
+                let mut path = format!("/api/v2/projects?limit={limit}");
                 if let Some(after) = after {
                     path.push_str(&format!("&after={after}"));
                 }
-                api.page(&path).await?
-            }
-            ProjectCommand::Create { name } => {
-                let project = api.post("/projects", json!({"name":name})).await?;
-                let project_id = Uuid::parse_str(
-                    project["id"]
-                        .as_str()
-                        .context("Project response has no ID")?,
-                )?;
-                api.save_project(project_id, &profile).with_context(|| {
-                    format!("Project {project_id} was created, but its selection could not be saved; use --project-id {project_id}")
-                })?;
-                project
+                api.global(reqwest::Method::GET, &path, None).await?
             }
             ProjectCommand::Select { project } => {
-                let value = api.get(&format!("/projects/{project}")).await?;
+                let value = api
+                    .global(
+                        reqwest::Method::GET,
+                        &format!("/api/v2/projects/{project}"),
+                        None,
+                    )
+                    .await?;
+                api.verify(Some(project)).await?;
                 api.save_project(project, &profile)?;
                 value
             }
@@ -901,8 +879,7 @@ async fn main() -> Result<()> {
         },
         Command::Task { command } => match command {
             TaskCommand::Boards { after, limit } => {
-                let project = api.selected_project(selected_project).await?;
-                let mut path = format!("/boards?project_id={project}&limit={limit}");
+                let mut path = format!("/boards?limit={limit}");
                 if let Some(after) = after {
                     path.push_str(&format!("&after={after}"));
                 }
@@ -943,13 +920,11 @@ async fn main() -> Result<()> {
         },
         Command::Session { command } => match command {
             SessionCommand::New(args) => {
-                let project_id = api.selected_project(selected_project).await?;
-                let body = args.into_request(project_id);
+                let body = args.into_request();
                 api.post("/sessions", serde_json::to_value(body)?).await?
             }
             SessionCommand::List { limit, after } => {
-                let project = api.selected_project(selected_project).await?;
-                let mut path = format!("/sessions?project_id={project}&limit={limit}");
+                let mut path = format!("/sessions?limit={limit}");
                 if let Some(after) = after {
                     path.push_str(&format!("&after={after}"));
                 }
@@ -965,7 +940,7 @@ async fn main() -> Result<()> {
             SessionCommand::Rename { session, title } => {
                 api.response(
                     reqwest::Method::PATCH,
-                    &api.org_path(&format!("/sessions/{session}"))?,
+                    &api.project_path(&format!("/sessions/{session}"))?,
                     Some(json!({"title":title})),
                 )
                 .await?
@@ -978,7 +953,7 @@ async fn main() -> Result<()> {
             } => {
                 api.response(
                     reqwest::Method::PATCH,
-                    &api.org_path(&format!("/sessions/{session}"))?,
+                    &api.project_path(&format!("/sessions/{session}"))?,
                     Some(json!({"provider":provider,"model":model})),
                 )
                 .await?
@@ -987,7 +962,7 @@ async fn main() -> Result<()> {
             SessionCommand::Archive { session, restore } => {
                 api.response(
                     reqwest::Method::PATCH,
-                    &api.org_path(&format!("/sessions/{session}"))?,
+                    &api.project_path(&format!("/sessions/{session}"))?,
                     Some(json!({"archived":!restore})),
                 )
                 .await?
@@ -1006,7 +981,7 @@ async fn main() -> Result<()> {
             SessionCommand::RemoveInput { session, input } => {
                 api.response(
                     reqwest::Method::DELETE,
-                    &api.org_path(&format!("/sessions/{session}/inputs/{input}"))?,
+                    &api.project_path(&format!("/sessions/{session}/inputs/{input}"))?,
                     None,
                 )
                 .await?
@@ -1083,7 +1058,7 @@ mod tests {
         else {
             panic!("Expected new session command");
         };
-        (cli.project_id, args.into_request(Uuid::nil()))
+        (cli.project_id, args.into_request())
     }
 
     #[test]
@@ -1100,7 +1075,7 @@ mod tests {
         assert!(request.policy.allow_publish);
         assert!(request.policy.allow_public_preview);
         let body = serde_json::to_value(request).unwrap();
-        assert_eq!(body["project_id"], Uuid::nil().to_string());
+        assert!(body.get("project_id").is_none());
         assert!(body["provider"].is_null());
         assert!(body["model"].is_null());
     }
@@ -1135,13 +1110,48 @@ mod tests {
     }
 
     #[test]
-    fn project_selection_is_global_and_optional_in_older_profiles() {
+    fn project_selection_is_global_and_profile_has_no_parent_tenant() {
         let project = "11111111-1111-4111-8111-111111111111";
         let (selected, _) = new_session(&["--project-id", project]);
         assert_eq!(selected, Some(Uuid::parse_str(project).unwrap()));
         let profile: Config = serde_json::from_value(json!({
-            "url":"https://agent.example", "api_key":"test-only", "org_id":Uuid::nil(), "profile":{},
+            "url":"https://agent.example", "api_key":"test-only", "profile":{}, "project_id":project,
         })).unwrap();
-        assert!(profile.project_id.is_none());
+        assert_eq!(profile.project_id, Uuid::parse_str(project).unwrap());
+    }
+
+    #[test]
+    fn project_profile_binding_rejects_foreign_authority_and_removed_roles() {
+        let project = Uuid::new_v4();
+        let foreign = Uuid::new_v4();
+        let mut api = Api::new("https://agent.example", "test-only".into()).unwrap();
+        let profile = json!({"user":{"id":Uuid::new_v4()},"projects":[{"id":project,"name":"Test","role":"viewer"}],"csrf_token":null});
+        api.bind_profile(&profile, None).unwrap();
+        assert_eq!(api.project_id, Some(project));
+        assert_eq!(
+            api.project_path("/sessions").unwrap(),
+            format!("/api/v2/projects/{project}/sessions")
+        );
+        assert!(api.bind_profile(&profile, Some(foreign)).is_err());
+        let invalid = json!({"projects":[{"id":project,"role":"owner"}]});
+        assert!(api.bind_profile(&invalid, Some(project)).is_err());
+        assert!(api.bind_profile(&json!({"projects":null}), None).is_err());
+    }
+
+    #[test]
+    fn project_creation_and_parent_scope_are_not_key_commands() {
+        assert!(Cli::try_parse_from(["starkbot", "project", "create", "Tenant"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "starkbot",
+                "--org",
+                "11111111-1111-4111-8111-111111111111",
+                "me"
+            ])
+            .is_err()
+        );
+        assert!(Cli::try_parse_from(["starkbot", "org"]).is_err());
+        assert!(validate_url("https://agent.example/steal").is_err());
+        assert!(validate_url("https://token@agent.example").is_err());
     }
 }

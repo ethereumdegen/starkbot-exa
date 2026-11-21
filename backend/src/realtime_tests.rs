@@ -10,9 +10,9 @@ use tokio_tungstenite::{
 };
 use uuid::Uuid;
 
-async fn scope(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, org: Uuid) {
-    sqlx::query("SELECT set_config('starkbot.org_id',$1,true)")
-        .bind(org.to_string())
+async fn scope(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, project: Uuid) {
+    sqlx::query("SELECT set_config('app.project_id',$1,true)")
+        .bind(project.to_string())
         .execute(&mut **tx)
         .await
         .unwrap();
@@ -48,7 +48,7 @@ async fn realtime_positions_follow_commit_order_and_rollback_leaves_no_outbox_or
         .unwrap();
     let event = crate::realtime::emit(
         &mut first,
-        f.org_id,
+        f.project_id,
         "channel",
         resource,
         "test.first",
@@ -58,7 +58,7 @@ async fn realtime_positions_follow_commit_order_and_rollback_leaves_no_outbox_or
     .unwrap();
     assert_eq!(event["position"], "1");
     let pool = f.pool.clone();
-    let org = f.org_id;
+    let project = f.project_id;
     let (send, receive) = tokio::sync::oneshot::channel();
     let second = tokio::spawn(async move {
         let mut tx = pool.begin().await.unwrap();
@@ -69,7 +69,7 @@ async fn realtime_positions_follow_commit_order_and_rollback_leaves_no_outbox_or
         send.send(pid).unwrap();
         let event = crate::realtime::emit(
             &mut tx,
-            org,
+            project,
             "channel",
             resource,
             "test.second",
@@ -83,9 +83,9 @@ async fn realtime_positions_follow_commit_order_and_rollback_leaves_no_outbox_or
     let second_pid = receive.await.unwrap();
     wait_for_lock(&f.pool, first_pid, second_pid).await;
     let invisible: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM realtime_events WHERE org_id=$1 AND resource_id=$2",
+        "SELECT count(*) FROM realtime_events WHERE project_id=$1 AND resource_id=$2",
     )
-    .bind(f.org_id)
+    .bind(f.project_id)
     .bind(resource)
     .fetch_one(&f.pool)
     .await
@@ -96,7 +96,7 @@ async fn realtime_positions_follow_commit_order_and_rollback_leaves_no_outbox_or
     let mut rolled = f.pool.begin().await.unwrap();
     let abandoned = crate::realtime::emit(
         &mut rolled,
-        f.org_id,
+        f.project_id,
         "channel",
         resource,
         "test.rolled_back",
@@ -107,10 +107,10 @@ async fn realtime_positions_follow_commit_order_and_rollback_leaves_no_outbox_or
     assert_eq!(abandoned["position"], "3");
     rolled.rollback().await.unwrap();
     let mut tx = f.runtime.begin().await.unwrap();
-    scope(&mut tx, f.org_id).await;
+    scope(&mut tx, f.project_id).await;
     let committed = crate::realtime::emit(
         &mut tx,
-        f.org_id,
+        f.project_id,
         "channel",
         resource,
         "test.third",
@@ -121,8 +121,8 @@ async fn realtime_positions_follow_commit_order_and_rollback_leaves_no_outbox_or
     assert_eq!(committed["position"], "3");
     tx.commit().await.unwrap();
     let mut tx = f.runtime.begin().await.unwrap();
-    scope(&mut tx, f.org_id).await;
-    let replay = crate::realtime::read_events(&mut tx, f.org_id, "channel", resource, 0, 100)
+    scope(&mut tx, f.project_id).await;
+    let replay = crate::realtime::read_events(&mut tx, f.project_id, "channel", resource, 0, 100)
         .await
         .unwrap();
     assert_eq!(replay.head, 3);
@@ -136,7 +136,7 @@ async fn realtime_positions_follow_commit_order_and_rollback_leaves_no_outbox_or
         vec!["1", "2", "3"]
     );
     tx.commit().await.unwrap();
-    let orphaned:i64=sqlx::query_scalar("SELECT count(*) FROM realtime_outbox o LEFT JOIN realtime_events e ON e.id=o.event_id WHERE o.org_id=$1 AND e.id IS NULL").bind(f.org_id).fetch_one(&f.pool).await.unwrap();
+    let orphaned:i64=sqlx::query_scalar("SELECT count(*) FROM realtime_outbox o LEFT JOIN realtime_events e ON e.id=o.event_id WHERE o.project_id=$1 AND e.id IS NULL").bind(f.project_id).fetch_one(&f.pool).await.unwrap();
     assert_eq!(orphaned, 0);
     let rolled: i64 = sqlx::query_scalar("SELECT count(*) FROM realtime_outbox WHERE event_id=$1")
         .bind(serde_json::from_value::<Uuid>(abandoned["id"].clone()).unwrap())
@@ -144,25 +144,26 @@ async fn realtime_positions_follow_commit_order_and_rollback_leaves_no_outbox_or
         .await
         .unwrap();
     assert_eq!(rolled, 0);
-    sqlx::query("UPDATE realtime_events SET created_at=now()-interval '8 days' WHERE org_id=$1 AND resource_id=$2 AND position<=2").bind(f.org_id).bind(resource).execute(&f.pool).await.unwrap();
+    sqlx::query("UPDATE realtime_events SET created_at=now()-interval '8 days' WHERE project_id=$1 AND resource_id=$2 AND position<=2").bind(f.project_id).bind(resource).execute(&f.pool).await.unwrap();
     sqlx::query("SELECT realtime_prune(16)")
         .execute(&f.runtime)
         .await
         .unwrap();
     let mut tx = f.runtime.begin().await.unwrap();
-    scope(&mut tx, f.org_id).await;
-    let expired = crate::realtime::read_events(&mut tx, f.org_id, "channel", resource, 0, 100)
+    scope(&mut tx, f.project_id).await;
+    let expired = crate::realtime::read_events(&mut tx, f.project_id, "channel", resource, 0, 100)
         .await
         .unwrap();
     assert!(expired.resync_required);
     assert_eq!(expired.replay_floor, 3);
-    let available = crate::realtime::read_events(&mut tx, f.org_id, "channel", resource, 2, 100)
-        .await
-        .unwrap();
+    let available =
+        crate::realtime::read_events(&mut tx, f.project_id, "channel", resource, 2, 100)
+            .await
+            .unwrap();
     assert!(!available.resync_required);
     assert_eq!(available.events.len(), 1);
     assert_eq!(available.events[0]["position"], "3");
-    let future = crate::realtime::read_events(&mut tx, f.org_id, "channel", resource, 99, 100)
+    let future = crate::realtime::read_events(&mut tx, f.project_id, "channel", resource, 99, 100)
         .await
         .unwrap();
     assert!(future.resync_required);
@@ -177,7 +178,7 @@ async fn outbox_pending_scan_cannot_skip_an_earlier_created_transaction_that_com
     let mut delayed = f.pool.begin().await.unwrap();
     let earlier = crate::realtime::emit(
         &mut delayed,
-        f.org_id,
+        f.project_id,
         "channel",
         Uuid::new_v4(),
         "test.delayed",
@@ -188,7 +189,7 @@ async fn outbox_pending_scan_cannot_skip_an_earlier_created_transaction_that_com
     let mut immediate = f.pool.begin().await.unwrap();
     let later = crate::realtime::emit(
         &mut immediate,
-        f.org_id,
+        f.project_id,
         "channel",
         Uuid::new_v4(),
         "test.immediate",
@@ -235,7 +236,7 @@ async fn outbox_pending_scan_cannot_skip_an_earlier_created_transaction_that_com
 
 struct RedisScope {
     url: String,
-    org: Uuid,
+    project: Uuid,
     cleaned: bool,
 }
 impl RedisScope {
@@ -248,7 +249,7 @@ impl RedisScope {
             let (next, found): (u64, Vec<String>) = redis::cmd("SCAN")
                 .arg(cursor)
                 .arg("MATCH")
-                .arg(format!("starkbot:presence:v2:{}:*", self.org))
+                .arg(format!("starkbot:presence:project:v3:{}:*", self.project))
                 .arg("COUNT")
                 .arg(100)
                 .query_async(&mut connection)
@@ -276,7 +277,7 @@ impl Drop for RedisScope {
         }
         let mut scope = Self {
             url: self.url.clone(),
-            org: self.org,
+            project: self.project,
             cleaned: false,
         };
         let cleanup = std::thread::spawn(move || {
@@ -314,7 +315,7 @@ async fn serve(router: axum::Router) -> (String, Server) {
     (format!("ws://{address}"), Server(handle))
 }
 async fn connect(base: &str, actor: &Actor) -> Socket {
-    let mut request = format!("{base}/api/v2/orgs/{}/realtime", actor.org_id)
+    let mut request = format!("{base}/api/v2/projects/{}/realtime", actor.project_id)
         .into_client_request()
         .unwrap();
     request.headers_mut().insert(
@@ -375,7 +376,7 @@ async fn redis_realtime_replays_final_missed_hint_dedupes_lost_ack_and_closes_re
     let mut f = Fixture::new().await;
     let mut redis_scope = RedisScope {
         url: redis_url.clone(),
-        org: f.org_id,
+        project: f.project_id,
         cleaned: false,
     };
     let mut config = (*f.state.config).clone();
@@ -395,7 +396,11 @@ async fn redis_realtime_replays_final_missed_hint_dedupes_lost_ack_and_closes_re
     .await
     .expect("both independent application hubs must connect to the real Redis instance");
     let created = f
-        .command("channel.create", f.org_id, json!({"name":"Socket channel"}))
+        .command(
+            "channel.create",
+            f.project_id,
+            json!({"name":"Socket channel"}),
+        )
         .await;
     let channel: Uuid = serde_json::from_value(created["channel"]["id"].clone()).unwrap();
     let (base, _server) = serve(f.router.clone()).await;
@@ -433,8 +438,8 @@ async fn redis_realtime_replays_final_missed_hint_dedupes_lost_ack_and_closes_re
     send(&mut socket,json!({"type":"command","id":command,"operation":"chat.send","resource_id":channel,"payload":{"body":"durable despite lost ack"}})).await;
     let result:Value=tokio::time::timeout(Duration::from_secs(5),async {
         loop {
-            let receipt:Option<Value>=sqlx::query_scalar("SELECT result FROM command_receipts WHERE org_id=$1 AND actor_id=$2 AND command_id=$3")
-                .bind(f.org_id).bind(f.actor.user_id).bind(command).fetch_optional(&f.pool).await.unwrap();
+            let receipt:Option<Value>=sqlx::query_scalar("SELECT result FROM command_receipts WHERE project_id=$1 AND actor_id=$2 AND command_id=$3")
+                .bind(f.project_id).bind(f.actor.user_id).bind(command).fetch_optional(&f.pool).await.unwrap();
             if let Some(result)=receipt { break result; }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -461,7 +466,7 @@ async fn redis_realtime_replays_final_missed_hint_dedupes_lost_ack_and_closes_re
     let mut tx = f.pool.begin().await.unwrap();
     let final_event = crate::realtime::emit(
         &mut tx,
-        f.org_id,
+        f.project_id,
         "channel",
         channel,
         "test.final_without_hint",
@@ -518,8 +523,8 @@ async fn redis_realtime_replays_final_missed_hint_dedupes_lost_ack_and_closes_re
 #[ignore = "requires isolated PostgreSQL TEST_DATABASE_URL with CREATEDB/CREATEROLE"]
 async fn websocket_browser_origin_and_tenant_resource_authorization_are_real() {
     let f = Fixture::new().await;
-    let foreign = f.organization().await;
-    let actor = f.actor(foreign, "owner", "admin").await;
+    let foreign = f.project().await;
+    let actor = f.actor(foreign, "admin", "admin").await;
     let (status, created) = f
         .command_as(
             &actor,
@@ -533,7 +538,7 @@ async fn websocket_browser_origin_and_tenant_resource_authorization_are_real() {
     let channel: Uuid = serde_json::from_value(created["channel"]["id"].clone()).unwrap();
     let (base, _server) = serve(f.router.clone()).await;
     for origin in [None, Some("https://attacker.example")] {
-        let mut request = format!("{base}/api/v2/orgs/{}/realtime", f.org_id)
+        let mut request = format!("{base}/api/v2/projects/{}/realtime", f.project_id)
             .into_client_request()
             .unwrap();
         request.headers_mut().insert(
@@ -553,13 +558,16 @@ async fn websocket_browser_origin_and_tenant_resource_authorization_are_real() {
             "browser sockets require exact configured Origin"
         );
     }
-    let query = format!("{base}/api/v2/orgs/{}/realtime?key={}", f.org_id, f.key);
+    let query = format!(
+        "{base}/api/v2/projects/{}/realtime?key={}",
+        f.project_id, f.key
+    );
     let result = connect_async(query).await;
     assert!(
         matches!(&result,Err(tokio_tungstenite::tungstenite::Error::Http(response)) if response.status()==StatusCode::UNAUTHORIZED),
         "credentials in URLs are never accepted"
     );
-    let mut request = format!("{base}/api/v2/orgs/{}/realtime", f.org_id)
+    let mut request = format!("{base}/api/v2/projects/{}/realtime", f.project_id)
         .into_client_request()
         .unwrap();
     request.headers_mut().insert(
@@ -573,6 +581,14 @@ async fn websocket_browser_origin_and_tenant_resource_authorization_are_real() {
         .insert("origin", f.state.config.public_url.parse().unwrap());
     let mut browser = connect_async(request).await.unwrap().0;
     assert_eq!(frame(&mut browser).await["type"], "hello");
+    send(
+        &mut browser,
+        json!({"type":"subscribe","stream":"project","resource_id":f.project_id,"after":"0"}),
+    )
+    .await;
+    let subscribed = until(&mut browser, "subscribed").await;
+    assert_eq!(subscribed["stream"], "project");
+    assert_eq!(subscribed["resource_id"], json!(f.project_id));
     send(
         &mut browser,
         json!({"type":"subscribe","stream":"channel","resource_id":channel,"after":"0"}),
@@ -593,8 +609,8 @@ async fn websocket_small_move_of_large_multibyte_note_acknowledges_and_retries_o
     let created = f
         .command(
             "board.create",
-            f.org_id,
-            json!({"name":"Large note acknowledgement","project_id":f.project_id}),
+            f.project_id,
+            json!({"name":"Large note acknowledgement"}),
         )
         .await;
     let board: Uuid = serde_json::from_value(created["board"]["id"].clone()).unwrap();
@@ -639,7 +655,7 @@ async fn websocket_small_move_of_large_multibyte_note_acknowledges_and_retries_o
             .await
             .unwrap();
     assert_eq!(stored, (body, 120.0, 240.0, 2));
-    let moves:i64=sqlx::query_scalar("SELECT count(*) FROM realtime_events WHERE org_id=$1 AND resource_id=$2 AND kind='board.note_moved'").bind(f.org_id).bind(board).fetch_one(&f.pool).await.unwrap();
+    let moves:i64=sqlx::query_scalar("SELECT count(*) FROM realtime_events WHERE project_id=$1 AND resource_id=$2 AND kind='board.note_moved'").bind(f.project_id).bind(board).fetch_one(&f.pool).await.unwrap();
     assert_eq!(
         moves, 1,
         "acknowledgement retry must not append a second durable move event"

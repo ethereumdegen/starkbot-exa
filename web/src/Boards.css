@@ -1,0 +1,50 @@
+.board-workspace { overflow: hidden; }
+.board-workspace .page-header { flex-wrap: wrap; gap: .8rem; padding: 1.2rem 1.4rem; }
+.board-workspace .page-header h1 { font-size: 1.35rem; }
+.board-workspace .page-header p { margin: 0; font-size: .8rem; }
+.task-quick-add { display: flex; flex-wrap: wrap; align-items: flex-start; gap: .6rem; margin: 0; padding: .8rem 1.4rem; border-bottom: 1px solid var(--line); background: var(--panel); flex-shrink: 0; }
+.task-quick-add textarea { flex: 1; min-width: 100px; min-height: 42px; max-height: 160px; padding: .55rem .75rem; line-height: 1.5; font-size: .9rem; resize: vertical; }
+.task-quick-add-actions { display: flex; align-items: center; gap: .4rem; }
+.task-quick-add button { min-height: 42px; font-size: .8rem; }
+.task-quick-add-error { width: 100%; margin: 0; color: var(--danger); font-size: .8rem; }
+.task-quick-add-compact { display: block; padding: 0; margin: .75rem 0 0; border: 0; background: transparent; }
+.task-quick-add-compact textarea { display: block; width: 100%; margin-bottom: .5rem; }
+.task-quick-add-compact .task-quick-add-error { margin-top: .5rem; }
+.task-quick-add-toggle { margin-top: .3rem; background: transparent; border-color: transparent; color: var(--muted); font-size: .8rem; }
+.task-selected { outline: 3px solid var(--accent); outline-offset: 3px; }
+.task-detail-sidebar { flex: 0 0 clamp(360px, 33vw, 460px); width: clamp(360px, 33vw, 460px); min-width: 0; min-height: 0; overflow-y: auto; overscroll-behavior: contain; border-left: 1px solid var(--line); background: var(--panel); color: var(--text); }
+.task-detail-sidebar:focus { outline: none; }
+.task-detail-header { position: sticky; top: 0; z-index: 2; display: flex; align-items: center; justify-content: space-between; gap: 1rem; padding: 1.1rem 1.3rem; border-bottom: 1px solid var(--line); background: var(--panel); }
+.task-detail-eyebrow { display: block; margin-bottom: .2rem; font-size: .68rem; color: var(--muted); }
+.task-detail-header h2 { margin: 0; font-size: 1.05rem; }
+.task-detail-header button { flex-shrink: 0; min-width: 38px; min-height: 38px; padding: 0; background: transparent; font-size: 1.3rem; }
+.task-detail-content { padding: 1rem 1.3rem 1.5rem; }
+.task-detail-content fieldset { padding: 0; margin: 0; border: 0; min-width: 0; }
+.task-detail-content label { font-size: .78rem; margin: 0 0 .9rem; }
+.task-detail-content textarea { min-height: 110px; }
+.task-detail-content button { font-size: .78rem; }
+.task-detail-content .form-row { flex-wrap: wrap; gap: .6rem; }
+.task-detail-content .form-row > label { flex: 1 1 130px; }
+.task-detail-content .checklist-item input[type=text],.task-detail-content .checklist-item input:not([type]) { flex: 1; min-width: 0; }
+.task-detail-content .checklist-item button { flex-shrink: 0; padding: .4rem; }
+.task-detail-content details { border-bottom: 1px solid var(--line); padding: .6rem 0; margin: .5rem 0; }
+.task-detail-content summary { font-size: .82rem; color: var(--text); padding: .35rem 0; }
+.task-detail-content details[open] > summary { margin-bottom: .7rem; }
+.task-detail-content .task-extra-fields { border-top: 1px solid var(--line); margin: 1rem 0; }
+.task-detail-content > section { border-top: 1px solid var(--line); padding-top: 1.25rem; margin-top: 1.25rem; }
+.task-detail-content .task-linked-context > a { display: block; margin: .6rem 0; overflow-wrap: anywhere; font-size: .8rem; }
+.task-detail-content > .danger { margin-top: 1rem; background: transparent; }
+@media (max-width: 800px) {
+  .task-detail-sidebar { position: fixed; inset: 0 0 0 auto; z-index: 30; width: 100%; height: 100dvh; max-height: 100dvh; box-shadow: var(--shadow); }
+  .task-detail-header { padding-top: max(1rem, env(safe-area-inset-top)); }
+  .task-detail-header button { min-width: 44px; min-height: 44px; }
+  .task-detail-content { padding-bottom: max(1.5rem, env(safe-area-inset-bottom)); }
+  .task-detail-content input,.task-detail-content textarea,.task-detail-content select { font-size: 1rem; }
+  .task-detail-content button { min-height: 40px; }
+}
+@media (max-width: 700px) {
+  .board-workspace { overflow: visible; }
+  .task-quick-add { padding: .75rem; }
+  .task-quick-add textarea { font-size: 1rem; }
+  .task-quick-add-compact { padding: 0; }
+}

@@ -1,6 +1,6 @@
 .project-picker{padding:1.5rem;overflow:auto}
 .project-picker>h1{margin-top:0}
 .project-picker>form{max-width:36rem}
-.project-context{padding:.75rem 1.5rem;border-bottom:1px solid var(--line);background:var(--panel);flex-shrink:0;flex-wrap:wrap;gap:1rem}
-.project-context strong{margin-right:auto}
-@media(max-width:700px){.project-picker{padding:1rem}.project-context{padding:.75rem 1rem}}
+.project-card{text-align:left;align-items:flex-start;color:var(--text)}
+.project-card strong{font-size:1rem;overflow-wrap:anywhere}
+@media(max-width:700px){.project-picker{padding:1rem}.project-grid{grid-template-columns:minmax(0,1fr)}}

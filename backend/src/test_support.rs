@@ -103,7 +103,7 @@ pub(super) fn config() -> Config {
 pub(super) struct Actor {
     pub user_id: Uuid,
     pub membership_id: Uuid,
-    pub org_id: Uuid,
+    pub project_id: Uuid,
     pub key_id: Uuid,
     pub key: String,
     pub cookie: String,
@@ -117,7 +117,6 @@ pub(super) struct Fixture {
     /// Migration-role connection, exclusively for fixture setup and assertions.
     pub pool: PgPool,
     pub runtime: PgPool,
-    pub org_id: Uuid,
     pub actor: Actor,
     pub key: String,
     pub read_key: String,
@@ -130,15 +129,6 @@ pub(super) struct Fixture {
 
 impl Fixture {
     pub async fn new() -> Self {
-        Self::with_legacy_schema(false).await
-    }
-
-    /// Stops before 0009 so migration consumers can seed real historical rows.
-    pub async fn legacy() -> Self {
-        Self::with_legacy_schema(true).await
-    }
-
-    async fn with_legacy_schema(legacy: bool) -> Self {
         let url = std::env::var("TEST_DATABASE_URL").expect(
             "TEST_DATABASE_URL is required: dedicated disposable PostgreSQL cluster with CREATEDB and CREATEROLE; DATABASE_URL is intentionally not used"
         );
@@ -151,7 +141,7 @@ impl Fixture {
         let suffix = Uuid::new_v4().simple().to_string();
         let database = format!("sbe_test_{suffix}");
         let role = format!("sbe_runtime_{suffix}");
-        let org_id = Uuid::new_v4();
+        let project_id = Uuid::new_v4();
         let database_guard = DatabaseGuard {
             options: options.clone(),
             database: database.clone(),
@@ -164,28 +154,10 @@ impl Fixture {
             .unwrap();
         let pool = PgPoolOptions::new()
             .max_connections(6)
-            .after_connect(move |connection, _| {
-                Box::pin(async move {
-                    sqlx::query("SELECT set_config('starkbot.org_id',$1,false)")
-                        .bind(org_id.to_string())
-                        .execute(connection)
-                        .await?;
-                    Ok(())
-                })
-            })
             .connect_with(options.clone().database(&database))
             .await
             .unwrap();
-        if legacy {
-            let count = crate::MIGRATOR.iter().take_while(|m| m.version < 9).count();
-            let migrator = sqlx::migrate::Migrator {
-                migrations: std::borrow::Cow::Borrowed(&crate::MIGRATOR.migrations[..count]),
-                ..sqlx::migrate::Migrator::DEFAULT
-            };
-            migrator.run(&pool).await.unwrap();
-        } else {
-            crate::MIGRATOR.run(&pool).await.unwrap();
-        }
+        crate::MIGRATOR.run(&pool).await.unwrap();
         sqlx::query(&format!(
             "CREATE ROLE {role} NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS"
         ))
@@ -213,12 +185,18 @@ impl Fixture {
             .connect_with(options.database(&database))
             .await
             .unwrap();
-        sqlx::query("INSERT INTO organizations(id,name) VALUES($1,'Fixture organization')")
-            .bind(org_id)
+        sqlx::query("INSERT INTO projects(id,name,repo,source_kind) VALUES($1,'Fixture project','test/app','repo')")
+            .bind(project_id)
             .execute(&pool)
             .await
             .unwrap();
-        let actor = Self::insert_actor(&pool, org_id, "owner", "admin").await;
+        let actor = Self::insert_actor(&pool, project_id, "admin", "admin").await;
+        sqlx::query("UPDATE projects SET created_by=$2 WHERE id=$1")
+            .bind(project_id)
+            .bind(actor.user_id)
+            .execute(&pool)
+            .await
+            .unwrap();
         let read_key = Self::insert_key(&pool, &actor, "read").await.1;
         let remote_owner = Uuid::new_v4();
         let controller = Router::new().route(
@@ -236,7 +214,6 @@ impl Fixture {
         state.db = Some(runtime.clone());
         let buildr_id = Uuid::new_v4();
         let provider_id = Uuid::new_v4();
-        let project_id = Uuid::new_v4();
         for (id, kind, secret, metadata) in [
             (
                 buildr_id,
@@ -251,18 +228,15 @@ impl Fixture {
                 json!({"origin":"https://api.openai.com"}),
             ),
         ] {
-            sqlx::query("INSERT INTO org_integrations(id,org_id,kind,name,secret_ciphertext,metadata,created_by) VALUES($1,$2,$3,'Fixture connection',$4,$5,$6)")
-                .bind(id).bind(org_id).bind(kind).bind(crate::integrations::encrypt_secret(&state,org_id,id,kind,secret).unwrap()).bind(metadata).bind(actor.user_id).execute(&pool).await.unwrap();
+            sqlx::query("INSERT INTO project_integrations(id,project_id,kind,name,secret_ciphertext,metadata,created_by) VALUES($1,$2,$3,'Fixture connection',$4,$5,$6)")
+                .bind(id).bind(project_id).bind(kind).bind(crate::integrations::encrypt_secret(&state,project_id,id,kind,secret).unwrap()).bind(metadata).bind(actor.user_id).execute(&pool).await.unwrap();
         }
-        sqlx::query("INSERT INTO projects(id,org_id,name,repo,source_kind,integration_id,created_by) VALUES($1,$2,'Fixture project','test/app','repo',$3,$4)")
-            .bind(project_id).bind(org_id).bind(buildr_id).bind(actor.user_id).execute(&pool).await.unwrap();
         admin.close().await;
         Self {
             router: crate::routes(state.clone()),
             state,
             pool,
             runtime,
-            org_id,
             key: actor.key.clone(),
             read_key,
             actor,
@@ -274,7 +248,7 @@ impl Fixture {
         }
     }
 
-    async fn insert_actor(pool: &PgPool, org_id: Uuid, role: &str, scope: &str) -> Actor {
+    async fn insert_actor(pool: &PgPool, project_id: Uuid, role: &str, scope: &str) -> Actor {
         let user_id = Uuid::new_v4();
         let membership_id = Uuid::new_v4();
         let email = format!("{user_id}@example.test");
@@ -284,21 +258,25 @@ impl Fixture {
             .execute(pool)
             .await
             .unwrap();
-        sqlx::query("INSERT INTO memberships(id,org_id,user_id,role) VALUES($1,$2,$3,$4)")
-            .bind(membership_id)
-            .bind(org_id)
-            .bind(user_id)
-            .bind(role)
-            .execute(pool)
-            .await
-            .unwrap();
+        sqlx::query("INSERT INTO external_identities(user_id,issuer,subject) VALUES($1,'https://accounts.google.com',$2)")
+            .bind(user_id).bind(format!("fixture-google-{user_id}")).execute(pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO project_memberships(id,project_id,user_id,role) VALUES($1,$2,$3,$4)",
+        )
+        .bind(membership_id)
+        .bind(project_id)
+        .bind(user_id)
+        .bind(role)
+        .execute(pool)
+        .await
+        .unwrap();
         let cookie = format!("test_session_{}", Uuid::new_v4().simple());
         let csrf = crate::auth::key_hash(&format!("csrf:{cookie}"));
         sqlx::query("INSERT INTO auth_sessions(id,user_id,token_hash,csrf_hash,expires_at) VALUES($1,$2,$3,$4,now()+interval '1 hour')").bind(Uuid::new_v4()).bind(user_id).bind(crate::auth::key_hash(&cookie)).bind(crate::auth::key_hash(&csrf)).execute(pool).await.unwrap();
         let mut actor = Actor {
             user_id,
             membership_id,
-            org_id,
+            project_id,
             key_id: Uuid::nil(),
             key: String::new(),
             cookie,
@@ -314,13 +292,13 @@ impl Fixture {
     async fn insert_key(pool: &PgPool, actor: &Actor, scope: &str) -> (Uuid, String) {
         let id = Uuid::new_v4();
         let key = format!("sbe_test_{}", Uuid::new_v4().simple());
-        sqlx::query("INSERT INTO api_keys(id,name,key_hash,scope,org_id,user_id,membership_id,membership_version,expires_at) VALUES($1,'Fixture key',$2,$3,$4,$5,$6,1,now()+interval '1 hour')")
-            .bind(id).bind(crate::auth::key_hash(&key)).bind(scope).bind(actor.org_id).bind(actor.user_id).bind(actor.membership_id).execute(pool).await.unwrap();
+        sqlx::query("INSERT INTO api_keys(id,name,key_hash,scope,project_id,user_id,membership_id,membership_version,expires_at) VALUES($1,'Fixture key',$2,$3,$4,$5,$6,1,now()+interval '1 hour')")
+            .bind(id).bind(crate::auth::key_hash(&key)).bind(scope).bind(actor.project_id).bind(actor.user_id).bind(actor.membership_id).execute(pool).await.unwrap();
         (id, key)
     }
 
-    pub async fn actor(&self, org_id: Uuid, role: &str, scope: &str) -> Actor {
-        Self::insert_actor(&self.pool, org_id, role, scope).await
+    pub async fn actor(&self, project_id: Uuid, role: &str, scope: &str) -> Actor {
+        Self::insert_actor(&self.pool, project_id, role, scope).await
     }
     pub async fn additional_key(&self, actor: &Actor, scope: &str) -> String {
         Self::insert_key(&self.pool, actor, scope).await.1
@@ -340,9 +318,9 @@ impl Fixture {
             .await
             .unwrap()
     }
-    pub async fn organization(&self) -> Uuid {
+    pub async fn project(&self) -> Uuid {
         let id = Uuid::new_v4();
-        sqlx::query("INSERT INTO organizations(id,name) VALUES($1,'Other organization')")
+        sqlx::query("INSERT INTO projects(id,name) VALUES($1,'Other project')")
             .bind(id)
             .execute(&self.pool)
             .await
@@ -350,7 +328,7 @@ impl Fixture {
         id
     }
     pub fn path(&self, path: &str) -> String {
-        format!("/api/v2/orgs/{}{path}", self.org_id)
+        format!("/api/v2/projects/{}{path}", self.project_id)
     }
     pub async fn request(
         &self,
@@ -383,7 +361,7 @@ impl Fixture {
         let path = if path.starts_with("/api/") || path.starts_with("/auth/") {
             path.to_owned()
         } else {
-            format!("/api/v2/orgs/{}{path}", actor.org_id)
+            format!("/api/v2/projects/{}{path}", actor.project_id)
         };
         self.request_headers(
             method,
@@ -438,7 +416,7 @@ impl Fixture {
     ) -> (StatusCode, Value) {
         self.request(
             "POST",
-            &format!("/api/v2/orgs/{}/commands", actor.org_id),
+            &format!("/api/v2/projects/{}/commands", actor.project_id),
             Some(&actor.key),
             Some(json!({"id":id,"operation":operation,"resource_id":resource,"payload":payload})),
         )
@@ -452,20 +430,20 @@ impl Fixture {
         body
     }
     pub async fn session(&self) -> Uuid {
-        let (status, body) = self.request("POST", "/sessions", Some(&self.key), Some(json!({"repo":"test/app","provider":"openai","model":"test-model","project_id":self.project_id,"policy":starkbot_core::Policy::default()}))).await;
+        let (status, body) = self.request("POST", "/sessions", Some(&self.key), Some(json!({"repo":"test/app","provider":"openai","model":"test-model","policy":starkbot_core::Policy::default()}))).await;
         assert_eq!(status, StatusCode::CREATED, "{body}");
         serde_json::from_value(body["id"].clone()).unwrap()
     }
     pub async fn running_run(&self, session: Uuid, run: Uuid, fence: i64) {
-        sqlx::query("INSERT INTO runs(id,session_id,org_id,user_id,membership_id,membership_version,credential_id,credential_kind,integration_id,integration_version,provider_integration_id,provider_integration_version,status,fence) VALUES($1,$2,$3,$4,$5,1,$6,'api_key',$7,1,$8,1,'running',$9)")
-            .bind(run).bind(session).bind(self.org_id).bind(self.actor.user_id).bind(self.actor.membership_id).bind(self.actor.key_id)
+        sqlx::query("INSERT INTO runs(id,session_id,project_id,user_id,membership_id,membership_version,credential_id,credential_kind,integration_id,integration_version,provider_integration_id,provider_integration_version,status,fence) VALUES($1,$2,$3,$4,$5,1,$6,'api_key',$7,1,$8,1,'running',$9)")
+            .bind(run).bind(session).bind(self.project_id).bind(self.actor.user_id).bind(self.actor.membership_id).bind(self.actor.key_id)
             .bind(self.buildr_id).bind(self.provider_id).bind(fence).execute(&self.pool).await.unwrap();
     }
     pub async fn controller_origin(&mut self, origin: &str) {
         let mut config = (*self.state.config).clone();
         config.buildr_base_url = origin.to_owned();
         self.state.config = std::sync::Arc::new(config);
-        sqlx::query("UPDATE org_integrations SET metadata=jsonb_set(metadata,'{origin}',to_jsonb($2::text)) WHERE id=$1")
+        sqlx::query("UPDATE project_integrations SET metadata=jsonb_set(metadata,'{origin}',to_jsonb($2::text)) WHERE id=$1")
             .bind(self.buildr_id).bind(origin).execute(&self.pool).await.unwrap();
         self.router = crate::routes(self.state.clone());
     }

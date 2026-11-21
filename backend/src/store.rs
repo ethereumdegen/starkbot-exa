@@ -10,10 +10,9 @@ pub const EVENT_BUDGET: i64 = 16 * 1024 * 1024;
 pub fn session(row: &PgRow) -> Result<Session, sqlx::Error> {
     Ok(Session {
         id: row.try_get("id")?,
-        org_id: row.try_get("org_id")?,
+        project_id: row.try_get("project_id")?,
         user_id: row.try_get("user_id")?,
         title: row.try_get("title")?,
-        project_id: row.try_get("project_id")?,
         task_id: row.try_get("task_id")?,
         archived: row.try_get("archived")?,
         run_status: row
@@ -211,19 +210,19 @@ pub async fn append_event(
     data: Value,
 ) -> Result<()> {
     let data = public_value(&data);
-    let binding = sqlx::query("SELECT org_id,session_id,status FROM runs WHERE id=$1")
+    let binding = sqlx::query("SELECT project_id,session_id,status FROM runs WHERE id=$1")
         .bind(run_id)
         .fetch_one(&mut **tx)
         .await?;
-    let org_id: Uuid = binding.try_get("org_id")?;
+    let project_id: Uuid = binding.try_get("project_id")?;
     let session_id: Uuid = binding.try_get("session_id")?;
-    // Org head always precedes session head; notifications carry bounded metadata,
+    // Project head always precedes session head; notifications carry bounded metadata,
     // while full transcripts remain in their original durable journals.
-    crate::realtime::emit(tx,org_id,"org",org_id,"session.activity",
+    crate::realtime::emit(tx,project_id,"project",project_id,"session.activity",
         json!({"session_id":session_id,"run_id":run_id,"kind":kind,"status":binding.try_get::<String,_>("status")?})).await?;
     crate::realtime::emit(
         tx,
-        org_id,
+        project_id,
         "session",
         session_id,
         "session.activity",
@@ -263,7 +262,7 @@ pub async fn append_event(
 #[derive(Clone)]
 pub struct Fence {
     pub pool: PgPool,
-    pub org_id: Uuid,
+    pub project_id: Uuid,
     pub run_id: Uuid,
     pub holder: Uuid,
     pub token: i64,
@@ -275,7 +274,7 @@ impl Fence {
             .context("execution fence check timed out")?
     }
     async fn transaction_inner(&self) -> Result<Transaction<'_, Postgres>> {
-        let mut tx = tenant_tx(&self.pool, self.org_id).await?;
+        let mut tx = tenant_tx(&self.pool, self.project_id).await?;
         let valid:bool=sqlx::query_scalar("SELECT holder=$1 AND token=$2 AND run_id=$3 AND expires_at>clock_timestamp()+interval '3 seconds' FROM scheduler_lease WHERE singleton FOR UPDATE")
             .bind(self.holder).bind(self.token).bind(self.run_id).fetch_one(&mut *tx).await?;
         if !valid {
@@ -313,7 +312,7 @@ impl Fence {
         if !run_authorized(&mut tx, self.run_id).await? {
             bail!("initiating authority or integration was revoked");
         }
-        crate::integrations::execution_allowed(&mut tx, self.org_id)
+        crate::integrations::execution_allowed(&mut tx, self.project_id)
             .await
             .map_err(|e| anyhow::anyhow!("{}", e.2))?;
         Ok(tx)
@@ -325,35 +324,35 @@ impl Fence {
 }
 pub async fn events(
     pool: &PgPool,
-    org_id: Uuid,
+    project_id: Uuid,
     run_id: Uuid,
     after: i64,
     limit: i64,
 ) -> Result<Vec<Event>, sqlx::Error> {
-    let mut tx = tenant_tx(pool, org_id).await?;
+    let mut tx = tenant_tx(pool, project_id).await?;
     sqlx::query("SELECT id,run_id,kind,data,created_at FROM events WHERE run_id=$1 AND id>$2 ORDER BY id LIMIT $3").bind(run_id).bind(after).bind(limit).fetch_all(&mut *tx).await?.iter().map(event).collect()
 }
 
 pub async fn tenant_tx(
     pool: &PgPool,
-    org_id: Uuid,
+    project_id: Uuid,
 ) -> Result<Transaction<'_, Postgres>, sqlx::Error> {
     let mut tx = pool.begin().await?;
-    sqlx::query("SELECT set_config('starkbot.org_id',$1,true)")
-        .bind(org_id.to_string())
+    sqlx::query("SELECT set_config('app.project_id',$1,true)")
+        .bind(project_id.to_string())
         .execute(&mut *tx)
         .await?;
     Ok(tx)
 }
 pub async fn command_lock(
     tx: &mut Transaction<'_, Postgres>,
-    org: Uuid,
+    project: Uuid,
     user: Uuid,
     command: Option<Uuid>,
 ) -> Result<()> {
     if let Some(command) = command {
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
-            .bind(format!("starkbot:agent:{org}:{user}:{command}"))
+            .bind(format!("starkbot:agent:{project}:{user}:{command}"))
             .execute(&mut **tx)
             .await?;
     }
@@ -378,16 +377,16 @@ pub async fn session_update(
 ) -> Result<()> {
     crate::realtime::emit(
         tx,
-        session.org_id,
-        "org",
-        session.org_id,
+        session.project_id,
+        "project",
+        session.project_id,
         kind,
         serde_json::to_value(session)?,
     )
     .await?;
     crate::realtime::emit(
         tx,
-        session.org_id,
+        session.project_id,
         "session",
         session.id,
         kind,
@@ -398,7 +397,7 @@ pub async fn session_update(
 }
 pub async fn actor_authorized(
     tx: &mut Transaction<'_, Postgres>,
-    org_id: Uuid,
+    project_id: Uuid,
     user_id: Option<Uuid>,
     membership_id: Option<Uuid>,
     membership_version: Option<i64>,
@@ -417,7 +416,7 @@ pub async fn actor_authorized(
     let current = sqlx::query("SELECT * FROM starkbot_lock_principal($1,$2,$3)")
         .bind(credential)
         .bind(kind)
-        .bind(org_id)
+        .bind(project_id)
         .fetch_optional(&mut **tx)
         .await?;
     let Some(current) = current else {
@@ -432,7 +431,7 @@ pub async fn actor_authorized(
         )
         && matches!(
             current.try_get::<String, _>("role")?.as_str(),
-            "owner" | "admin" | "member"
+            "admin" | "member"
         ))
 }
 pub async fn run_authorized(tx: &mut Transaction<'_, Postgres>, run_id: Uuid) -> Result<bool> {
@@ -449,8 +448,8 @@ pub async fn run_authorized(tx: &mut Transaction<'_, Postgres>, run_id: Uuid) ->
         return Ok(false);
     }
     let ids = [provider, buildr.unwrap_or(provider)];
-    let connections=sqlx::query("SELECT id,version,revoked_at FROM org_integrations WHERE org_id=$1 AND id=ANY($2) ORDER BY id FOR SHARE")
-        .bind(row.try_get::<Uuid,_>("org_id")?).bind(ids.as_slice()).fetch_all(&mut **tx).await?;
+    let connections=sqlx::query("SELECT id,version,revoked_at FROM project_integrations WHERE project_id=$1 AND id=ANY($2) ORDER BY id FOR SHARE")
+        .bind(row.try_get::<Uuid,_>("project_id")?).bind(ids.as_slice()).fetch_all(&mut **tx).await?;
     if connections.len() != 1 + usize::from(buildr.is_some()) {
         return Ok(false);
     }
@@ -470,7 +469,7 @@ pub async fn run_authorized(tx: &mut Transaction<'_, Postgres>, run_id: Uuid) ->
     }
     if !actor_authorized(
         tx,
-        row.try_get("org_id")?,
+        row.try_get("project_id")?,
         row.try_get("user_id")?,
         row.try_get("membership_id")?,
         row.try_get("membership_version")?,
@@ -487,7 +486,7 @@ pub async fn run_authorized(tx: &mut Transaction<'_, Postgres>, run_id: Uuid) ->
     for contributor in contributors {
         if !actor_authorized(
             tx,
-            row.try_get("org_id")?,
+            row.try_get("project_id")?,
             contributor.try_get("user_id")?,
             contributor.try_get("membership_id")?,
             contributor.try_get("membership_version")?,
@@ -506,7 +505,7 @@ pub async fn run_authorized(tx: &mut Transaction<'_, Postgres>, run_id: Uuid) ->
     for approver in approvers {
         if !actor_authorized(
             tx,
-            row.try_get("org_id")?,
+            row.try_get("project_id")?,
             approver.try_get("resolved_by")?,
             approver.try_get("approver_membership_id")?,
             approver.try_get("approver_membership_version")?,
@@ -536,27 +535,14 @@ pub async fn insert_run(
         session.model.is_some(),
         "select a provider and model before sending"
     );
-    let project =
-        sqlx::query("SELECT integration_id FROM projects WHERE org_id=$1 AND id=$2 FOR UPDATE")
-            .bind(session.org_id)
-            .bind(session.project_id)
-            .fetch_one(&mut **tx)
-            .await?;
-    let bound: Option<Uuid> = project.try_get("integration_id")?;
-    let buildr = if let Some(bound) = bound {
-        Some(sqlx::query("SELECT id,version FROM org_integrations WHERE org_id=$1 AND id=$2 AND kind='buildr' AND revoked_at IS NULL FOR SHARE")
-            .bind(session.org_id).bind(bound).fetch_optional(&mut **tx).await?
-            .ok_or_else(|| anyhow::anyhow!("project Buildr connection was revoked; reconnect the project in organization settings"))?)
-    } else {
-        let selected = sqlx::query("SELECT id,version FROM org_integrations WHERE org_id=$1 AND kind='buildr' AND revoked_at IS NULL ORDER BY id LIMIT 1 FOR SHARE")
-            .bind(session.org_id).fetch_optional(&mut **tx).await?;
-        if let Some(connection) = &selected {
-            sqlx::query("UPDATE projects SET integration_id=$3 WHERE org_id=$1 AND id=$2 AND integration_id IS NULL")
-                .bind(session.org_id).bind(session.project_id).bind(connection.try_get::<Uuid,_>("id")?)
-                .execute(&mut **tx).await?;
-        }
-        selected
-    };
+    anyhow::ensure!(
+        principal.project_id == session.project_id,
+        "session does not belong to the initiating project"
+    );
+    let buildr = sqlx::query("SELECT id,version FROM project_integrations WHERE project_id=$1 AND kind='buildr' AND revoked_at IS NULL FOR SHARE")
+        .bind(session.project_id)
+        .fetch_optional(&mut **tx)
+        .await?;
     let buildr_id = buildr
         .as_ref()
         .map(|r| r.try_get::<Uuid, _>("id"))
@@ -565,12 +551,12 @@ pub async fn insert_run(
         .as_ref()
         .map(|r| r.try_get::<i64, _>("version"))
         .transpose()?;
-    let connection = sqlx::query("SELECT id,version FROM org_integrations WHERE org_id=$1 AND kind=$2 AND revoked_at IS NULL FOR SHARE")
-        .bind(session.org_id).bind(provider).fetch_optional(&mut **tx).await?
-        .ok_or_else(|| anyhow::anyhow!("selected provider connection unavailable; connect it in organization settings"))?;
+    let connection = sqlx::query("SELECT id,version FROM project_integrations WHERE project_id=$1 AND kind=$2 AND revoked_at IS NULL FOR SHARE")
+        .bind(session.project_id).bind(provider).fetch_optional(&mut **tx).await?
+        .ok_or_else(|| anyhow::anyhow!("selected provider connection unavailable; connect it in project settings"))?;
     let id = Uuid::new_v4();
-    sqlx::query("INSERT INTO runs(id,org_id,session_id,user_id,membership_id,membership_version,credential_id,credential_kind,integration_id,integration_version,provider_integration_id,provider_integration_version,command_id,status) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,'queued')")
-        .bind(id).bind(session.org_id).bind(session.id).bind(principal.user_id).bind(principal.membership_id).bind(principal.membership_version)
+    sqlx::query("INSERT INTO runs(id,project_id,session_id,user_id,membership_id,membership_version,credential_id,credential_kind,integration_id,integration_version,provider_integration_id,provider_integration_version,command_id,status) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,'queued')")
+        .bind(id).bind(session.project_id).bind(session.id).bind(principal.user_id).bind(principal.membership_id).bind(principal.membership_version)
         .bind(principal.credential_id).bind(&principal.credential_kind).bind(buildr_id)
         .bind(buildr_version).bind(connection.try_get::<Uuid,_>("id")?)
         .bind(connection.try_get::<i64,_>("version")?).bind(command_id).execute(&mut **tx).await?;
@@ -582,10 +568,10 @@ pub async fn approval_binding(
     run_id: Uuid,
     context: &starkbot_core::ToolContext,
 ) -> Result<Value> {
-    let row=sqlx::query("SELECT org_id,user_id,membership_id,membership_version,credential_id,credential_kind,integration_id,integration_version,provider_integration_id,provider_integration_version FROM runs WHERE id=$1")
+    let row=sqlx::query("SELECT project_id,user_id,membership_id,membership_version,credential_id,credential_kind,integration_id,integration_version,provider_integration_id,provider_integration_version FROM runs WHERE id=$1")
         .bind(run_id).fetch_one(&mut **tx).await?;
     Ok(
-        json!({"org_id":row.try_get::<Uuid,_>("org_id")?,"session_id":context.session_id,
+        json!({"project_id":row.try_get::<Uuid,_>("project_id")?,"session_id":context.session_id,
         "repo":context.repo,"workspace_id":context.workspace_id,"branch":context.branch,
         "user_id":row.try_get::<Option<Uuid>,_>("user_id")?,"membership_id":row.try_get::<Option<Uuid>,_>("membership_id")?,
         "membership_version":row.try_get::<Option<i64>,_>("membership_version")?,"credential_id":row.try_get::<Option<Uuid>,_>("credential_id")?,

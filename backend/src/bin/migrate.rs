@@ -7,6 +7,6 @@ async fn main() -> anyhow::Result<()> {
         .connect(&url)
         .await?;
     starkbot_backend::MIGRATOR.run(&pool).await?;
-    println!("Database migrations applied using migration credentials");
+    println!("Project-only schema installed using migration credentials");
     Ok(())
 }

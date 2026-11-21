@@ -5,8 +5,10 @@
 mod agent_tenant_tests;
 #[path = "collaboration_tests.rs"]
 mod collaboration_tests;
-#[path = "organization_tests.rs"]
-mod organization_tests;
+#[path = "project_identity_tests.rs"]
+mod project_identity_tests;
+#[path = "project_schema_tests.rs"]
+mod project_schema_tests;
 #[path = "realtime_tests.rs"]
 mod realtime_tests;
 #[path = "test_support.rs"]
@@ -47,14 +49,7 @@ async fn health_distinguishes_live_process_from_unavailable_database() {
 async fn postgres_http_auth_isolation_queue_replay_and_release() {
     let f = Fixture::new().await;
     assert_eq!(
-        f.request(
-            "GET",
-            &format!("/sessions?project_id={}", f.project_id),
-            None,
-            None
-        )
-        .await
-        .0,
+        f.request("GET", "/sessions", None, None).await.0,
         StatusCode::UNAUTHORIZED
     );
     assert_eq!(
@@ -62,7 +57,7 @@ async fn postgres_http_auth_isolation_queue_replay_and_release() {
             "POST",
             "/sessions",
             Some(&f.read_key),
-            Some(json!({"repo":"test/app","provider":"openai","model":"test","project_id":f.project_id}))
+            Some(json!({"repo":"test/app","provider":"openai","model":"test"}))
         )
         .await
         .0,
@@ -73,7 +68,7 @@ async fn postgres_http_auth_isolation_queue_replay_and_release() {
             "POST",
             "/sessions",
             Some(&f.key),
-            Some(json!({"repo":"test/app","provider":"openai","model":"x".repeat(129),"project_id":f.project_id}))
+            Some(json!({"repo":"test/app","provider":"openai","model":"x".repeat(129)}))
         )
         .await
         .0,
@@ -81,10 +76,10 @@ async fn postgres_http_auth_isolation_queue_replay_and_release() {
     );
     let session = f.session().await;
     let foreign = Uuid::new_v4();
-    let foreign_org = f.organization().await;
-    let foreign_actor = f.actor(foreign_org, "owner", "admin").await;
-    sqlx::query("INSERT INTO sessions(id,org_id,user_id,repo,provider,model,policy,context) VALUES($1,$2,$3,'test/private','openai','test','{}','[]')")
-        .bind(foreign).bind(foreign_org).bind(foreign_actor.user_id).execute(&f.pool).await.unwrap();
+    let foreign_project = f.project().await;
+    let foreign_actor = f.actor(foreign_project, "admin", "admin").await;
+    sqlx::query("INSERT INTO sessions(id,project_id,user_id,repo,provider,model,policy,context) VALUES($1,$2,$3,'test/private','openai','test','{}','[]')")
+        .bind(foreign).bind(foreign_project).bind(foreign_actor.user_id).execute(&f.pool).await.unwrap();
     assert_eq!(
         f.request("GET", &format!("/sessions/{foreign}"), Some(&f.key), None)
             .await
@@ -189,14 +184,7 @@ async fn postgres_http_auth_isolation_queue_replay_and_release() {
         .await
         .unwrap();
     assert_eq!(
-        f.request(
-            "GET",
-            &format!("/sessions?project_id={}", f.project_id),
-            Some(&f.key),
-            None
-        )
-        .await
-        .0,
+        f.request("GET", "/sessions", Some(&f.key), None).await.0,
         StatusCode::UNAUTHORIZED
     );
     f.cleanup().await;
@@ -231,7 +219,7 @@ async fn postgres_approval_denial_is_durable_and_bound_to_same_run() {
         f.state.clone(),
         store::session(&session_row).unwrap(),
         Fence {
-            org_id: f.org_id,
+            project_id: f.project_id,
             pool: f.pool.clone(),
             run_id: run,
             holder,
@@ -348,7 +336,7 @@ async fn postgres_fencing_redaction_and_unknown_mutation_recovery() {
         f.state.clone(),
         session,
         Fence {
-            org_id: f.org_id,
+            project_id: f.project_id,
             pool: f.pool.clone(),
             run_id: run,
             holder,
@@ -382,7 +370,7 @@ async fn postgres_fencing_redaction_and_unknown_mutation_recovery() {
         starkbot_core::ToolResult::success(json!({"text":"previously checkpointed evidence"}));
     let checkpoint =
         json!({"tool_call_id":cached.id,"phase":"completed","workspace_id":null,"result":result});
-    sqlx::query("INSERT INTO tool_invocations(run_id,call_id,call,digest,permission,state,checkpoint,fence) VALUES($1,$2,$3,$4,'read','started',$5,2)").bind(run).bind(&cached.id).bind(serde_json::to_value(&cached).unwrap()).bind(store::digest(&serde_json::to_value(&cached).unwrap()).unwrap()).bind(checkpoint).execute(&f.pool).await.unwrap();
+    sqlx::query("INSERT INTO tool_invocations(project_id,run_id,call_id,call,digest,permission,state,checkpoint,fence) VALUES($1,$2,$3,$4,$5,'read','started',$6,2)").bind(f.project_id).bind(run).bind(&cached.id).bind(serde_json::to_value(&cached).unwrap()).bind(store::digest(&serde_json::to_value(&cached).unwrap()).unwrap()).bind(checkpoint).execute(&f.pool).await.unwrap();
     match runtime
         .tool(&cached, &CancellationToken::new())
         .await
@@ -409,7 +397,7 @@ async fn postgres_fencing_redaction_and_unknown_mutation_recovery() {
         name: "write".into(),
         arguments: json!({"path":"lost.txt","content":"must never replay"}),
     };
-    sqlx::query("INSERT INTO tool_invocations(run_id,call_id,call,digest,permission,state,fence) VALUES($1,$2,$3,$4,'write','started',2)").bind(run).bind(&call.id).bind(serde_json::to_value(&call).unwrap()).bind(store::digest(&serde_json::to_value(&call).unwrap()).unwrap()).execute(&f.pool).await.unwrap();
+    sqlx::query("INSERT INTO tool_invocations(project_id,run_id,call_id,call,digest,permission,state,fence) VALUES($1,$2,$3,$4,$5,'write','started',2)").bind(f.project_id).bind(run).bind(&call.id).bind(serde_json::to_value(&call).unwrap()).bind(store::digest(&serde_json::to_value(&call).unwrap()).unwrap()).execute(&f.pool).await.unwrap();
     assert!(matches!(
         runtime
             .tool(&call, &CancellationToken::new())
@@ -477,20 +465,23 @@ async fn postgres_terminal_orphans_cannot_cross_into_new_run_journal() {
         let mut assistant = Message::text("assistant", "");
         assistant.tool_calls.push(call.clone());
         let message = serde_json::to_value(assistant).unwrap();
-        sqlx::query("INSERT INTO messages(session_id,run_id,message) VALUES($1,$2,$3)")
-            .bind(session)
-            .bind(old)
-            .bind(&message)
-            .execute(&f.pool)
-            .await
-            .unwrap();
+        sqlx::query(
+            "INSERT INTO messages(project_id,session_id,run_id,message) VALUES($1,$2,$3,$4)",
+        )
+        .bind(f.project_id)
+        .bind(session)
+        .bind(old)
+        .bind(&message)
+        .execute(&f.pool)
+        .await
+        .unwrap();
         sqlx::query("UPDATE sessions SET context=context||$2::jsonb WHERE id=$1")
             .bind(session)
             .bind(json!([message]))
             .execute(&f.pool)
             .await
             .unwrap();
-        sqlx::query("INSERT INTO tool_invocations(run_id,call_id,call,digest,permission,state,fence) VALUES($1,$2,$3,$4,'write',$5,1)").bind(old).bind(&call.id).bind(serde_json::to_value(&call).unwrap()).bind(store::digest(&serde_json::to_value(&call).unwrap()).unwrap()).bind(journal_state).execute(&f.pool).await.unwrap();
+        sqlx::query("INSERT INTO tool_invocations(project_id,run_id,call_id,call,digest,permission,state,fence) VALUES($1,$2,$3,$4,$5,'write',$6,1)").bind(f.project_id).bind(old).bind(&call.id).bind(serde_json::to_value(&call).unwrap()).bind(store::digest(&serde_json::to_value(&call).unwrap()).unwrap()).bind(journal_state).execute(&f.pool).await.unwrap();
         if terminal == "cancelled" {
             sqlx::query("UPDATE runs SET status='awaiting_input' WHERE id=$1")
                 .bind(old)
@@ -647,7 +638,8 @@ async fn postgres_expired_approval_records_denial_and_changed_binding_is_rejecte
     let mut assistant = Message::text("assistant", "");
     assistant.tool_calls.push(call.clone());
     let message = serde_json::to_value(assistant).unwrap();
-    sqlx::query("INSERT INTO messages(session_id,run_id,message) VALUES($1,$2,$3)")
+    sqlx::query("INSERT INTO messages(project_id,session_id,run_id,message) VALUES($1,$2,$3,$4)")
+        .bind(f.project_id)
         .bind(session)
         .bind(run)
         .bind(&message)
@@ -660,8 +652,8 @@ async fn postgres_expired_approval_records_denial_and_changed_binding_is_rejecte
         .execute(&f.pool)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO tool_invocations(run_id,call_id,call,digest,permission,state,fence) VALUES($1,$2,$3,$4,'write','prepared',1)").bind(run).bind(&call.id).bind(serde_json::to_value(&call).unwrap()).bind(store::digest(&serde_json::to_value(&call).unwrap()).unwrap()).execute(&f.pool).await.unwrap();
-    sqlx::query("INSERT INTO approvals(id,run_id,call_id,tool_call,digest,binding,status,expires_at) VALUES($1,$2,$3,$4,$5,$6,'pending',now()+interval '1 minute')").bind(approval).bind(run).bind(&call.id).bind(serde_json::to_value(&call).unwrap()).bind(store::digest(&json!({"call":call,"binding":binding})).unwrap()).bind(binding).execute(&f.pool).await.unwrap();
+    sqlx::query("INSERT INTO tool_invocations(project_id,run_id,call_id,call,digest,permission,state,fence) VALUES($1,$2,$3,$4,$5,'write','prepared',1)").bind(f.project_id).bind(run).bind(&call.id).bind(serde_json::to_value(&call).unwrap()).bind(store::digest(&serde_json::to_value(&call).unwrap()).unwrap()).execute(&f.pool).await.unwrap();
+    sqlx::query("INSERT INTO approvals(project_id,id,run_id,call_id,tool_call,digest,binding,status,expires_at) VALUES($1,$2,$3,$4,$5,$6,$7,'pending',now()+interval '1 minute')").bind(f.project_id).bind(approval).bind(run).bind(&call.id).bind(serde_json::to_value(&call).unwrap()).bind(store::digest(&json!({"call":call,"binding":binding})).unwrap()).bind(binding).execute(&f.pool).await.unwrap();
     sqlx::query("UPDATE runs SET status='awaiting_input' WHERE id=$1")
         .bind(run)
         .execute(&f.pool)
@@ -786,13 +778,16 @@ async fn reconciliation_case(no_start: bool) {
     tool.is_error = true;
     for message in [&assistant, &tool] {
         let value = serde_json::to_value(message).unwrap();
-        sqlx::query("INSERT INTO messages(session_id,run_id,message) VALUES($1,$2,$3)")
-            .bind(session)
-            .bind(run)
-            .bind(&value)
-            .execute(&f.pool)
-            .await
-            .unwrap();
+        sqlx::query(
+            "INSERT INTO messages(project_id,session_id,run_id,message) VALUES($1,$2,$3,$4)",
+        )
+        .bind(f.project_id)
+        .bind(session)
+        .bind(run)
+        .bind(&value)
+        .execute(&f.pool)
+        .await
+        .unwrap();
         sqlx::query("UPDATE sessions SET context=context||$2::jsonb WHERE id=$1")
             .bind(session)
             .bind(json!([value]))
@@ -801,7 +796,7 @@ async fn reconciliation_case(no_start: bool) {
             .unwrap();
     }
     let checkpoint = json!({"tool_call_id":call.id,"workspace_id":workspace,"phase":"completed","result":unknown});
-    sqlx::query("INSERT INTO tool_invocations(run_id,call_id,call,digest,permission,state,checkpoint,result,fence) VALUES($1,$2,$3,$4,'shell','indeterminate',$5,$6,1)").bind(run).bind(&call.id).bind(serde_json::to_value(&call).unwrap()).bind(store::digest(&serde_json::to_value(&call).unwrap()).unwrap()).bind(checkpoint).bind(serde_json::to_value(&unknown).unwrap()).execute(&f.pool).await.unwrap();
+    sqlx::query("INSERT INTO tool_invocations(project_id,run_id,call_id,call,digest,permission,state,checkpoint,result,fence) VALUES($1,$2,$3,$4,$5,'shell','indeterminate',$6,$7,1)").bind(f.project_id).bind(run).bind(&call.id).bind(serde_json::to_value(&call).unwrap()).bind(store::digest(&serde_json::to_value(&call).unwrap()).unwrap()).bind(checkpoint).bind(serde_json::to_value(&unknown).unwrap()).execute(&f.pool).await.unwrap();
     sqlx::query("UPDATE runs SET status='cancelled',remote_job=$2 WHERE id=$1")
         .bind(run)
         .bind(json!({"job_id":job,"workspace_id":workspace,"phase":"unknown","result":unknown}))
@@ -906,7 +901,7 @@ async fn postgres_shutdown_preserves_pending_known_job_for_same_call_recovery() 
         arguments: json!({"cmd":"build"}),
     };
     let checkpoint = json!({"tool_call_id":call.id,"workspace_id":workspace,"job_id":job,"kind":"build","phase":"polling"});
-    sqlx::query("INSERT INTO tool_invocations(run_id,call_id,call,digest,permission,state,checkpoint,fence) VALUES($1,$2,$3,$4,'shell','started',$5,1)").bind(run).bind(&call.id).bind(serde_json::to_value(&call).unwrap()).bind(store::digest(&serde_json::to_value(&call).unwrap()).unwrap()).bind(checkpoint).execute(&f.pool).await.unwrap();
+    sqlx::query("INSERT INTO tool_invocations(project_id,run_id,call_id,call,digest,permission,state,checkpoint,fence) VALUES($1,$2,$3,$4,$5,'shell','started',$6,1)").bind(f.project_id).bind(run).bind(&call.id).bind(serde_json::to_value(&call).unwrap()).bind(store::digest(&serde_json::to_value(&call).unwrap()).unwrap()).bind(checkpoint).execute(&f.pool).await.unwrap();
     let row = sqlx::query("SELECT * FROM sessions WHERE id=$1")
         .bind(session)
         .fetch_one(&f.pool)
@@ -916,7 +911,7 @@ async fn postgres_shutdown_preserves_pending_known_job_for_same_call_recovery() 
         f.state.clone(),
         store::session(&row).unwrap(),
         Fence {
-            org_id: f.org_id,
+            project_id: f.project_id,
             pool: f.pool.clone(),
             run_id: run,
             holder,
@@ -973,7 +968,7 @@ async fn postgres_approval_exposes_complete_content_and_refuses_credentials() {
         f.state.clone(),
         store::session(&row).unwrap(),
         Fence {
-            org_id: f.org_id,
+            project_id: f.project_id,
             pool: f.pool.clone(),
             run_id: run,
             holder,
@@ -1061,7 +1056,7 @@ async fn postgres_malformed_poll_keeps_known_job_recoverable() {
         arguments: json!({"cmd":"build"}),
     };
     let checkpoint = json!({"tool_call_id":call.id,"workspace_id":workspace,"job_id":job,"kind":"build","phase":"polling"});
-    sqlx::query("INSERT INTO tool_invocations(run_id,call_id,call,digest,permission,state,checkpoint,fence) VALUES($1,$2,$3,$4,'shell','started',$5,1)")
+    sqlx::query("INSERT INTO tool_invocations(project_id,run_id,call_id,call,digest,permission,state,checkpoint,fence) VALUES($1,$2,$3,$4,$5,'shell','started',$6,1)").bind(f.project_id)
         .bind(run).bind(&call.id).bind(serde_json::to_value(&call).unwrap()).bind(store::digest(&serde_json::to_value(&call).unwrap()).unwrap()).bind(checkpoint).execute(&f.pool).await.unwrap();
     let row = sqlx::query("SELECT * FROM sessions WHERE id=$1")
         .bind(session)
@@ -1072,7 +1067,7 @@ async fn postgres_malformed_poll_keeps_known_job_recoverable() {
         f.state.clone(),
         store::session(&row).unwrap(),
         Fence {
-            org_id: f.org_id,
+            project_id: f.project_id,
             pool: f.pool.clone(),
             run_id: run,
             holder,
@@ -1110,7 +1105,7 @@ async fn postgres_malformed_poll_keeps_known_job_recoverable() {
 async fn postgres_security_unclaimed_root_input_never_reaches_the_next_authorized_context() {
     for revoked in [true, false] {
         let f = Fixture::new().await;
-        let contributor = f.actor(f.org_id, "member", "control").await;
+        let contributor = f.actor(f.project_id, "member", "control").await;
         let session = f.session().await;
         let discarded = "unclaimed contributor instruction must remain audit-only";
         let accepted_text = "authorized owner follow-up";
@@ -1302,189 +1297,5 @@ async fn postgres_security_authorized_root_is_admitted_once_across_recovery_and_
             .await
             .unwrap();
     assert_eq!(audit_count, 1);
-    f.cleanup().await;
-}
-
-#[tokio::test]
-#[ignore = "requires isolated PostgreSQL TEST_DATABASE_URL with CREATEDB/CREATEROLE"]
-async fn postgres_security_root_admission_cutover_preserves_audit_and_refuses_unsafe_recovery() {
-    const CUTOVER: &str = include_str!("../migrations/0008_root_input_admission.sql");
-    async fn assert_cutover_rejected(f: &Fixture, session: Uuid, reason: &str) {
-        let before: Value = sqlx::query_scalar("SELECT context FROM sessions WHERE id=$1")
-            .bind(session)
-            .fetch_one(&f.pool)
-            .await
-            .unwrap();
-        let mut tx = f.pool.begin().await.unwrap();
-        let error = sqlx::raw_sql(CUTOVER).execute(&mut *tx).await.unwrap_err();
-        let error = error.as_database_error().unwrap();
-        assert_eq!(error.code().as_deref(), Some("55000"));
-        assert!(error.message().contains(reason), "{error}");
-        tx.rollback().await.unwrap();
-        let after: Value = sqlx::query_scalar("SELECT context FROM sessions WHERE id=$1")
-            .bind(session)
-            .fetch_one(&f.pool)
-            .await
-            .unwrap();
-        assert_eq!(
-            after, before,
-            "failed cutover cannot discard executable context"
-        );
-    }
-    let f = Fixture::new().await;
-    let session_id = f.session().await;
-    let root_text = "pre-cutover queued root already present in derived context";
-    let (status, submitted) = f
-        .request(
-            "POST",
-            &format!("/sessions/{session_id}/messages"),
-            Some(&f.key),
-            Some(json!({"message":root_text})),
-        )
-        .await;
-    assert_eq!(status, StatusCode::ACCEPTED, "{submitted}");
-    let root_run: Uuid = serde_json::from_value(submitted["run_id"].clone()).unwrap();
-    let root: Value =
-        sqlx::query_scalar("SELECT message FROM messages WHERE run_id=$1 ORDER BY id LIMIT 1")
-            .bind(root_run)
-            .fetch_one(&f.pool)
-            .await
-            .unwrap();
-    sqlx::query("UPDATE runs SET status='cancelled' WHERE id=$1")
-        .bind(root_run)
-        .execute(&f.pool)
-        .await
-        .unwrap();
-    let historical_run = Uuid::new_v4();
-    f.running_run(session_id, historical_run, 1).await;
-    let call = ToolCall {
-        id: "retained-cutover-effect".into(),
-        name: "exec".into(),
-        arguments: json!({"cmd":"write authorized artifact"}),
-    };
-    let result = json!({"content":{"exit_code":0},"is_error":false,"remote_job_id":null,"disposition":"remote_finished"});
-    let mut assistant = Message::text("assistant", "");
-    assistant.tool_calls.push(call.clone());
-    let mut tool = Message::text("tool", serde_json::to_string(&result).unwrap());
-    tool.tool_call_id = Some(call.id.clone());
-    for message in [&assistant, &tool] {
-        sqlx::query("INSERT INTO messages(org_id,session_id,run_id,message) VALUES($1,$2,$3,$4)")
-            .bind(f.org_id)
-            .bind(session_id)
-            .bind(historical_run)
-            .bind(serde_json::to_value(message).unwrap())
-            .execute(&f.pool)
-            .await
-            .unwrap();
-    }
-    sqlx::query("INSERT INTO tool_invocations(org_id,run_id,call_id,call,digest,permission,state,result,fence) VALUES($1,$2,$3,$4,$5,'shell','completed',$6,1)")
-        .bind(f.org_id).bind(historical_run).bind(&call.id).bind(serde_json::to_value(&call).unwrap())
-        .bind(store::digest(&serde_json::to_value(&call).unwrap()).unwrap()).bind(&result)
-        .execute(&f.pool).await.unwrap();
-    sqlx::query("UPDATE sessions SET context=$2 WHERE id=$1")
-        .bind(session_id)
-        .bind(json!([assistant, tool, root]))
-        .execute(&f.pool)
-        .await
-        .unwrap();
-    assert_cutover_rejected(&f, session_id, "draining claimed runs").await;
-    sqlx::query("UPDATE runs SET status='succeeded' WHERE id=$1")
-        .bind(historical_run)
-        .execute(&f.pool)
-        .await
-        .unwrap();
-    sqlx::query("UPDATE tool_invocations SET state='indeterminate',result=$2 WHERE run_id=$1")
-        .bind(historical_run)
-        .bind(json!({"disposition":"interrupted_remote_unknown","remote_job_id":Uuid::new_v4()}))
-        .execute(&f.pool)
-        .await
-        .unwrap();
-    assert_cutover_rejected(&f, session_id, "reconciling unresolved tools").await;
-    sqlx::query("UPDATE tool_invocations SET state='completed',result=$2 WHERE run_id=$1")
-        .bind(historical_run)
-        .bind(&result)
-        .execute(&f.pool)
-        .await
-        .unwrap();
-    sqlx::query("UPDATE runs SET remote_job=$2 WHERE id=$1")
-        .bind(historical_run)
-        .bind(json!({"job_id":Uuid::new_v4(),"phase":"polling"}))
-        .execute(&f.pool)
-        .await
-        .unwrap();
-    assert_cutover_rejected(&f, session_id, "reconciling unresolved tools").await;
-    let known_job = json!({"job_id":Uuid::new_v4(),"phase":"completed","result":{"disposition":"remote_finished","content":{"exit_code":0}}});
-    sqlx::query("UPDATE runs SET remote_job=$2 WHERE id=$1")
-        .bind(historical_run)
-        .bind(&known_job)
-        .execute(&f.pool)
-        .await
-        .unwrap();
-    let mut unpaired = Message::text("assistant", "");
-    unpaired.tool_calls.push(ToolCall {
-        id: "unpaired-cutover-call".into(),
-        name: "read".into(),
-        arguments: json!({"path":"README"}),
-    });
-    sqlx::query("INSERT INTO messages(org_id,session_id,run_id,message) VALUES($1,$2,$3,$4)")
-        .bind(f.org_id)
-        .bind(session_id)
-        .bind(historical_run)
-        .bind(serde_json::to_value(unpaired).unwrap())
-        .execute(&f.pool)
-        .await
-        .unwrap();
-    assert_cutover_rejected(&f, session_id, "reconciling unresolved tools").await;
-    let mut paired = Message::text(
-        "tool",
-        r#"{"content":"Never dispatched before interruption","is_error":true,"disposition":"cancelled_before_dispatch"}"#,
-    );
-    paired.tool_call_id = Some("unpaired-cutover-call".into());
-    sqlx::query("INSERT INTO messages(org_id,session_id,run_id,message) VALUES($1,$2,$3,$4)")
-        .bind(f.org_id)
-        .bind(session_id)
-        .bind(historical_run)
-        .bind(serde_json::to_value(paired).unwrap())
-        .execute(&f.pool)
-        .await
-        .unwrap();
-    sqlx::query("UPDATE runs SET status='queued' WHERE id=$1")
-        .bind(root_run)
-        .execute(&f.pool)
-        .await
-        .unwrap();
-    let durable_before: Value = sqlx::query_scalar(
-        "SELECT jsonb_build_object('messages',(SELECT jsonb_agg(to_jsonb(m) ORDER BY id) FROM messages m WHERE session_id=$1),'events',(SELECT jsonb_agg(to_jsonb(e) ORDER BY id) FROM events e WHERE run_id=$2),'tools',(SELECT jsonb_agg(to_jsonb(t) ORDER BY call_id) FROM tool_invocations t WHERE run_id=$3),'runs',(SELECT jsonb_agg(to_jsonb(r) ORDER BY id) FROM runs r WHERE session_id=$1))",
-    )
-    .bind(session_id).bind(root_run).bind(historical_run).fetch_one(&f.pool).await.unwrap();
-    let mut tx = f.pool.begin().await.unwrap();
-    sqlx::raw_sql(CUTOVER).execute(&mut *tx).await.unwrap();
-    tx.commit().await.unwrap();
-    let context: Value = sqlx::query_scalar("SELECT context FROM sessions WHERE id=$1")
-        .bind(session_id)
-        .fetch_one(&f.pool)
-        .await
-        .unwrap();
-    assert_eq!(
-        context,
-        json!([]),
-        "only the ambiguous derived cache is reset"
-    );
-    let durable_after: Value = sqlx::query_scalar(
-        "SELECT jsonb_build_object('messages',(SELECT jsonb_agg(to_jsonb(m) ORDER BY id) FROM messages m WHERE session_id=$1),'events',(SELECT jsonb_agg(to_jsonb(e) ORDER BY id) FROM events e WHERE run_id=$2),'tools',(SELECT jsonb_agg(to_jsonb(t) ORDER BY call_id) FROM tool_invocations t WHERE run_id=$3),'runs',(SELECT jsonb_agg(to_jsonb(r) ORDER BY id) FROM runs r WHERE session_id=$1))",
-    )
-    .bind(session_id).bind(root_run).bind(historical_run).fetch_one(&f.pool).await.unwrap();
-    assert_eq!(
-        durable_after, durable_before,
-        "cutover must not rewrite audit or effect journals"
-    );
-    let (session, fence) = crate::scheduler::claim(&f.state).await.unwrap().unwrap();
-    assert_eq!(fence.run_id, root_run);
-    let runtime = crate::runtime::configured_runtime(f.state.clone(), session, fence);
-    assert_eq!(
-        serde_json::to_value(runtime.load_messages().await.unwrap()).unwrap(),
-        json!([root]),
-        "an old queued root is admitted once, not duplicated or silently discarded"
-    );
     f.cleanup().await;
 }

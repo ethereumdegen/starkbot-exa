@@ -1,135 +1,589 @@
-import { useEffect, useRef, useState } from 'react';
-import { Link, useLocation, useNavigate, useParams } from 'react-router-dom';
+import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Link, useLocation, useParams } from 'react-router-dom';
 import { z } from 'zod';
-import { api, ApiError, errorText, uuid } from './transport';
-import { boardListSchema, boardSnapshot, channelListSchema, channelSnapshot, date, memberSchema, messageSchema, projectListSchema, projectSchema, sessionSchema, type ChatMessage } from './models';
-import { ErrorNotice, Loading, useAction, useOrg, useResource } from './state';
-import { useSelectedProject } from './Projects';
-const projectsSchema=projectListSchema;
-const channelsSchema=channelListSchema,boardsSchema=boardListSchema,sessionsSchema=z.array(sessionSchema),membersSchema=z.array(memberSchema);
-const historySchema=z.object({messages:z.array(messageSchema),has_more:z.boolean().optional(),next_before:z.string().nullish(),cursor:z.string()});
+import { api, ApiError, errorText, serverOrigin, uuid } from './transport';
+import { boardListSchema, boardSnapshot, channelListSchema, channelSnapshot, date, memberSchema, messageSchema, sessionSchema, type ChatMessage } from './models';
+import { ErrorNotice, Loading, useAction, useProjectNavigate, useProjectScope, useResource } from './state';
+import { useProject } from './Projects';
+import { ChatComposer } from './ChatComposer';
+import { ChatNavigation, ChatSearch } from './ChatNavigation';
+import './Chat.css';
+
+const boardsSchema = boardListSchema;
+const sessionsSchema = z.array(sessionSchema);
+const membersSchema = z.array(memberSchema);
+const historySchema = z.object({messages:z.array(messageSchema),has_more:z.boolean().optional(),next_before:z.string().nullish(),cursor:z.string()});
+const clock = new Intl.DateTimeFormat(undefined, {hour:'numeric',minute:'2-digit'});
+const calendar = new Intl.DateTimeFormat(undefined, {weekday:'long',month:'short',day:'numeric',year:'numeric'});
 interface Pending {id:string;body:string;reply_to?:string;state:'sending'|'failed';error?:string}
+type Member = z.infer<typeof memberSchema>;
+
+function mergeMessages(previous:ChatMessage[], incoming:ChatMessage[]) {
+  const map = new Map(previous.map(message => [message.id, message]));
+  for (const message of incoming) {
+    if ((map.get(message.id)?.version || 0) <= message.version) map.set(message.id, message);
+  }
+  return [...map.values()].sort((a,b) => BigInt(a.position) < BigInt(b.position) ? -1 : BigInt(a.position) > BigInt(b.position) ? 1 : 0);
+}
+function initials(name:string) { return name.trim().split(/\s+/).slice(0,2).map(part => part[0]).join('').toUpperCase() || '?'; }
+
 export function ChatPage() {
-  const {orgId,base,realtime,command,canWrite,me}=useOrg();const {channelId}=useParams();const navigate=useNavigate();
-  const location=useLocation();const members=useResource(`${base}/members`,membersSchema);
-  const selectedProject=useSelectedProject();
-  const channels=useResource(`${base}/channels?limit=100`,channelsSchema,'org',orgId,'channels');const channel=useResource(channelId?`${base}/channels/${channelId}`:null,channelSnapshot,'channel',channelId);
-  const [body,setBody]=useState('');const [reply,setReply]=useState<ChatMessage>();const [pending,setPending]=useState<Pending[]>([]);const [older,setOlder]=useState<ChatMessage[]>([]);const [hasMore,setHasMore]=useState(true);
-  const [search,setSearch]=useState('');const [results,setResults]=useState<ChatMessage[]|null>(null);const [editing,setEditing]=useState<ChatMessage>();const [draft,setDraft]=useState('');const [linking,setLinking]=useState<ChatMessage>();const [presence,setPresence]=useState<Record<string,{name:string;until:number;typing:boolean}>>({});
-  const [moreSearch,setMoreSearch]=useState(false);const resultQuery=useRef('');
-  const action=useAction();const typingAt=useRef(0);const readAt=useRef('');
-  useEffect(()=>{if(!channelId&&channels.data?.channels?.length)navigate(`/orgs/${orgId}/chat/${channels.data?.channels[0].id}`,{replace:true});},[channelId,channels.data?.channels,orgId,navigate]);
-  useEffect(()=>{setBody('');setReply(undefined);setPending([]);setOlder([]);setHasMore(true);setResults(null);setEditing(undefined);setPresence({});readAt.current='';},[channelId]);
-  useEffect(()=>{
-    if(!realtime||!channelId)return;
-    const expire=window.setInterval(()=>setPresence(values=>Object.fromEntries(Object.entries(values).filter(([,value])=>value.until>Date.now()))),1500);
-    const unsubscribe=realtime.ephemeral(frame=>{
-      if(frame.resource_id!==channelId)return;
-      if(frame.type==='event'){
-        const parsed=z.object({data:z.object({command_id:z.string().optional(),message:messageSchema.optional()})}).safeParse(frame.event);
-        if(parsed.success){
-          const {command_id,message}=parsed.data.data;
-          if(command_id)setPending(current=>current.filter(item=>item.id!==command_id));
-          if(message)setOlder(current=>current.map(item=>item.id===message.id&&item.version<=message.version?message:item));
-        }
-        return;
+  const {projectId,base,command,canWrite}=useProjectScope();
+  const {channelId} = useParams();
+  const navigate = useProjectNavigate();const location=useLocation();
+  const project = useProject();
+  const members = useResource(`${base}/members`, membersSchema);
+  const channels = useResource(`${base}/channels?limit=100`, channelListSchema, 'project', projectId, 'channels');
+  const [drawer,setDrawer] = useState(false);
+  const [search,setSearch] = useState(false);
+  const [activeChannel,setActiveChannel]=useState<z.infer<typeof channelSnapshot>['channel']>();
+  const directory=channels.data?.channels||[];
+  const visibleChannels=activeChannel&&activeChannel.id===channelId&&!directory.some(channel=>channel.id===channelId)?[activeChannel,...directory]:directory;
+  // Keep failed and in-flight sends attached to their channel when navigating away.
+  const [pending,setPending] = useState<Record<string,Pending[]>>({});
+  const action = useAction();
+  useEffect(() => {
+    const shell = document.querySelector<HTMLElement>('.app-shell');
+    const visual = window.visualViewport;
+    if (!shell || !visual) return;
+    const resize = () => shell.style.setProperty('--chat-viewport-height',`${visual.height}px`);
+    resize();
+    visual.addEventListener('resize',resize);
+    return () => { visual.removeEventListener('resize',resize); shell.style.removeProperty('--chat-viewport-height'); };
+  }, []);
+  useEffect(() => {
+    if (!channelId) navigate({pathname:`/projects/${projectId}/chat/${project.channel_id}`,search:location.search,hash:location.hash}, {replace:true});
+  }, [channelId,projectId,project.channel_id,navigate,location.search,location.hash]);
+  const newSession = async (message?:ChatMessage) => {
+    const name = visibleChannels.find(channel => channel.id === message?.channel_id)?.name || 'chat';
+    const state = message ? {context:`From #${name}, ${message.author_name}:\n${message.body}`,chatMessage:message.id} : undefined;
+    const created = await api(`${base}/sessions`,'POST',{},undefined,sessionSchema);
+    navigate(`/projects/${created.project_id}/agent/${created.id}`, {state});
+  };
+  return <main className="workspace chat-workspace">
+    <ChatNavigation channels={visibleChannels} channelId={channelId}
+      error={channels.error || action.error} hasMore={channels.hasMore} busy={action.busy} loading={channels.loading}
+      onLoadMore={() => void action.run(channels.loadMore)}
+      onNewSession={() => void action.run(() => newSession())}
+      onCreate={async name => {
+        const result = await command('channel.create', projectId, {name});
+        await channels.refresh();
+        if (result.channel) navigate(`/projects/${projectId}/chat/${result.channel.id}`);
+      }} open={drawer} onClose={() => setDrawer(false)}/>
+    {channelId ? <ChatRoom key={channelId} channelId={channelId} members={members.data || []} onChannel={setActiveChannel}
+      pending={pending[channelId] || []}
+      setPending={update => setPending(current => ({...current,[channelId]:update(current[channelId] || [])}))}
+      paused={drawer || search} channelsOpen={drawer} onChannels={() => setDrawer(true)} onSearch={() => setSearch(true)}
+      onRead={() => void channels.refresh().catch(() => {})}
+      onAgent={message => action.run(() => newSession(message))}/>
+      : <section className="chat-main"><header className="chat-header">
+        <button id="chat-channels-toggle" className="chat-mobile-channels" aria-controls="chat-channel-navigation" aria-expanded={drawer} onClick={() => setDrawer(true)}>Channels</button>
+        <div className="chat-heading"><h1>Team chat</h1><p>A shared room for your team.</p></div>
+      </header><div className="empty"><h1>Start a conversation</h1><p>{canWrite ? 'Choose a channel, or use + to create one.' : 'Choose a channel to read the conversation.'}</p><Loading loading={channels.loading}/></div></section>}
+    {search && <ChatSearch channels={visibleChannels} onClose={() => setSearch(false)}
+      onJump={message => {
+        setSearch(false);
+        navigate(`/projects/${projectId}/chat/${message.channel_id}#message-${message.id}`);
+      }}/>}
+  </main>;
+}
+
+function ChatRoom({channelId,members,pending,setPending,paused,channelsOpen,onChannels,onSearch,onRead,onAgent,onChannel}:{
+  channelId:string;members:Member[];pending:Pending[];setPending:(update:(values:Pending[])=>Pending[])=>void;
+  paused:boolean;channelsOpen:boolean;onChannels:()=>void;onSearch:()=>void;onRead:()=>void;onAgent:(message:ChatMessage)=>Promise<unknown>;onChannel:(channel:z.infer<typeof channelSnapshot>['channel'])=>void;
+}) {
+  const {projectId,base,realtime,command,canWrite,me,admin}=useProjectScope();
+  const location = useLocation();
+  const channel = useResource(`${base}/channels/${channelId}`, channelSnapshot, 'channel', channelId);
+  useEffect(()=>{if(channel.data)onChannel(channel.data.channel);},[channel.data,onChannel]);
+  const [history,setHistory] = useState<ChatMessage[]>([]);
+  const [hasMore,setHasMore] = useState(false);
+  const [loadingHistory,setLoadingHistory] = useState(false);
+  const [ready,setReady] = useState(false);
+  const [unreadId,setUnreadId] = useState<string>();
+  const [initialAttempt,setInitialAttempt] = useState(0);
+  const [locating,setLocating] = useState(!!location.hash);
+  const [reply,setReply] = useState<ChatMessage>();
+  const [editing,setEditing] = useState<ChatMessage>();
+  const [editBody,setEditBody] = useState('');
+  const [linking,setLinking] = useState<ChatMessage>();
+  const [presence,setPresence] = useState<Record<string,{until:number;typingUntil:number}>>({});
+  const [atBottom,setAtBottom] = useState(true);
+  const [copyStatus,setCopyStatus] = useState('');
+  const action = useAction();
+  const viewport = useRef<HTMLDivElement>(null);
+  const content = useRef<HTMLDivElement>(null);
+  const initialized = useRef(false);
+  const positioned = useRef(false);
+  const follow = useRef(true);
+  const anchor = useRef<{id:string;offset:number} | undefined>(undefined);
+  const jumpTarget = useRef<string | undefined>(undefined);
+  const readPosition = useRef('0');
+  const reading = useRef(false);
+  const typingAt = useRef(0);
+  const snapshot = channel.data;
+  const messages = useMemo(() => mergeMessages(history, snapshot?.messages || []), [history,snapshot]);
+  const messageMap = useMemo(() => new Map(messages.map(message => [message.id,message])), [messages]);
+  const blocked = paused || locating || !!editing || !!linking;
+  const latestOnRead = useRef(onRead);
+  latestOnRead.current = onRead;
+
+  useEffect(() => {
+    const messageId = editing?.id || linking?.id;
+    if (!messageId) return;
+    const dialog = viewport.current?.closest('.chat-main')?.querySelector<HTMLElement>('[role=dialog]');
+    if (!dialog) return;
+    const controls = () => [...dialog.querySelectorAll<HTMLElement>('button:not(:disabled),input,textarea,select,a[href]')].filter(element => element.getClientRects().length);
+    controls()[0]?.focus({preventScroll:true});
+    const keys = (event:KeyboardEvent) => {
+      if (event.key === 'Escape') { event.preventDefault(); setEditing(undefined); setLinking(undefined); }
+      if (event.key === 'Tab') {
+        const items = controls();
+        const first = items[0], last = items.at(-1);
+        if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last?.focus(); }
+        else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus(); }
       }
-      if(frame.type==='presence'){
-        const parsed=z.array(z.object({user_id:z.string(),connections:z.number()})).safeParse(frame.users);
-        if(parsed.success)setPresence(current=>Object.fromEntries(parsed.data.filter(user=>user.user_id!==me.user.id).map(user=>[user.user_id,{name:members.data?.find(member=>member.user_id===user.user_id)?.display_name||'Teammate',until:Date.now()+45000,typing:current[user.user_id]?.typing||false}])));
-      }else if(frame.type==='ephemeral'&&frame.kind==='typing'&&typeof frame.user_id==='string'&&frame.user_id!==me.user.id){
-        const id=frame.user_id;setPresence(current=>({...current,[id]:{name:members.data?.find(member=>member.user_id===id)?.display_name||'Teammate',until:Date.now()+6000,typing:true}}));
+    };
+    const focus = (event:FocusEvent) => {
+      if (event.target instanceof Node && !dialog.contains(event.target)) controls()[0]?.focus({preventScroll:true});
+    };
+    document.addEventListener('keydown',keys);
+    document.addEventListener('focusin',focus);
+    return () => {
+      document.removeEventListener('keydown',keys);
+      document.removeEventListener('focusin',focus);
+      document.getElementById(`message-${messageId}`)?.querySelector<HTMLButtonElement>('.chat-more-toggle')?.focus({preventScroll:true});
+    };
+  }, [editing?.id,linking?.id]);
+
+  // The tail snapshot may start after the first unread message. Page back before
+  // positioning, so opening a busy room doesn't silently skip unread history.
+  useEffect(() => {
+    if (!snapshot || initialized.current) return;
+    const abort = new AbortController();
+    let live = true;
+    const initialize = async () => {
+      let loaded = snapshot.messages;
+      let more = snapshot.has_more ?? loaded.length >= 50;
+      const read = snapshot.channel.read_position || '0';
+      while (more && loaded.length && BigInt(loaded[0].position) > BigInt(read)) {
+        const page = await api(`${base}/channels/${channelId}/messages?before=${loaded[0].position}`, 'GET', undefined, abort.signal, historySchema);
+        if (!live) return;
+        loaded = mergeMessages(page.messages, loaded);
+        more = page.has_more ?? page.messages.length >= 50;
+        if (!page.messages.length) break;
+      }
+      if (!live) return;
+      initialized.current = true;
+      readPosition.current = read;
+      const firstUnread = loaded.find(message => BigInt(message.position) > BigInt(read) && message.author_id !== me.user.id && !message.deleted_at);
+      setUnreadId(firstUnread?.id);
+      setHistory(current => mergeMessages(loaded,current));
+      setHasMore(more);
+      setReady(true);
+    };
+    void initialize().catch(reason => { if (live) action.setError(errorText(reason)); });
+    return () => { live = false; abort.abort(); };
+  }, [snapshot?.channel.id,initialAttempt,base,channelId,me.user.id]);
+
+  useEffect(() => {
+    if (snapshot && initialized.current) setHistory(current => mergeMessages(current,snapshot.messages));
+  }, [snapshot]);
+
+  useEffect(() => {
+    if (!ready || unreadId || follow.current) return;
+    const firstUnread = messages.find(message => BigInt(message.position) > BigInt(readPosition.current) && message.author_id !== me.user.id && !message.deleted_at);
+    if (firstUnread) setUnreadId(firstUnread.id);
+  }, [messages,ready,unreadId,me.user.id]);
+
+  useEffect(() => {
+    if (!realtime) return;
+    const expire = window.setInterval(() => setPresence(current => Object.fromEntries(Object.entries(current).filter(([,person]) => person.until > Date.now()))), 1500);
+    const unsubscribe = realtime.ephemeral(frame => {
+      if (frame.resource_id !== channelId) return;
+      if (frame.type === 'event') {
+        const result = z.object({data:z.object({command_id:z.string().optional(),message:messageSchema.optional()})}).safeParse(frame.event);
+        if (result.success) {
+          if (result.data.data.message) setHistory(current => mergeMessages(current,[result.data.data.message!]));
+          if (result.data.data.command_id) setPending(current => current.filter(item => item.id !== result.data.data.command_id));
+        }
+      } else if (frame.type === 'presence') {
+        const result = z.array(z.object({user_id:z.string(),connections:z.number()})).safeParse(frame.users);
+        if (result.success) setPresence(current => Object.fromEntries(result.data.filter(person => person.user_id !== me.user.id).map(person => [person.user_id,{until:Date.now()+45000,typingUntil:current[person.user_id]?.typingUntil || 0}])));
+      } else if (frame.type === 'ephemeral' && frame.kind === 'typing' && typeof frame.user_id === 'string' && frame.user_id !== me.user.id) {
+        const id = frame.user_id;
+        setPresence(current => ({...current,[id]:{until:Date.now()+45000,typingUntil:Date.now()+6000}}));
       }
     });
-    return()=>{clearInterval(expire);unsubscribe();};
-  },[channelId,realtime,me.user.id,members.data]);
-  useEffect(()=>{const mark=()=>{const cursor=channel.data?.channel.last_position;if(channelId&&cursor&&cursor!==readAt.current&&document.visibilityState==='visible'){readAt.current=cursor;void command('chat.read',channelId,{position:cursor}).then(()=>channels.refresh()).catch(()=>{readAt.current='';});}};mark();document.addEventListener('visibilitychange',mark);return()=>document.removeEventListener('visibilitychange',mark);},[channel.data?.channel.last_position,channelId,command]);
-  useEffect(()=>{const id=location.hash.replace('#message-','');if(!channelId||!z.string().uuid().safeParse(id).success)return;let live=true;void api(`${base}/channels/${channelId}/messages?reply_to=${id}`,'GET',undefined,undefined,historySchema).then(page=>{if(live){setOlder(current=>[...new Map([...current,...page.messages].map(message=>[message.id,message])).values()]);window.setTimeout(()=>document.getElementById(`message-${id}`)?.scrollIntoView({block:'center'}),0);}}).catch(reason=>{if(live)action.setError(errorText(reason));});return()=>{live=false;};},[location.hash,channelId,base]);
-  const send=async(item:Pending)=>{setPending(values=>values.map(value=>value.id===item.id?{...value,state:'sending',error:undefined}:value));try{await command('chat.send',channelId!,{body:item.body,...(item.reply_to?{reply_to:item.reply_to}:{})},item.id);await channel.refresh();setPending(values=>values.filter(value=>value.id!==item.id));}catch(reason){setPending(values=>values.map(value=>value.id===item.id?{...value,state:'failed',error:errorText(reason)}:value));}};
-  const messages=[...new Map([...older,...(channel.data?.messages||[])].map(message=>[message.id,message])).values()].sort((a,b)=>BigInt(a.position)<BigInt(b.position)?-1:1);
-  const newSession=async(message?:ChatMessage)=>{
-    const state=message?{context:`From #${channel.data?.channel.name}, ${message.author_name}:\n${message.body}`,chatMessage:message.id}:undefined;
-    if(!selectedProject.data){navigate(`/orgs/${orgId}/projects`,{state:{...state,newSession:true}});return;}
-    const project=await api(`${base}/projects/${selectedProject.data.id}`,'GET',undefined,undefined,projectSchema);
-    const created=await api(`${base}/sessions`,'POST',{project_id:project.id},undefined,sessionSchema);
-    if(!created.project_id)throw new Error('The created session has no project');
-    navigate(`/orgs/${orgId}/projects/${created.project_id}/agent/${created.id}`,{state});
+    return () => { clearInterval(expire); unsubscribe(); };
+  }, [realtime,channelId,me.user.id]);
+
+  const updateScroll = useCallback(() => {
+    const node = viewport.current;
+    if (!node || !positioned.current) return;
+    const bottom = node.scrollHeight - node.scrollTop - node.clientHeight < 70;
+    follow.current = bottom;
+    setAtBottom(bottom);
+  }, []);
+
+  useLayoutEffect(() => {
+    const node = viewport.current;
+    if (!node || !ready) return;
+    const find = (id:string) => node.querySelector<HTMLElement>(`#message-${id}`);
+    if (jumpTarget.current) {
+      const target = find(jumpTarget.current);
+      if (target) {
+        node.scrollTop += target.getBoundingClientRect().top - node.getBoundingClientRect().top - 20;
+        target.classList.remove('chat-target');
+        void target.offsetWidth;
+        target.classList.add('chat-target');
+        target.focus({preventScroll:true});
+        jumpTarget.current = undefined;
+        positioned.current = true;
+      }
+    } else if (anchor.current) {
+      const target = find(anchor.current.id);
+      if (target) node.scrollTop += target.getBoundingClientRect().top - node.getBoundingClientRect().top - anchor.current.offset;
+      anchor.current = undefined;
+    } else if (!positioned.current) {
+      const target = unreadId && find(unreadId);
+      if (target) node.scrollTop += target.getBoundingClientRect().top - node.getBoundingClientRect().top - 48;
+      else node.scrollTop = node.scrollHeight;
+      positioned.current = true;
+    } else if (follow.current) node.scrollTop = node.scrollHeight;
+    updateScroll();
+  }, [ready,messages,pending,unreadId,updateScroll]);
+
+  useEffect(() => {
+    const node = viewport.current;
+    if (!node || !content.current || !ready) return;
+    const observer = new ResizeObserver(() => {
+      if (follow.current && positioned.current) node.scrollTop = node.scrollHeight;
+      updateScroll();
+    });
+    observer.observe(node);
+    observer.observe(content.current);
+    return () => observer.disconnect();
+  }, [ready,updateScroll]);
+
+  useEffect(() => {
+    const id = location.hash.replace('#message-','');
+    if (!ready) return;
+    if (!z.string().uuid().safeParse(id).success) { setLocating(false); return; }
+    setLocating(true);
+    const abort = new AbortController();
+    let live = true;
+    const open = async () => {
+      if (messageMap.has(id)) {
+        jumpTarget.current = id;
+        setHistory(current => [...current]);
+        return;
+      }
+      let loaded = messages;
+      let more = hasMore;
+      while (more && loaded.length && !loaded.some(message => message.id === id)) {
+        const page = await api(`${base}/channels/${channelId}/messages?before=${loaded[0].position}`, 'GET', undefined, abort.signal, historySchema);
+        if (!live) return;
+        loaded = mergeMessages(page.messages,loaded);
+        more = page.has_more ?? page.messages.length >= 50;
+        if (!page.messages.length) break;
+      }
+      if (!live) return;
+      if (!loaded.some(message => message.id === id)) throw new Error('This message is not available in this channel.');
+      jumpTarget.current = id;
+      setHistory(current => mergeMessages(current,loaded));
+      setHasMore(more);
+    };
+    void open().catch(reason => { if (live) action.setError(errorText(reason)); }).finally(() => { if (live) setLocating(false); });
+    return () => { live = false; abort.abort(); };
+  }, [location.hash,location.key,ready,base,channelId]);
+
+  // Read cursors advance only through messages whose bottom has entered the
+  // visible transcript. Hidden tabs, dialogs and offscreen tails aren't reads.
+  useEffect(() => {
+    const node = viewport.current;
+    if (!node || !ready || blocked) return;
+    let timer:number | undefined;
+    let disposed = false;
+    const mark = async () => {
+      if (disposed || !positioned.current || document.visibilityState !== 'visible') return;
+      if (reading.current) { schedule(); return; }
+      const bounds = node.getBoundingClientRect();
+      const bottom = Math.min(bounds.bottom, window.visualViewport ? window.visualViewport.offsetTop + window.visualViewport.height : window.innerHeight);
+      const top = Math.max(bounds.top,0);
+      let position = readPosition.current;
+      node.querySelectorAll<HTMLElement>('[data-position]').forEach(element => {
+        const box = element.getBoundingClientRect();
+        if (box.bottom > top && box.bottom <= bottom + 1 && box.top < bottom && BigInt(element.dataset.position!) > BigInt(position)) position = element.dataset.position!;
+      });
+      if (position === readPosition.current) return;
+      reading.current = true;
+      try {
+        await command('chat.read',channelId,{position});
+        readPosition.current = position;
+        if (!disposed) latestOnRead.current();
+      } catch (reason) {
+        if (!disposed) action.setError(`Could not save your reading position: ${errorText(reason)}`);
+      } finally { reading.current = false; }
+    };
+    const schedule = () => { window.clearTimeout(timer); timer = window.setTimeout(() => void mark(),200); };
+    node.addEventListener('scroll',schedule,{passive:true});
+    document.addEventListener('visibilitychange',schedule);
+    window.addEventListener('resize',schedule);
+    const observer = new ResizeObserver(schedule);
+    if (content.current) observer.observe(content.current);
+    window.visualViewport?.addEventListener('resize',schedule);
+    schedule();
+    return () => {
+      disposed = true;
+      window.clearTimeout(timer);
+      node.removeEventListener('scroll',schedule);
+      document.removeEventListener('visibilitychange',schedule);
+      window.removeEventListener('resize',schedule);
+      window.visualViewport?.removeEventListener('resize',schedule);
+      observer.disconnect();
+    };
+  }, [ready,blocked,messages,channelId,command]);
+
+  const loadEarlier = async () => {
+    if (!messages.length || loadingHistory) return;
+    setLoadingHistory(true);
+    try {
+      const page = await api(`${base}/channels/${channelId}/messages?before=${messages[0].position}`, 'GET', undefined, undefined, historySchema);
+      const node = viewport.current;
+      const visible = node && [...node.querySelectorAll<HTMLElement>('[data-position]')].find(element => element.getBoundingClientRect().bottom > node.getBoundingClientRect().top);
+      if (node && visible) anchor.current = {id:visible.id.replace('message-',''),offset:visible.getBoundingClientRect().top-node.getBoundingClientRect().top};
+      follow.current = false;
+      setHistory(current => mergeMessages(page.messages,current));
+      setHasMore(page.has_more ?? page.messages.length >= 50);
+    } finally { setLoadingHistory(false); }
   };
-  return <main className="workspace split"><aside className="sidebar"><div className="section-title"><h2>Channels</h2>{canWrite&&<button disabled={action.busy} onClick={()=>void action.run(()=>newSession())}>New session</button>}</div><ErrorNotice message={channels.error}/>{<ChannelDirectory channels={channels.data?.channels||[]} channelId={channelId}/>}{canWrite&&<form className="compact-form" onSubmit={e=>{e.preventDefault();const form=e.currentTarget;const name=String(new FormData(form).get('name')||'');void action.run(async()=>{const result=await command('channel.create',orgId,{name});form.reset();await channels.refresh();if(result.channel)navigate(`/orgs/${orgId}/chat/${result.channel.id}`);});}}><label>New channel<input name="name" required maxLength={80} placeholder="project-discussion"/></label><button disabled={action.busy}>Create channel</button></form>} {channels.hasMore && <button onClick={()=>void action.run(channels.loadMore)}>Load more channels</button>}</aside><section className="main-panel"><ErrorNotice message={action.error||channel.error}/><Loading loading={channel.loading&&!!channelId}/>{channel.data?<><header className="page-header"><div><h1># {channel.data.channel.name}</h1><div className="muted">{Object.values(presence).map(person=>person.name).join(', ')||(channel.data.channel.project_id?'Project conversation':'Organization conversation')}{channel.data.channel.project_id&&<> · <Link to={`/orgs/${orgId}/projects/${channel.data.channel.project_id}/agent`}>Open project</Link></>}</div></div><form className="search-form" onSubmit={e=>{e.preventDefault();void action.run(async()=>{const found=await api(`${base}/chat/search?q=${encodeURIComponent(search)}`,'GET',undefined,undefined,z.array(messageSchema));resultQuery.current=search;setResults(found);setMoreSearch(found.length>=50);});}}><label className="sr-only" htmlFor="chat-search">Search messages</label><input id="chat-search" value={search} onChange={e=>setSearch(e.target.value)} placeholder="Search team messages" required maxLength={500}/><button>Search</button>{results&&<button type="button" onClick={()=>setResults(null)}>Clear</button>}</form></header><div className="conversation" role="log" aria-label="Channel messages">{!results&&hasMore&&messages.length>0&&<button onClick={()=>void action.run(async()=>{const page=await api(`${base}/channels/${channelId}/messages?before=${encodeURIComponent(messages[0].position)}`,'GET',undefined,undefined,historySchema);setOlder(values=>[...page.messages,...values]);setHasMore(page.has_more??page.messages.length>0);})}>Load earlier messages</button>}{(results||messages).map(message=><article className="message" id={`message-${message.id}`} key={message.id}><div className="message-meta"><strong>{message.author_name}</strong><time>{date(message.created_at)}</time>{message.edited_at&&<span>edited</span>}{results&&<Link to={`/orgs/${orgId}/chat/${message.channel_id}#message-${message.id}`}>Open channel</Link>}</div>{message.reply_to&&<a className="reply-reference" href={`#message-${message.reply_to}`}>Reply to {messages.find(parent=>parent.id===message.reply_to)?.author_name||'earlier message'}</a>}<p className={message.deleted_at?'muted':'message-body'}>{message.deleted_at?'This message was deleted.':message.body}</p>{!message.deleted_at&&canWrite&&<div className="inline-actions"><button onClick={()=>setReply(message)}>Reply</button>{(message.author_id===me.user.id||me.organizations.find(org=>org.id===orgId)?.role==='admin'||me.organizations.find(org=>org.id===orgId)?.role==='owner')&&<><button onClick={()=>{setEditing(message);setDraft(message.body);}}>Edit</button><button onClick={()=>{if(confirm('Delete this message?'))void action.run(async()=>{await command('chat.delete',message.channel_id,{message_id:message.id,expected_version:message.version});await channel.refresh();});}}>Delete</button></>}<button onClick={()=>setLinking(message)}>Task / session links</button><button disabled={action.busy} onClick={()=>void action.run(()=>newSession(message))}>Send context to new session</button></div>}</article>)}{!results&&pending.map(item=><article className="message pending" key={item.id}><strong>{me.user.display_name}</strong><p>{item.body}</p><span role="status">{item.state==='sending'?'Sending…':item.error}</span>{item.state==='failed'&&<button onClick={()=>void send(item)}>Retry same message</button>}</article>)} {results&&results.length>0&&moreSearch&&<button onClick={()=>void action.run(async()=>{const page=await api(`${base}/chat/search?q=${encodeURIComponent(resultQuery.current)}&before=${results.at(-1)!.id}&limit=50`,'GET',undefined,undefined,z.array(messageSchema));setResults(current=>[...new Map([...(current||[]),...page].map(message=>[message.id,message])).values()]);setMoreSearch(page.length>=50);})}>Load more search results</button>}</div>{Object.values(presence).some(value=>value.typing)&&<div className="typing" role="status">{Object.values(presence).filter(value=>value.typing).map(value=>value.name).join(', ')} typing…</div>}{canWrite?<form className="composer" onSubmit={e=>{e.preventDefault();if(!body.trim())return;const item:Pending={id:uuid(),body,reply_to:reply?.id,state:'sending'};setPending(values=>[...values,item]);setBody('');setReply(undefined);void send(item);}}>{reply&&<div className="reply-preview">Reply to {reply.author_name}: {reply.body.slice(0,160)} <button type="button" onClick={()=>setReply(undefined)}>Cancel reply</button></div>}<label className="sr-only" htmlFor="message">Message</label><textarea id="message" required maxLength={32000} value={body} placeholder="Message your team. This does not invoke the agent." onChange={e=>{setBody(e.target.value);if(Date.now()-typingAt.current>2500){typingAt.current=Date.now();realtime?.send({type:'typing',stream:'channel',resource_id:channelId,data:{name:me.user.display_name}});}}}/><button className="primary">Send message</button> <label>Mention teammate<select value="" onChange={e=>setBody(current=>`${current}${current?' ':''}@${e.target.value} `)}><option value="">Choose a member</option>{members.data?.map(member=><option key={member.id} value={member.display_name||member.email||member.user_id}>{member.display_name||member.email||member.user_id}</option>)}</select></label></form>:<p className="muted">You have read-only access to this organization.</p>}</>:<div className="empty"><h1>Team conversations</h1><p>Select a channel or create the first conversation.</p></div>}</section>{editing&&<div className="modal-backdrop"><section className="modal" role="dialog" aria-modal="true" aria-label="Edit message"><h2>Edit message</h2><ErrorNotice message={action.error}/><label>Your draft<textarea value={draft} onChange={e=>setDraft(e.target.value)}/></label>{messages.find(message=>message.id===editing.id)?.version!==editing.version&&<div className="notice">This message changed. Your draft is preserved. Current version: <p>{messages.find(message=>message.id===editing.id)?.body}</p><button onClick={()=>setEditing(messages.find(message=>message.id===editing.id))}>Use current revision for reapply</button></div>}<button className="primary" disabled={action.busy} onClick={()=>void action.run(async()=>{await command('chat.edit',editing.channel_id,{message_id:editing.id,body:draft,expected_version:editing.version}).catch(async reason=>{if(reason instanceof ApiError){const current=messageSchema.safeParse(reason.detail.current);if(current.success)setOlder(values=>[...values.filter(value=>value.id!==current.data.id),current.data]);}await channel.refresh();throw reason;});await channel.refresh();setEditing(undefined);})}>Save draft</button><button onClick={()=>setEditing(undefined)}>Cancel</button></section></div>}{linking&&<MessageLinks message={linking} close={()=>setLinking(undefined)}/>}</main>;
+  const send = async (item:Pending) => {
+    setPending(current => current.map(value => value.id === item.id ? {...value,state:'sending',error:undefined} : value));
+    try {
+      const result = await command('chat.send',channelId,{body:item.body,...(item.reply_to ? {reply_to:item.reply_to} : {})},item.id);
+      if (result.message) setHistory(current => mergeMessages(current,[result.message!]));
+      else await channel.refresh();
+      setPending(current => current.filter(value => value.id !== item.id));
+    } catch (reason) {
+      setPending(current => current.map(value => value.id === item.id ? {...value,state:'failed',error:errorText(reason)} : value));
+    }
+  };
+  const copyLink = async (message:ChatMessage) => {
+    await navigator.clipboard.writeText(`${serverOrigin()}/projects/${projectId}/chat/${channelId}#message-${message.id}`);
+    setCopyStatus(`Link copied for ${message.author_name}'s message.`);
+  };
+  const names = Object.keys(presence).map(id => members.find(member => member.user_id === id)?.display_name || 'Teammate');
+  const typing = Object.entries(presence).filter(([,person]) => person.typingUntil > Date.now()).map(([id]) => members.find(member => member.user_id === id)?.display_name || 'Teammate');
+  const unreadBelow = !atBottom ? messages.filter(message => BigInt(message.position) > BigInt(readPosition.current) && message.author_id !== me.user.id && !message.deleted_at).length : 0;
+  return <section className="chat-main">
+    <header className="chat-header">
+      <button id="chat-channels-toggle" className="chat-mobile-channels" aria-controls="chat-channel-navigation" aria-expanded={channelsOpen} onClick={onChannels}>Channels</button>
+      <div className="chat-heading"><h1>{snapshot ? `# ${snapshot.channel.name}` : 'Team chat'}</h1>
+        <p>{names.length ? names.join(', ') : 'Project conversation'}</p>
+      </div>
+      <button id="chat-search-toggle" aria-haspopup="dialog" onClick={onSearch}>Search</button>
+    </header>
+    <ErrorNotice message={action.error || channel.error}/>
+    <Loading loading={channel.loading || (!!snapshot && !ready && !action.error)}/>
+    {!ready && action.error && <button className="chat-history-button" onClick={() => { action.setError(''); setInitialAttempt(value => value+1); }}>Retry loading conversation</button>}
+    <div className="chat-transcript-region">
+      <div className="chat-conversation" ref={viewport} role="log" aria-label="Channel messages" aria-live="polite" aria-relevant="additions" aria-busy={!ready} data-ready={ready} onScroll={updateScroll}>
+        <div ref={content}>
+          {hasMore && <button className="chat-history-button" disabled={loadingHistory} onClick={() => void action.run(loadEarlier)}>{loadingHistory ? 'Loading history…' : 'Load earlier messages'}</button>}
+          {ready && messages.length === 0 && <div className="chat-empty-room"><h2>The room is yours.</h2><p>Ask a question, share an update, or say hello.</p></div>}
+          {messages.map((message,index) => {
+            const previous = messages[index-1];
+            const day = !previous || new Date(previous.created_at).toDateString() !== new Date(message.created_at).toDateString();
+            const unread = message.id === unreadId;
+            const continued = !!previous && !day && !unread && previous.author_id === message.author_id
+              && !previous.deleted_at && !message.deleted_at && !message.reply_to
+              && new Date(message.created_at).getTime()-new Date(previous.created_at).getTime() < 5*60*1000;
+            const parent = message.reply_to ? messageMap.get(message.reply_to) : undefined;
+            return <Fragment key={message.id}>
+              {day && <div className="chat-day"><time dateTime={message.created_at}>{calendar.format(new Date(message.created_at))}</time></div>}
+              {unread && <div className="chat-unread">New messages</div>}
+              <article className={`chat-message ${continued ? 'chat-continuation' : ''}`} id={`message-${message.id}`} data-position={message.position} tabIndex={-1} aria-label={`${message.author_name}, ${date(message.created_at)}`}>
+                {continued ? <span aria-hidden="true"/> : <span className="chat-avatar" aria-hidden="true">{initials(message.author_name)}</span>}
+                <div>
+                  {!continued && <div className="chat-message-meta"><strong>{message.author_name}</strong><time dateTime={message.created_at} title={date(message.created_at)}>{clock.format(new Date(message.created_at))}</time></div>}
+                  {message.reply_to && <Link className="chat-reply-reference" to={`#message-${message.reply_to}`}>↳ {parent ? `${parent.author_name}: ${parent.deleted_at ? 'Deleted message' : parent.body.slice(0,100)}` : 'View earlier message'}</Link>}
+                  <p className={`chat-message-body ${message.deleted_at ? 'chat-deleted' : ''}`}>{message.deleted_at ? 'This message was deleted.' : message.body}{message.edited_at && !message.deleted_at && <span className="chat-edited">edited</span>}</p>
+                  <MessageActions message={message} canWrite={canWrite} canEdit={message.author_id === me.user.id || admin}
+                    onReply={() => setReply(message)} onCopy={() => void action.run(() => copyLink(message))}
+                    onEdit={() => { setEditing(message); setEditBody(message.body); }} onLink={() => setLinking(message)}
+                    onAgent={() => void onAgent(message)} busy={action.busy}
+                    onDelete={() => {
+                      if (confirm('Delete this message?')) void action.run(async () => {
+                        const result = await command('chat.delete',channelId,{message_id:message.id,expected_version:message.version});
+                        if (result.message) setHistory(current => mergeMessages(current,[result.message!]));
+                        await channel.refresh();
+                      });
+                    }}/>
+                </div>
+              </article>
+            </Fragment>;
+          })}
+          {pending.map(item => <article key={item.id} className={`chat-message ${item.state === 'failed' ? 'chat-message-failed' : ''}`}>
+            <span className="chat-avatar" aria-hidden="true">{initials(me.user.display_name)}</span><div>
+              <div className="chat-message-meta"><strong>{me.user.display_name}</strong></div>
+              {item.reply_to && <span className="chat-reply-reference">↳ Reply to {messageMap.get(item.reply_to)?.author_name || 'earlier message'}</span>}
+              <p className="chat-message-body">{item.body}</p><div className="chat-pending-controls">
+                <span className="chat-message-status" role="status">{item.state === 'sending' ? 'Sending…' : item.error}</span>
+                {item.state === 'failed' && <button onClick={() => void send(item)}>Retry same message</button>}
+              </div>
+            </div>
+          </article>)}
+        </div>
+      </div>
+      {!atBottom && ready && <button className="chat-jump" onClick={() => {
+        if (viewport.current) { follow.current = true; viewport.current.scrollTop = viewport.current.scrollHeight; updateScroll(); }
+      }}>{unreadBelow ? `${unreadBelow} new · Jump to latest ↓` : 'Jump to latest ↓'}</button>}
+    </div>
+    <div className="chat-typing" role="status">{typing.length ? `${typing.join(', ')} ${typing.length === 1 ? 'is' : 'are'} typing…` : ''}</div>
+    {canWrite && snapshot ? <ChatComposer channelId={channelId} channelName={snapshot.channel.name} members={members}
+      reply={reply} onCancelReply={() => setReply(undefined)} onSubmit={(body,replyTo) => {
+        const item:Pending = {id:uuid(),body,reply_to:replyTo,state:'sending'};
+        setPending(current => [...current,item]); setReply(undefined);
+        follow.current = true;
+        void send(item);
+      }} onTyping={() => {
+        if (Date.now()-typingAt.current > 2500) {
+          typingAt.current = Date.now();
+          realtime?.send({type:'typing',stream:'channel',resource_id:channelId,data:{name:me.user.display_name}});
+        }
+      }}/> : !canWrite && <p className="chat-readonly">You have read-only access to this project.</p>}
+    <span className="chat-copy-status" role="status">{copyStatus}</span>
+    {editing && <div className="modal-backdrop"><section className="modal" role="dialog" aria-modal="true" aria-label="Edit message">
+      <h2>Edit message</h2><ErrorNotice message={action.error}/><label>Your draft<textarea autoFocus value={editBody} onChange={event => setEditBody(event.target.value)} maxLength={32000}/></label>
+      {messageMap.get(editing.id)?.version !== editing.version && <div className="notice">This message changed. Your draft is preserved. Current version:<p>{messageMap.get(editing.id)?.body}</p>
+        <button onClick={() => setEditing(messageMap.get(editing.id))}>Use current revision for reapply</button></div>}
+      <button className="primary" disabled={action.busy || !editBody.trim()} onClick={() => void action.run(async () => {
+        try {
+          const result = await command('chat.edit',channelId,{message_id:editing.id,body:editBody,expected_version:editing.version});
+          if (result.message) setHistory(current => mergeMessages(current,[result.message!]));
+          await channel.refresh(); setEditing(undefined);
+        } catch (reason) {
+          if (reason instanceof ApiError) {
+            const current = messageSchema.safeParse(reason.detail.current);
+            if (current.success) setHistory(values => mergeMessages(values,[current.data]));
+          }
+          await channel.refresh(); throw reason;
+        }
+      })}>Save draft</button><button onClick={() => setEditing(undefined)}>Cancel</button>
+    </section></div>}
+    {linking && <MessageLinks message={linking} close={() => setLinking(undefined)}/>}
+  </section>;
 }
-function ChannelDirectory({channels,channelId}:{channels:z.infer<typeof channelListSchema>['channels'];channelId?:string}) {
-  const {orgId}=useOrg();
-  return <>{[{title:'Organization channels',project:false},{title:'Project channels',project:true}].map(group=><section key={group.title} aria-label={group.title}>
-    <h3>{group.title}</h3>
-    {channels.filter(item=>!!item.project_id===group.project).map(item=><div key={item.id}>
-      <Link className={`resource-link ${item.id===channelId?'selected':''}`} to={`/orgs/${orgId}/chat/${item.id}`}>
-        <span># {item.name}{item.project_id&&<small>Project</small>}</span>{Number(item.unread_count)>0&&<span className="badge">{item.unread_count}</span>}
-      </Link>
-      {item.project_id&&<Link to={`/orgs/${orgId}/projects/${item.project_id}/agent`}>Open project</Link>}
-    </div>)}
-  </section>)}</>;
+
+
+function MessageActions({message,canWrite,canEdit,onReply,onCopy,onEdit,onDelete,onLink,onAgent,busy}:{
+  message:ChatMessage;canWrite:boolean;canEdit:boolean;onReply:()=>void;onCopy:()=>void;
+  onEdit:()=>void;onDelete:()=>void;onLink:()=>void;onAgent:()=>void;busy:boolean;
+}) {
+  const [open,setOpen] = useState(false);
+  const host = useRef<HTMLDivElement>(null);
+  const toggle = useRef<HTMLButtonElement>(null);
+  const menu = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (!open || !menu.current || !toggle.current) return;
+    const bounds = toggle.current.getBoundingClientRect();
+    const panel = menu.current;
+    const visual = window.visualViewport;
+    const top = (visual?.offsetTop || 0)+8;
+    const bottom = (visual?.offsetTop || 0)+(visual?.height || window.innerHeight)-8;
+    panel.style.maxHeight = `${bottom-top}px`;
+    const height = panel.offsetHeight;
+    panel.style.top = `${Math.max(top,Math.min(bottom-height,bounds.top-height-5 >= top ? bounds.top-height-5 : bounds.bottom+5))}px`;
+    panel.style.left = `${Math.max(8,Math.min(window.innerWidth-panel.offsetWidth-8,bounds.right-panel.offsetWidth))}px`;
+  }, [open]);
+  useEffect(() => {
+    if (!open) return;
+    host.current?.querySelector<HTMLButtonElement>('[role=menuitem]')?.focus({preventScroll:true});
+    const close = (event:Event) => { if (!(event.target instanceof Node) || !host.current?.contains(event.target)) setOpen(false); };
+    document.addEventListener('pointerdown',close);
+    document.addEventListener('scroll',close,true);
+    window.addEventListener('resize',close);
+    return () => {
+      document.removeEventListener('pointerdown',close);
+      document.removeEventListener('scroll',close,true);
+      window.removeEventListener('resize',close);
+    };
+  }, [open]);
+  return <div className="chat-message-actions">
+    {!message.deleted_at && canWrite && <button onClick={onReply}>Reply</button>}
+    <div className="chat-more" ref={host} onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) setOpen(false); }}
+      onKeyDown={event => {
+        if (event.key === 'Escape') { event.preventDefault(); setOpen(false); toggle.current?.focus(); }
+        if (open && (event.key === 'ArrowDown' || event.key === 'ArrowUp' || event.key === 'Home' || event.key === 'End')) {
+          event.preventDefault();
+          const items = [...(host.current?.querySelectorAll<HTMLButtonElement>('[role=menuitem]:not(:disabled)') || [])];
+          const index = items.indexOf(document.activeElement as HTMLButtonElement);
+          const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length-1 : (index+(event.key === 'ArrowDown' ? 1 : -1)+items.length)%items.length;
+          items[next]?.focus();
+        }
+      }}>
+      <button ref={toggle} className="chat-more-toggle" aria-label={`More actions for ${message.author_name}'s message`} aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(!open)}>•••</button>
+      {open && <div ref={menu} className="chat-message-menu" role="menu" aria-label="Message actions" onClick={() => { setOpen(false); toggle.current?.focus(); }}>
+        <button role="menuitem" onClick={onCopy}>Copy message link</button>
+        {!message.deleted_at && canWrite && <>
+          <button role="menuitem" onClick={onLink}>Connect to task / session</button>
+          <button role="menuitem" disabled={busy} onClick={onAgent}>Send context to new session</button>
+          {canEdit && <><button role="menuitem" onClick={onEdit}>Edit message</button><button role="menuitem" className="danger" onClick={onDelete}>Delete message</button></>}
+        </>}
+      </div>}
+    </div>
+  </div>;
 }
+
 function MessageLinks({message,close}:{message:ChatMessage;close:()=>void}) {
-  const {base,orgId,command}=useOrg();const navigate=useNavigate();const selected=useSelectedProject();
-  const projects=useResource(`${base}/projects?limit=100`,projectsSchema,'org',orgId,'projects');
-  const [projectId,setProjectId]=useState('');const project=useResource(projectId?`${base}/projects/${projectId}`:null,projectSchema);
-  const activeProject=project.data?.id===projectId?project.data:undefined;
-  const boards=useResource(activeProject?`${base}/boards?project_id=${activeProject.id}&limit=100`:null,boardsSchema,undefined,undefined,'boards');
-  const sessions=useResource(activeProject?`${base}/sessions?project_id=${activeProject.id}&limit=100`:null,sessionsSchema,undefined,undefined,'id');
+  const {base,projectId,command}=useProjectScope();const navigate=useProjectNavigate();
+  const boards=useResource(`${base}/boards?limit=100`,boardsSchema,undefined,undefined,'boards');
+  const sessions=useResource(`${base}/sessions?limit=100`,sessionsSchema,undefined,undefined,'id');
   const [board,setBoard]=useState('');const [session,setSession]=useState('');
-  const [createdTask,setCreatedTask]=useState<{id:string;boardId:string;projectId:string}>();
+  const [createdTask,setCreatedTask]=useState<{id:string;boardId:string}>();
   const [title,setTitle]=useState(message.body.slice(0,100));const action=useAction();const contextCommand=useRef(uuid());
-  useEffect(()=>{if(selected.data&&!projectId)setProjectId(selected.data.id);},[selected.data,projectId]);
   return <div className="modal-backdrop"><section className="modal" role="dialog" aria-modal="true" aria-label="Message task links">
     <h2>Connect this conversation</h2>
-    <ErrorNotice message={action.error||projects.error||project.error||boards.error||sessions.error}/>
-    <label>Project<select required value={projectId} onChange={e=>{setProjectId(e.target.value);setBoard('');setSession('');}}>
-      <option value="">Choose a project</option>{selected.data&&!projects.data?.projects.some(item=>item.id===selected.data?.id)&&<option value={selected.data.id}>{selected.data.name}</option>}{projects.data?.projects.map(item=><option key={item.id} value={item.id}>{item.name}</option>)}
-    </select></label>
-    {projects.hasMore&&<button disabled={action.busy} onClick={()=>void action.run(projects.loadMore)}>Load more projects</button>}
-    <Loading loading={!!projectId&&(project.loading||!!activeProject&&(boards.loading||sessions.loading))}/>
+    <ErrorNotice message={action.error||boards.error||sessions.error}/><Loading loading={boards.loading||sessions.loading}/>
     <form onSubmit={e=>{e.preventDefault();void action.run(async()=>{
-      if(!activeProject)throw new Error('Choose a valid project');
-      const target=await api(`${base}/boards/${board}`,'GET',undefined,undefined,boardSnapshot);
-      await api(`${base}/projects/${target.board.project_id}`,'GET',undefined,undefined,projectSchema);
+      const target=await api(`${base}/boards/${encodeURIComponent(board)}`,'GET',undefined,undefined,boardSnapshot);
       const result=await command('note.create',target.board.id,{title,body:message.body});
       if(!result.note)throw new Error('Server did not return the created task');
       await command('link.create',target.board.id,{note_id:result.note.id,chat_message_id:message.id});
-      setCreatedTask({id:result.note.id,boardId:target.board.id,projectId:target.board.project_id});
+      setCreatedTask({id:result.note.id,boardId:target.board.id});
     });}}>
       <label>Task title<input value={title} onChange={e=>setTitle(e.target.value)} required/></label>
-      <label>Board<select value={board} onChange={e=>setBoard(e.target.value)} required disabled={!activeProject}>
-        <option value="">Select board</option>{boards.data?.boards.filter(item=>item.project_id===activeProject?.id).map(item=><option value={item.id} key={item.id}>{item.name}</option>)}
+      <label>Board<select value={board} onChange={e=>setBoard(e.target.value)} required>
+        <option value="">Select board</option>{boards.data?.boards.map(item=><option value={item.id} key={item.id}>{item.name}</option>)}
       </select></label>
+      {!boards.loading&&!boards.data?.boards.length&&<p className="muted">Create a board in Tasks before creating a task from this message.</p>}
       {boards.hasMore&&<button type="button" onClick={()=>void action.run(boards.loadMore)}>Load more boards</button>}
-      <button disabled={action.busy||!activeProject}>Create task from message</button>
+      <button disabled={action.busy||!board}>Create task from message</button>
     </form>
-    {createdTask&&<Link to={`/orgs/${orgId}/projects/${createdTask.projectId}/boards/${createdTask.boardId}?note=${createdTask.id}`}>Open created task</Link>}
+    {createdTask&&<Link to={`/projects/${projectId}/tasks/${createdTask.boardId}?note=${createdTask.id}`}>Open created task</Link>}
     <form onSubmit={e=>{e.preventDefault();void action.run(async()=>{
-      const target=await api(`${base}/sessions/${session}`,'GET',undefined,undefined,sessionSchema);
-      if(!target.project_id)throw new Error('This historical session has no project. Choose a project session instead.');
-      const targetProject=await api(`${base}/projects/${target.project_id}`,'GET',undefined,undefined,projectSchema);
+      const target=await api(`${base}/sessions/${encodeURIComponent(session)}`,'GET',undefined,undefined,sessionSchema);
       await api(`${base}/sessions/${target.id}/messages`,'POST',{message:`Selected chat context (${message.id}):\n${message.body}`,command_id:contextCommand.current});
-      close();navigate(`/orgs/${orgId}/projects/${targetProject.id}/agent/${target.id}`);
+      close();navigate(`/projects/${projectId}/agent/${target.id}`);
     });}}>
-      <label>Send selected context to existing agent<select required value={session} onChange={e=>setSession(e.target.value)} disabled={!activeProject}>
-        <option value="">Select idle session</option>{sessions.data?.filter(item=>item.project_id===activeProject?.id).map(item=><option value={item.id} key={item.id}>{item.title}</option>)}
+      <label>Send selected context to existing agent<select required value={session} onChange={e=>{setSession(e.target.value);contextCommand.current=uuid();}}>
+        <option value="">Select idle session</option>{sessions.data?.map(item=><option value={item.id} key={item.id}>{item.title}</option>)}
       </select></label>
       <p className="muted">This explicitly starts a turn and may incur model costs. Busy sessions reject direct turns; queue from Agent instead.</p>
-      <button disabled={action.busy||!activeProject}>Send context and start turn</button>
+      <button disabled={action.busy||!session}>Send context and start turn</button>
     </form>
     {sessions.hasMore&&<button onClick={()=>void action.run(sessions.loadMore)}>Load more sessions</button>}
     <AttachMessageTask message={message}/><button onClick={close}>Close</button>
   </section></div>;
 }
 function AttachMessageTask({message}:{message:ChatMessage}) {
-  const {base,orgId,command}=useOrg();const [id,setId]=useState('');
-  const [linked,setLinked]=useState<{id:string;board:string;project:string}>();const action=useAction();
+  const {base,projectId,command}=useProjectScope();const [id,setId]=useState('');
+  const [linked,setLinked]=useState<{id:string;board:string}>();const action=useAction();
   return <section><h3>Attach to an existing task</h3><ErrorNotice message={action.error}/><form onSubmit={e=>{e.preventDefault();void action.run(async()=>{
     const detail=await api(`${base}/notes/${encodeURIComponent(id)}`,'GET',undefined,undefined,z.object({note:z.object({id:z.string().uuid(),board_id:z.string().uuid()})}));
     const target=await api(`${base}/boards/${detail.note.board_id}`,'GET',undefined,undefined,boardSnapshot);
-    const project=await api(`${base}/projects/${target.board.project_id}`,'GET',undefined,undefined,projectSchema);
     await command('link.create',target.board.id,{note_id:detail.note.id,chat_message_id:message.id});
-    setLinked({id:detail.note.id,board:target.board.id,project:project.id});
-  });}}><label>Task ID<input required value={id} onChange={e=>setId(e.target.value)}/></label><button disabled={action.busy}>Link message to task</button></form>{linked&&<Link to={`/orgs/${orgId}/projects/${linked.project}/boards/${linked.board}?note=${linked.id}`}>Open linked task</Link>}</section>;
+    setLinked({id:detail.note.id,board:target.board.id});
+  });}}><label>Task ID<input required value={id} onChange={e=>setId(e.target.value)}/></label><button disabled={action.busy}>Link message to task</button></form>{linked&&<Link to={`/projects/${projectId}/tasks/${linked.board}?note=${linked.id}`}>Open linked task</Link>}</section>;
 }

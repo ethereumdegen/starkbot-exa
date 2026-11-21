@@ -26,13 +26,87 @@ async fn runtime(f: &Fixture, session: Uuid) -> (RunRuntime, Uuid) {
         store::session(&row).unwrap(),
         Fence {
             pool: f.runtime.clone(),
-            org_id: f.org_id,
+            project_id: f.project_id,
             run_id: run,
             holder,
             token: 1,
         },
     );
     (runtime, run)
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL TEST_DATABASE_URL with CREATEDB/CREATEROLE"]
+async fn member_turn_admission_does_not_deadlock_project_admin_revocation() {
+    let f = Fixture::new().await;
+    let member = f.actor(f.project_id, "member", "control").await;
+    let session_id = f.session().await;
+    let row = sqlx::query("SELECT * FROM sessions WHERE id=$1")
+        .bind(session_id)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    let session = store::session(&row).unwrap();
+    let principal = crate::auth::Principal {
+        project_id: f.project_id,
+        user_id: member.user_id,
+        membership_id: member.membership_id,
+        membership_version: 1,
+        credential_id: member.key_id,
+        credential_kind: "api_key".into(),
+        role: "member".into(),
+        scope: "control".into(),
+    };
+    let admin = crate::auth::Principal {
+        user_id: f.actor.user_id,
+        membership_id: f.actor.membership_id,
+        credential_id: f.actor.key_id,
+        role: "admin".into(),
+        scope: "admin".into(),
+        ..principal.clone()
+    };
+    // Establish the real production ordering without sleeps: admission holds the
+    // member authority lock before membership mutation takes the project lock.
+    let mut admission_tx = principal.transaction(&f.state).await.unwrap();
+    crate::integrations::execution_allowed(&mut admission_tx, f.project_id)
+        .await
+        .unwrap();
+    let mut revocation_tx = admin.membership_transaction(&f.state).await.unwrap();
+    let membership_id = member.membership_id;
+    let project_id = f.project_id;
+    let admission = async move {
+        let run = store::insert_run(&mut admission_tx, &session, &principal, None).await?;
+        admission_tx.commit().await?;
+        Ok::<_, anyhow::Error>(run)
+    };
+    let revocation = async move {
+        sqlx::query("SELECT id FROM project_memberships WHERE id=$1 AND project_id=$2 FOR UPDATE")
+            .bind(membership_id)
+            .bind(project_id)
+            .fetch_one(&mut *revocation_tx)
+            .await?;
+        sqlx::query("UPDATE project_memberships SET status='removed',version=version+1 WHERE id=$1 AND project_id=$2")
+            .bind(membership_id).bind(project_id).execute(&mut *revocation_tx).await?;
+        sqlx::query("UPDATE api_keys SET revoked_at=COALESCE(revoked_at,now()) WHERE project_id=$1 AND membership_id=$2")
+            .bind(project_id).bind(membership_id).execute(&mut *revocation_tx).await?;
+        revocation_tx.commit().await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (admitted, revoked) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(admission, revocation)
+    })
+    .await
+    .expect("turn admission and project member revocation must both finish");
+    let run = admitted.expect("turn admission must not deadlock with member revocation");
+    revoked.expect("project member revocation must not deadlock with turn admission");
+    let mut tx = store::tenant_tx(&f.runtime, project_id).await.unwrap();
+    assert!(
+        !store::run_authorized(&mut tx, run).await.unwrap(),
+        "a turn admitted before member revocation must lose execution authority"
+    );
+    tx.rollback().await.unwrap();
+    admin.refresh(&f.state).await.unwrap().admin().unwrap();
+    f.cleanup().await;
 }
 
 #[tokio::test]
@@ -160,7 +234,7 @@ async fn pending_inputs_are_idempotent_attributed_and_never_enter_the_active_tra
 async fn pending_inputs_with_revoked_contributors_never_dispatch_and_uncertainty_blocks_followups()
 {
     let f = Fixture::new().await;
-    let contributor = f.actor(f.org_id, "member", "control").await;
+    let contributor = f.actor(f.project_id, "member", "control").await;
     let session = f.session().await;
     let path = format!("/sessions/{session}/messages");
     let (_, accepted) = f
@@ -208,7 +282,7 @@ async fn pending_inputs_with_revoked_contributors_never_dispatch_and_uncertainty
         name: "write".into(),
         arguments: json!({"path":"a","content":"must not repeat"}),
     };
-    sqlx::query("INSERT INTO tool_invocations(run_id,call_id,call,digest,permission,state,fence) VALUES($1,$2,$3,$4,'write','indeterminate',1)")
+    sqlx::query("INSERT INTO tool_invocations(project_id,run_id,call_id,call,digest,permission,state,fence) VALUES($1,$2,$3,$4,$5,'write','indeterminate',1)").bind(f.project_id)
         .bind(run).bind(&call.id).bind(serde_json::to_value(&call).unwrap()).bind(store::digest(&serde_json::to_value(&call).unwrap()).unwrap()).execute(&f.pool).await.unwrap();
     let (status, queued) = f
         .request(
@@ -268,7 +342,7 @@ async fn effect_authorization_rechecks_actor_and_integration_but_allows_truthful
         .await
         .unwrap();
     runtime.authorize_effect().await.unwrap();
-    sqlx::query("UPDATE org_integrations SET revoked_at=now() WHERE id=$1")
+    sqlx::query("UPDATE project_integrations SET revoked_at=now() WHERE id=$1")
         .bind(f.provider_id)
         .execute(&f.pool)
         .await
@@ -300,7 +374,7 @@ async fn effect_authorization_rechecks_actor_and_integration_but_allows_truthful
 async fn approval_consumption_requires_current_approver_and_original_actor_authority() {
     let f = Fixture::new().await;
     let session = f.session().await;
-    let approver = f.actor(f.org_id, "admin", "admin").await;
+    let approver = f.actor(f.project_id, "admin", "admin").await;
     let (runtime, run) = runtime(&f, session).await;
     let call = ToolCall {
         id: "current-authority-write".into(),
@@ -533,7 +607,7 @@ async fn pending_turn_promotes_once_only_after_prior_terminal_and_recovers_same_
 #[ignore = "requires isolated PostgreSQL TEST_DATABASE_URL with CREATEDB/CREATEROLE"]
 async fn session_read_positions_are_monotonic_private_and_do_not_create_self_unread_activity() {
     let f = Fixture::new().await;
-    let viewer = f.actor(f.org_id, "viewer", "read").await;
+    let viewer = f.actor(f.project_id, "viewer", "read").await;
     let session = f.session().await;
     let read_path = format!("/sessions/{session}/read");
     let (status, initial) = f.request("GET", &read_path, Some(&f.read_key), None).await;
@@ -655,12 +729,7 @@ async fn session_read_positions_are_monotonic_private_and_do_not_create_self_unr
     assert_eq!(final_state["unread"], "0");
     for (key, expected_position) in [(&f.read_key, new_head), (&viewer.key, 0)] {
         let (status, states) = f
-            .request(
-                "GET",
-                &format!("/sessions/read-state?project_id={}&limit=100", f.project_id),
-                Some(key),
-                None,
-            )
+            .request("GET", "/sessions/read-state?limit=100", Some(key), None)
             .await;
         assert_eq!(status, StatusCode::OK, "{states}");
         let state = states
@@ -676,9 +745,9 @@ async fn session_read_positions_are_monotonic_private_and_do_not_create_self_unr
     for user in [f.actor.user_id, viewer.user_id, f.actor.user_id] {
         let mut tx = reused.begin().await.unwrap();
         sqlx::query(
-            "SELECT set_config('starkbot.org_id',$1,true),set_config('starkbot.user_id',$2,true)",
+            "SELECT set_config('app.project_id',$1,true),set_config('app.user_id',$2,true)",
         )
-        .bind(f.org_id.to_string())
+        .bind(f.project_id.to_string())
         .bind(user.to_string())
         .execute(&mut *tx)
         .await
@@ -714,12 +783,12 @@ async fn session_read_positions_are_monotonic_private_and_do_not_create_self_unr
         assert_eq!(unscoped, 0);
     }
     reused.close().await;
-    let foreign = f.organization().await;
-    let foreign_actor = f.actor(foreign, "owner", "read").await;
+    let foreign = f.project().await;
+    let foreign_actor = f.actor(foreign, "admin", "read").await;
     let (status, _) = f
         .request(
             "GET",
-            &format!("/api/v2/orgs/{foreign}/sessions/{session}/read"),
+            &format!("/api/v2/projects/{foreign}/sessions/{session}/read"),
             Some(&foreign_actor.key),
             None,
         )
@@ -732,18 +801,13 @@ async fn session_read_positions_are_monotonic_private_and_do_not_create_self_unr
 #[ignore = "requires isolated PostgreSQL TEST_DATABASE_URL with CREATEDB/CREATEROLE"]
 async fn project_drafts_need_no_connections_and_directories_isolate_many_sessions() {
     let f = Fixture::new().await;
-    sqlx::query("UPDATE org_integrations SET revoked_at=now() WHERE org_id=$1")
-        .bind(f.org_id)
-        .execute(&f.pool)
-        .await
-        .unwrap();
     let mut projects = Vec::new();
     for name in ["Draft workspace A", "Draft workspace B"] {
         let (status, project) = f
-            .request(
+            .browser(
+                &f.actor,
                 "POST",
-                "/projects",
-                Some(&f.key),
+                "/api/v2/projects",
                 Some(json!({"name":name})),
             )
             .await;
@@ -754,28 +818,29 @@ async fn project_drafts_need_no_connections_and_directories_isolate_many_session
     let mut ids = Vec::new();
     for project in [projects[0], projects[0], projects[1]] {
         let (status, draft) = f
-            .request(
+            .browser(
+                &f.actor,
                 "POST",
-                "/sessions",
-                Some(&f.key),
-                Some(json!({"project_id":project})),
+                &format!("/api/v2/projects/{project}/sessions"),
+                Some(json!({})),
             )
             .await;
         assert_eq!(status, StatusCode::CREATED, "{draft}");
+        assert_eq!(draft["project_id"], json!(project));
         assert!(draft["provider"].is_null() && draft["model"].is_null());
         assert!(draft["workspace_id"].is_null());
         assert_eq!(draft["repo"], "");
-        assert_eq!(
-            draft["policy"], requested,
-            "store requested permissions, not the restrictive organization intersection"
-        );
+        assert_eq!(draft["policy"], requested);
         ids.push(serde_json::from_value::<Uuid>(draft["id"].clone()).unwrap());
     }
     let (status, missing_config) = f
-        .request(
+        .browser(
+            &f.actor,
             "POST",
-            &format!("/sessions/{}/messages", ids[0]),
-            Some(&f.key),
+            &format!(
+                "/api/v2/projects/{}/sessions/{}/messages",
+                projects[0], ids[0]
+            ),
             Some(json!({"message":"hello"})),
         )
         .await;
@@ -787,35 +852,31 @@ async fn project_drafts_need_no_connections_and_directories_isolate_many_session
         .unwrap();
     assert_eq!(runs, 0);
     for endpoint in ["/sessions", "/sessions/read-state"] {
-        assert_eq!(
-            f.request("GET", endpoint, Some(&f.read_key), None).await.0,
-            StatusCode::BAD_REQUEST
-        );
         for (project, expected) in [(projects[0], &ids[..2]), (projects[1], &ids[2..])] {
             let (status, rows) = f
-                .request(
+                .browser(
+                    &f.actor,
                     "GET",
-                    &format!("{endpoint}?project_id={project}"),
-                    Some(&f.read_key),
+                    &format!("/api/v2/projects/{project}{endpoint}"),
                     None,
                 )
                 .await;
             assert_eq!(status, StatusCode::OK, "{rows}");
             assert_eq!(rows.as_array().unwrap().len(), expected.len());
             for row in rows.as_array().unwrap() {
-                let id = if endpoint == "/sessions" {
-                    &row["id"]
+                let id = &row[if endpoint == "/sessions" {
+                    "id"
                 } else {
-                    &row["session_id"]
-                };
+                    "session_id"
+                }];
                 assert!(expected.contains(&serde_json::from_value::<Uuid>(id.clone()).unwrap()));
             }
         }
         let (status, page) = f
-            .request(
+            .browser(
+                &f.actor,
                 "GET",
-                &format!("{endpoint}?project_id={}&limit=1", projects[0]),
-                Some(&f.read_key),
+                &format!("/api/v2/projects/{}{endpoint}?limit=1", projects[0]),
                 None,
             )
             .await;
@@ -826,67 +887,79 @@ async fn project_drafts_need_no_connections_and_directories_isolate_many_session
             "session_id"
         }];
         let (status, next) = f
-            .request(
+            .browser(
+                &f.actor,
                 "GET",
                 &format!(
-                    "{endpoint}?project_id={}&limit=1&after={}",
+                    "/api/v2/projects/{}{endpoint}?limit=1&after={}",
                     projects[0],
                     first.as_str().unwrap()
                 ),
-                Some(&f.read_key),
                 None,
             )
             .await;
         assert_eq!(status, StatusCode::OK, "{next}");
         assert_eq!(next.as_array().unwrap().len(), 1);
-        let foreign = f.organization().await;
-        let outsider = f.actor(foreign, "owner", "read").await;
-        assert_eq!(
-            f.request(
+        assert_ne!(
+            &next[0][if endpoint == "/sessions" {
+                "id"
+            } else {
+                "session_id"
+            }],
+            first
+        );
+        let (status, outside_scope) = f
+            .request(
                 "GET",
-                &format!(
-                    "/api/v2/orgs/{foreign}{endpoint}?project_id={}",
-                    projects[0]
-                ),
-                Some(&outsider.key),
-                None
+                &format!("/api/v2/projects/{}{endpoint}", projects[0]),
+                Some(&f.key),
+                None,
             )
-            .await
-            .0,
-            StatusCode::NOT_FOUND
+            .await;
+        assert!(
+            matches!(status, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND),
+            "{outside_scope}"
         );
     }
     assert_eq!(
-        f.request(
-            "POST",
-            "/sessions",
-            Some(&f.key),
-            Some(json!({"provider":"openai","model":"test"}))
+        f.browser(
+            &f.actor,
+            "GET",
+            &format!("/api/v2/projects/{}/sessions/{}", projects[1], ids[0]),
+            None
         )
         .await
         .0,
-        StatusCode::UNPROCESSABLE_ENTITY
+        StatusCode::NOT_FOUND
     );
     assert_eq!(
         f.request(
             "POST",
             "/sessions",
             Some(&f.key),
-            Some(json!({"project_id":projects[0],"repo":"different/repo"}))
+            Some(json!({"project_id":projects[0]}))
+        )
+        .await
+        .0,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "the path is the only create-session tenant binding"
+    );
+    assert_eq!(
+        f.request(
+            "POST",
+            "/sessions",
+            Some(&f.key),
+            Some(json!({"repo":"different/repo"}))
         )
         .await
         .0,
         StatusCode::BAD_REQUEST
     );
     let (status, inferred) = f
-        .request(
-            "POST",
-            "/sessions",
-            Some(&f.key),
-            Some(json!({"project_id":f.project_id})),
-        )
+        .request("POST", "/sessions", Some(&f.key), Some(json!({})))
         .await;
     assert_eq!(status, StatusCode::CREATED, "{inferred}");
+    assert_eq!(inferred["project_id"], json!(f.project_id));
     assert_eq!(inferred["repo"], "test/app");
     f.cleanup().await;
 }
@@ -896,26 +969,57 @@ async fn project_drafts_need_no_connections_and_directories_isolate_many_session
 async fn draft_initial_model_configuration_is_validated_and_never_rewrites_provider_context() {
     let f = Fixture::new().await;
     let (status, draft) = f
-        .request(
-            "POST",
-            "/sessions",
-            Some(&f.key),
-            Some(json!({"project_id":f.project_id})),
-        )
+        .request("POST", "/sessions", Some(&f.key), Some(json!({})))
         .await;
     assert_eq!(status, StatusCode::CREATED, "{draft}");
     let path = format!("/sessions/{}", draft["id"].as_str().unwrap());
+    let draft_id: Uuid = serde_json::from_value(draft["id"].clone()).unwrap();
+    let head_before: i64 = sqlx::query_scalar("SELECT position FROM realtime_heads WHERE project_id=$1 AND stream='session' AND resource_id=$2")
+        .bind(f.project_id).bind(draft_id).fetch_one(&f.pool).await.unwrap();
     for input in [
         json!({"provider":"openai"}),
         json!({"model":"test"}),
         json!({"provider":"other","model":"test"}),
         json!({"provider":"openai","model":"bad model"}),
+        json!({"provider":"openai","model":"sk-test_credential_1234567890"}),
     ] {
-        assert_eq!(
-            f.request("PATCH", &path, Some(&f.key), Some(input)).await.0,
-            StatusCode::BAD_REQUEST
+        let (status, rejected) = f.request("PATCH", &path, Some(&f.key), Some(input)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{rejected}");
+        assert!(
+            !rejected
+                .to_string()
+                .contains("sk-test_credential_1234567890")
         );
     }
+    let (_, unchanged) = f.request("GET", &path, Some(&f.key), None).await;
+    assert!(unchanged["provider"].is_null() && unchanged["model"].is_null());
+    let stored_model: Option<String> = sqlx::query_scalar("SELECT model FROM sessions WHERE id=$1")
+        .bind(draft_id)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert!(
+        stored_model.is_none(),
+        "protected identifiers must never be persisted"
+    );
+    let head_after: i64 = sqlx::query_scalar("SELECT position FROM realtime_heads WHERE project_id=$1 AND stream='session' AND resource_id=$2")
+        .bind(f.project_id).bind(draft_id).fetch_one(&f.pool).await.unwrap();
+    assert_eq!(
+        head_after, head_before,
+        "rejected bindings must never be emitted"
+    );
+    assert_eq!(
+        f.request(
+            "PATCH",
+            &path,
+            Some(&f.key),
+            Some(json!({"project_id":Uuid::new_v4()}))
+        )
+        .await
+        .0,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "session project authority cannot be rebound"
+    );
     let (status, configured) = f
         .request(
             "PATCH",
@@ -959,12 +1063,7 @@ async fn draft_initial_model_configuration_is_validated_and_never_rewrites_provi
         StatusCode::CONFLICT
     );
     let (status, second) = f
-        .request(
-            "POST",
-            "/sessions",
-            Some(&f.key),
-            Some(json!({"project_id":f.project_id})),
-        )
+        .request("POST", "/sessions", Some(&f.key), Some(json!({})))
         .await;
     assert_eq!(status, StatusCode::CREATED, "{second}");
     let second_id: Uuid = serde_json::from_value(second["id"].clone()).unwrap();
@@ -990,22 +1089,12 @@ async fn draft_initial_model_configuration_is_validated_and_never_rewrites_provi
 
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL TEST_DATABASE_URL with CREATEDB/CREATEROLE"]
-async fn selected_project_rejects_foreign_tasks_and_requested_policy_obeys_live_org_boundary() {
+async fn selected_project_rejects_foreign_tasks_and_requested_policy_obeys_live_project_boundary() {
     let f = Fixture::new().await;
-    let (_, other) = f
-        .request(
-            "POST",
-            "/projects",
-            Some(&f.key),
-            Some(json!({"name":"Other task workspace"})),
-        )
-        .await;
+    let other = f.project().await;
+    let outsider = f.actor(other, "admin", "control").await;
     let board = f
-        .command(
-            "board.create",
-            f.org_id,
-            json!({"name":"Tasks","project_id":f.project_id}),
-        )
+        .command("board.create", f.project_id, json!({"name":"Tasks"}))
         .await;
     let board_id: Uuid = serde_json::from_value(board["board"]["id"].clone()).unwrap();
     let note = f
@@ -1015,21 +1104,28 @@ async fn selected_project_rejects_foreign_tasks_and_requested_policy_obeys_live_
     assert_eq!(
         f.request(
             "POST",
-            "/sessions",
-            Some(&f.key),
-            Some(json!({"project_id":other["id"],"task_id":note_id}))
+            &format!("/api/v2/projects/{other}/sessions"),
+            Some(&outsider.key),
+            Some(json!({"task_id":note_id}))
         )
         .await
         .0,
         StatusCode::NOT_FOUND
     );
-    let (status, bound) = f.request("POST", "/sessions", Some(&f.key), Some(json!({"project_id":f.project_id,"task_id":note_id,"provider":"openai","model":"test-model"}))).await;
+    let (status, bound) = f
+        .request(
+            "POST",
+            "/sessions",
+            Some(&f.key),
+            Some(json!({"task_id":note_id,"provider":"openai","model":"test-model"})),
+        )
+        .await;
     assert_eq!(status, StatusCode::CREATED, "{bound}");
     assert_eq!(bound["task_id"], json!(note_id));
     let session: Uuid = serde_json::from_value(bound["id"].clone()).unwrap();
     let (runtime, run) = runtime(&f, session).await;
     let call = ToolCall {
-        id: "requested-on-org-denied".into(),
+        id: "requested-on-project-denied".into(),
         name: "write".into(),
         arguments: json!({"path":"app.txt","content":"must wait"}),
     };
@@ -1058,7 +1154,7 @@ async fn selected_project_rejects_foreign_tasks_and_requested_policy_obeys_live_
             .unwrap();
     assert_eq!(
         count, 1,
-        "requested ON does not bypass the current organization approval boundary"
+        "requested ON does not bypass the current project approval boundary"
     );
     let restrictive = json!({"allow_provision":false,"allow_write":false,"allow_shell":false,"allow_publish":false,"allow_public_preview":false});
     assert_eq!(
@@ -1079,27 +1175,17 @@ async fn selected_project_rejects_foreign_tasks_and_requested_policy_obeys_live_
 #[ignore = "requires isolated PostgreSQL TEST_DATABASE_URL with CREATEDB/CREATEROLE"]
 async fn provider_only_runs_pin_exact_funding_and_revocation_cannot_select_replacements() {
     let f = Fixture::new().await;
-    sqlx::query("UPDATE org_integrations SET revoked_at=now() WHERE id=$1")
+    sqlx::query("UPDATE project_integrations SET revoked_at=now() WHERE id=$1")
         .bind(f.buildr_id)
         .execute(&f.pool)
         .await
         .unwrap();
-    let (status, project) = f
-        .request(
-            "POST",
-            "/projects",
-            Some(&f.key),
-            Some(json!({"name":"Conversation only"})),
-        )
-        .await;
-    assert_eq!(status, StatusCode::CREATED, "{project}");
-    let project_id: Uuid = serde_json::from_value(project["id"].clone()).unwrap();
     let (status, session) = f
         .request(
             "POST",
             "/sessions",
             Some(&f.key),
-            Some(json!({"project_id":project_id,"provider":"openai","model":"test-model"})),
+            Some(json!({"provider":"openai","model":"test-model"})),
         )
         .await;
     assert_eq!(status, StatusCode::CREATED, "{session}");
@@ -1194,7 +1280,7 @@ async fn provider_only_runs_pin_exact_funding_and_revocation_cannot_select_repla
         }
         _ => panic!("missing remote dependency must produce an actionable pause, never success"),
     }
-    sqlx::query("UPDATE org_integrations SET revoked_at=NULL WHERE id=$1")
+    sqlx::query("UPDATE project_integrations SET revoked_at=NULL WHERE id=$1")
         .bind(f.buildr_id)
         .execute(&f.pool)
         .await
@@ -1211,7 +1297,7 @@ async fn provider_only_runs_pin_exact_funding_and_revocation_cannot_select_repla
             "POST",
             "/sessions",
             Some(&f.key),
-            Some(json!({"project_id":project_id,"provider":"openai","model":"test-model"})),
+            Some(json!({"provider":"openai","model":"test-model"})),
         )
         .await;
     assert_eq!(status, StatusCode::CREATED, "{new_session}");
@@ -1224,13 +1310,6 @@ async fn provider_only_runs_pin_exact_funding_and_revocation_cannot_select_repla
         )
         .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{new_run}");
-    let pinned: Option<Uuid> =
-        sqlx::query_scalar("SELECT integration_id FROM projects WHERE id=$1")
-            .bind(project_id)
-            .fetch_one(&f.pool)
-            .await
-            .unwrap();
-    assert_eq!(pinned, Some(f.buildr_id));
     let new_run_id: Uuid = serde_json::from_value(new_run["run_id"].clone()).unwrap();
     let pinned_run: Option<Uuid> =
         sqlx::query_scalar("SELECT integration_id FROM runs WHERE id=$1")
@@ -1238,8 +1317,31 @@ async fn provider_only_runs_pin_exact_funding_and_revocation_cannot_select_repla
             .fetch_one(&f.pool)
             .await
             .unwrap();
-    assert_eq!(pinned_run, pinned);
-    sqlx::query("UPDATE org_integrations SET revoked_at=now() WHERE id=$1")
+    assert_eq!(pinned_run, Some(f.buildr_id));
+    let session_record: starkbot_core::Session = serde_json::from_value(new_session).unwrap();
+    sqlx::query("UPDATE project_integrations SET revoked_at=now() WHERE id=$1")
+        .bind(f.provider_id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let cleanup = crate::integrations::state_for_remote_run(&f.state, &session_record, new_run_id)
+        .await
+        .unwrap();
+    assert!(
+        cleanup.buildr.is_some(),
+        "provider revocation must not prevent exact-funded remote observation"
+    );
+    assert!(
+        crate::integrations::state_for_run(&f.state, &session_record, new_run_id)
+            .await
+            .is_err()
+    );
+    sqlx::query("UPDATE project_integrations SET revoked_at=NULL WHERE id=$1")
+        .bind(f.provider_id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE project_integrations SET revoked_at=now() WHERE id=$1")
         .bind(f.buildr_id)
         .execute(&f.pool)
         .await
@@ -1247,20 +1349,20 @@ async fn provider_only_runs_pin_exact_funding_and_revocation_cannot_select_repla
     let remote_replacement = Uuid::new_v4();
     let remote_secret = crate::integrations::encrypt_secret(
         &f.state,
-        f.org_id,
+        f.project_id,
         remote_replacement,
         "buildr",
         "bsk_test_server_secret_1234567890",
     )
     .unwrap();
-    sqlx::query("INSERT INTO org_integrations(id,org_id,kind,name,secret_ciphertext,metadata,created_by) SELECT $2,org_id,kind,'Replacement Buildr',$3,metadata,created_by FROM org_integrations WHERE id=$1")
+    sqlx::query("INSERT INTO project_integrations(id,project_id,kind,name,secret_ciphertext,metadata,created_by) SELECT $2,project_id,kind,'Replacement Buildr',$3,metadata,created_by FROM project_integrations WHERE id=$1")
         .bind(f.buildr_id).bind(remote_replacement).bind(remote_secret).execute(&f.pool).await.unwrap();
-    let session_record: starkbot_core::Session = serde_json::from_value(new_session).unwrap();
+    let new_turn = crate::integrations::state_for_session(&f.state, &session_record)
+        .await
+        .unwrap();
     assert!(
-        crate::integrations::state_for_session(&f.state, &session_record)
-            .await
-            .is_err(),
-        "explicit revoked project Buildr never falls back to another credential"
+        new_turn.executor.is_some(),
+        "new turns may select the current active Buildr connection"
     );
     assert!(
         crate::integrations::state_for_run(&f.state, &session_record, new_run_id)
@@ -1268,7 +1370,13 @@ async fn provider_only_runs_pin_exact_funding_and_revocation_cannot_select_repla
             .is_err(),
         "funded run retains its revoked exact Buildr binding"
     );
-    sqlx::query("UPDATE org_integrations SET revoked_at=now() WHERE id=$1")
+    assert!(
+        crate::integrations::state_for_remote_run(&f.state, &session_record, new_run_id)
+            .await
+            .is_err(),
+        "remote reconciliation cannot adopt replacement Buildr funding"
+    );
+    sqlx::query("UPDATE project_integrations SET revoked_at=now() WHERE id=$1")
         .bind(f.provider_id)
         .execute(&f.pool)
         .await
@@ -1276,15 +1384,15 @@ async fn provider_only_runs_pin_exact_funding_and_revocation_cannot_select_repla
     let replacement = Uuid::new_v4();
     let secret = crate::integrations::encrypt_secret(
         &f.state,
-        f.org_id,
+        f.project_id,
         replacement,
         "openai",
         "sk-test_server_secret_1234567890",
     )
     .unwrap();
-    sqlx::query("INSERT INTO org_integrations(id,org_id,kind,name,secret_ciphertext,metadata,created_by) SELECT $2,org_id,kind,'Replacement provider',$3,metadata,created_by FROM org_integrations WHERE id=$1")
+    sqlx::query("INSERT INTO project_integrations(id,project_id,kind,name,secret_ciphertext,metadata,created_by) SELECT $2,project_id,kind,'Replacement provider',$3,metadata,created_by FROM project_integrations WHERE id=$1")
         .bind(f.provider_id).bind(replacement).bind(secret).execute(&f.pool).await.unwrap();
-    let mut tx = store::tenant_tx(&f.runtime, f.org_id).await.unwrap();
+    let mut tx = store::tenant_tx(&f.runtime, f.project_id).await.unwrap();
     assert!(
         !store::run_authorized(&mut tx, run_id).await.unwrap(),
         "revoked explicit provider cannot be substituted"
@@ -1332,7 +1440,7 @@ async fn postgres_security_session_read_is_private_to_http_not_shared_replay_or_
     use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
 
     let f = Fixture::new().await;
-    let viewer = f.actor(f.org_id, "viewer", "read").await;
+    let viewer = f.actor(f.project_id, "viewer", "read").await;
     let session = f.session().await;
     let path = format!("/sessions/{session}/read");
     let (_, initial) = f.request("GET", &path, Some(&f.read_key), None).await;
@@ -1344,10 +1452,10 @@ async fn postgres_security_session_read_is_private_to_http_not_shared_replay_or_
             .fetch_one(&f.pool)
             .await
             .unwrap();
-    let org_head: i64 = sqlx::query_scalar(
-        "SELECT position FROM realtime_heads WHERE org_id=$1 AND stream='org' AND resource_id=$1",
+    let project_head: i64 = sqlx::query_scalar(
+        "SELECT position FROM realtime_heads WHERE project_id=$1 AND stream='project' AND resource_id=$1",
     )
-    .bind(f.org_id)
+    .bind(f.project_id)
     .fetch_optional(&f.pool)
     .await
     .unwrap()
@@ -1359,7 +1467,7 @@ async fn postgres_security_session_read_is_private_to_http_not_shared_replay_or_
     let _server = CursorServer(tokio::spawn(async move {
         axum::serve(listener, router).await.unwrap();
     }));
-    let mut request = format!("ws://{address}/api/v2/orgs/{}/realtime", f.org_id)
+    let mut request = format!("ws://{address}/api/v2/projects/{}/realtime", f.project_id)
         .into_client_request()
         .unwrap();
     request.headers_mut().insert(
@@ -1370,7 +1478,7 @@ async fn postgres_security_session_read_is_private_to_http_not_shared_replay_or_
     assert_eq!(cursor_frame(&mut socket).await["type"], "hello");
     socket
         .send(Message::Text(
-            json!({"type":"subscribe","stream":"org","resource_id":f.org_id,"after":org_head.to_string()})
+            json!({"type":"subscribe","stream":"project","resource_id":f.project_id,"after":project_head.to_string()})
                 .to_string()
                 .into(),
         ))
@@ -1411,7 +1519,7 @@ async fn postgres_security_session_read_is_private_to_http_not_shared_replay_or_
     let created = f
         .command(
             "channel.create",
-            f.org_id,
+            f.project_id,
             json!({"name":"Cursor privacy barrier"}),
         )
         .await;
@@ -1424,7 +1532,7 @@ async fn postgres_security_session_read_is_private_to_http_not_shared_replay_or_
             if frame["type"] == "event" {
                 assert_ne!(
                     frame["event"]["kind"], "session.read",
-                    "same-org viewers must not observe another actor's read activity: {frame}"
+                    "same-project viewers must not observe another actor's read activity: {frame}"
                 );
                 if frame["event"]["data"]["channel"]["id"] == channel {
                     break;
@@ -1437,17 +1545,22 @@ async fn postgres_security_session_read_is_private_to_http_not_shared_replay_or_
 
     // Exercise the same durable replay reader under B's actual restricted role.
     let mut tx = f.runtime.begin().await.unwrap();
-    sqlx::query(
-        "SELECT set_config('starkbot.org_id',$1,true),set_config('starkbot.user_id',$2,true)",
-    )
-    .bind(f.org_id.to_string())
-    .bind(viewer.user_id.to_string())
-    .execute(&mut *tx)
-    .await
-    .unwrap();
-    let replay = crate::realtime::read_events(&mut tx, f.org_id, "org", f.org_id, org_head, 100)
+    sqlx::query("SELECT set_config('app.project_id',$1,true),set_config('app.user_id',$2,true)")
+        .bind(f.project_id.to_string())
+        .bind(viewer.user_id.to_string())
+        .execute(&mut *tx)
         .await
         .unwrap();
+    let replay = crate::realtime::read_events(
+        &mut tx,
+        f.project_id,
+        "project",
+        f.project_id,
+        project_head,
+        100,
+    )
+    .await
+    .unwrap();
     assert!(!replay.resync_required);
     assert!(
         replay
@@ -1462,291 +1575,6 @@ async fn postgres_security_session_read_is_private_to_http_not_shared_replay_or_
             .any(|event| event["data"]["channel"]["id"] == channel)
     );
     tx.commit().await.unwrap();
-    drop(socket);
-    f.cleanup().await;
-}
-
-#[tokio::test]
-#[ignore = "requires isolated PostgreSQL TEST_DATABASE_URL with CREATEDB/CREATEROLE"]
-async fn postgres_security_historical_session_reads_force_resnapshot_without_transcript_loss() {
-    use futures_util::SinkExt;
-    use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
-
-    let f = Fixture::new().await;
-    let viewer = f.actor(f.org_id, "viewer", "read").await;
-    let session = f.session().await;
-    let run = Uuid::new_v4();
-    f.running_run(session, run, 1).await;
-    let journal = json!({"role":"user","text":"Durable transcript survives replay cleanup"});
-    sqlx::query(
-        "INSERT INTO messages(org_id,user_id,session_id,run_id,message) VALUES($1,$2,$3,$4,$5)",
-    )
-    .bind(f.org_id)
-    .bind(f.actor.user_id)
-    .bind(session)
-    .bind(run)
-    .bind(&journal)
-    .execute(&f.pool)
-    .await
-    .unwrap();
-    let read_path = format!("/sessions/{session}/read");
-    let (_, initial) = f.request("GET", &read_path, Some(&f.read_key), None).await;
-    let (status, marked) = f
-        .request(
-            "POST",
-            &read_path,
-            Some(&f.read_key),
-            Some(json!({"position":initial["head"]})),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{marked}");
-    let session_before: Value =
-        sqlx::query_scalar("SELECT to_jsonb(s) FROM sessions s WHERE id=$1")
-            .bind(session)
-            .fetch_one(&f.pool)
-            .await
-            .unwrap();
-    let session_events_before: Vec<Value> = sqlx::query_scalar(
-        "SELECT to_jsonb(e) FROM realtime_events e WHERE org_id=$1 AND stream='session' AND resource_id=$2 ORDER BY position",
-    )
-    .bind(f.org_id)
-    .bind(session)
-    .fetch_all(&f.pool)
-    .await
-    .unwrap();
-
-    let foreign_affected = f.organization().await;
-    let unaffected_org = f.organization().await;
-    let mut tx = f.pool.begin().await.unwrap();
-    let unaffected = crate::realtime::emit(
-        &mut tx,
-        unaffected_org,
-        "org",
-        unaffected_org,
-        "test.unaffected",
-        json!({"preserve":"another organization's public event"}),
-    )
-    .await
-    .unwrap();
-    let unrelated_resource = Uuid::new_v4();
-    let unrelated = crate::realtime::emit(
-        &mut tx,
-        f.org_id,
-        "channel",
-        unrelated_resource,
-        "test.unrelated",
-        json!({"preserve":"another stream"}),
-    )
-    .await
-    .unwrap();
-    let mut affected = Vec::new();
-    let mut deleted_ids = Vec::new();
-    for org in [f.org_id, foreign_affected] {
-        let mut last_private = 0;
-        // Include public events between disclosures: pruning only private rows
-        // would create holes and make otherwise-current subscriptions gap-loop.
-        for kind in [
-            "test.public_before",
-            "session.read",
-            "test.public_between",
-            "session.read",
-        ] {
-            let event = crate::realtime::emit(
-                &mut tx,
-                org,
-                "org",
-                org,
-                kind,
-                json!({"session_id":session,"user_id":f.actor.user_id,"position":"1"}),
-            )
-            .await
-            .unwrap();
-            deleted_ids.push(serde_json::from_value::<Uuid>(event["id"].clone()).unwrap());
-            if kind == "session.read" {
-                last_private = event["position"].as_str().unwrap().parse::<i64>().unwrap();
-            }
-        }
-        let later = crate::realtime::emit(
-            &mut tx,
-            org,
-            "org",
-            org,
-            "test.public_after",
-            json!({"preserve":"public suffix"}),
-        )
-        .await
-        .unwrap();
-        affected.push((org, last_private, later));
-    }
-    // Both published and pending outbox rows must disappear with the prefix.
-    sqlx::query("UPDATE realtime_outbox SET published_at=now() WHERE event_id=$1")
-        .bind(deleted_ids[1])
-        .execute(&mut *tx)
-        .await
-        .unwrap();
-    tx.commit().await.unwrap();
-
-    let mut migration = f.pool.begin().await.unwrap();
-    sqlx::raw_sql(include_str!("../migrations/0007_private_read_privacy.sql"))
-        .execute(&mut *migration)
-        .await
-        .unwrap();
-    migration.commit().await.unwrap();
-    let private_events: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM realtime_events WHERE stream='org' AND kind='session.read'",
-    )
-    .fetch_one(&f.pool)
-    .await
-    .unwrap();
-    assert_eq!(
-        private_events, 0,
-        "cleanup must cover every affected organization"
-    );
-    let deleted_outbox: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM realtime_outbox WHERE event_id=ANY($1)")
-            .bind(&deleted_ids)
-            .fetch_one(&f.pool)
-            .await
-            .unwrap();
-    assert_eq!(deleted_outbox, 0);
-    for event in [&unaffected, &unrelated, &affected[0].2, &affected[1].2] {
-        let preserved: Value = sqlx::query_scalar("SELECT data FROM realtime_events WHERE id=$1")
-            .bind(serde_json::from_value::<Uuid>(event["id"].clone()).unwrap())
-            .fetch_one(&f.pool)
-            .await
-            .unwrap();
-        assert_eq!(preserved, event["data"]);
-        let outbox: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM realtime_outbox WHERE event_id=$1")
-                .bind(serde_json::from_value::<Uuid>(event["id"].clone()).unwrap())
-                .fetch_one(&f.pool)
-                .await
-                .unwrap();
-        assert_eq!(outbox, 1);
-    }
-    for (org, last_private, later) in &affected {
-        let (head, floor): (i64, i64) = sqlx::query_as(
-            "SELECT position,replay_floor FROM realtime_heads WHERE org_id=$1 AND stream='org' AND resource_id=$1",
-        )
-        .bind(org)
-        .fetch_one(&f.pool)
-        .await
-        .unwrap();
-        assert_eq!(head.to_string(), later["position"].as_str().unwrap());
-        assert_eq!(floor, last_private + 1);
-        let mut replay_tx = f.runtime.begin().await.unwrap();
-        sqlx::query(
-            "SELECT set_config('starkbot.org_id',$1,true),set_config('starkbot.user_id',$2,true)",
-        )
-        .bind(org.to_string())
-        .bind(viewer.user_id.to_string())
-        .execute(&mut *replay_tx)
-        .await
-        .unwrap();
-        let stale = crate::realtime::read_events(&mut replay_tx, *org, "org", *org, 0, 100)
-            .await
-            .unwrap();
-        assert!(stale.resync_required);
-        assert!(stale.events.is_empty());
-        assert_eq!(stale.replay_floor, floor);
-        let suffix =
-            crate::realtime::read_events(&mut replay_tx, *org, "org", *org, *last_private, 100)
-                .await
-                .unwrap();
-        assert!(!suffix.resync_required);
-        assert_eq!(suffix.events.len(), 1);
-        for field in ["id", "position", "kind", "data"] {
-            assert_eq!(suffix.events[0][field], later[field]);
-        }
-        replay_tx.commit().await.unwrap();
-    }
-    let session_after: Value = sqlx::query_scalar("SELECT to_jsonb(s) FROM sessions s WHERE id=$1")
-        .bind(session)
-        .fetch_one(&f.pool)
-        .await
-        .unwrap();
-    assert_eq!(session_after, session_before);
-    let session_events_after: Vec<Value> = sqlx::query_scalar(
-        "SELECT to_jsonb(e) FROM realtime_events e WHERE org_id=$1 AND stream='session' AND resource_id=$2 ORDER BY position",
-    )
-    .bind(f.org_id)
-    .bind(session)
-    .fetch_all(&f.pool)
-    .await
-    .unwrap();
-    assert_eq!(session_events_after, session_events_before);
-    let journal_after: Vec<Value> =
-        sqlx::query_scalar("SELECT message FROM messages WHERE session_id=$1 ORDER BY id")
-            .bind(session)
-            .fetch_all(&f.pool)
-            .await
-            .unwrap();
-    assert_eq!(journal_after, vec![journal]);
-    let (_, own) = f.request("GET", &read_path, Some(&f.read_key), None).await;
-    assert_eq!(own, marked);
-    assert_eq!(own["unread"], "0");
-    let (_, other) = f.request("GET", &read_path, Some(&viewer.key), None).await;
-    assert_eq!(other["position"], "0");
-
-    // The actual subscription protocol tells a stale viewer to resnapshot and
-    // supports resubscribing at its supplied head without repeating the gap.
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let router = f.router.clone();
-    let _server = CursorServer(tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
-    }));
-    let mut request = format!("ws://{address}/api/v2/orgs/{}/realtime", f.org_id)
-        .into_client_request()
-        .unwrap();
-    request.headers_mut().insert(
-        "authorization",
-        format!("Bearer {}", viewer.key).parse().unwrap(),
-    );
-    let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
-    assert_eq!(cursor_frame(&mut socket).await["type"], "hello");
-    socket
-        .send(Message::Text(
-            json!({"type":"subscribe","stream":"org","resource_id":f.org_id,"after":"0"})
-                .to_string()
-                .into(),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(cursor_frame(&mut socket).await["type"], "subscribed");
-    let resync = cursor_frame(&mut socket).await;
-    assert_eq!(resync["type"], "resync_required", "{resync}");
-    assert_eq!(resync["position"], affected[0].2["position"]);
-    assert_eq!(resync["replay_floor"], (affected[0].1 + 1).to_string());
-    let snapshot_path = resync["snapshot_url"].as_str().unwrap();
-    let (status, snapshot) = f
-        .request("GET", snapshot_path, Some(&viewer.key), None)
-        .await;
-    assert_eq!(status, StatusCode::OK, "{snapshot}");
-    assert!(snapshot["channels"].is_array());
-    socket
-        .send(Message::Text(
-            json!({"type":"subscribe","stream":"org","resource_id":f.org_id,"after":resync["position"]})
-                .to_string()
-                .into(),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(cursor_frame(&mut socket).await["type"], "subscribed");
-    let created = f
-        .command(
-            "channel.create",
-            f.org_id,
-            json!({"name":"After privacy resnapshot"}),
-        )
-        .await;
-    let resumed = cursor_frame(&mut socket).await;
-    assert_eq!(resumed["type"], "event", "{resumed}");
-    assert_eq!(resumed["event"]["kind"], "org.channel_created");
-    assert_eq!(
-        resumed["event"]["data"]["channel"]["id"],
-        created["channel"]["id"]
-    );
     drop(socket);
     f.cleanup().await;
 }

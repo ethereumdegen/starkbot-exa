@@ -358,7 +358,7 @@ async fn logout(State(state): State<AppState>, identity: Identity) -> ApiResult<
     );
     Ok(response)
 }
-/// Current Google-linked account and only its active memberships. Bound keys see only their bound organization.
+/// Current global Google-linked account and active projects. Bound keys see only their authorized project.
 #[utoipa::path(get,path="/api/v2/me",responses((status=200,body=Value),(status=401,description="Session cookie or bound bearer key required")),tag="Identity")]
 async fn me(
     State(state): State<AppState>,
@@ -371,17 +371,11 @@ async fn me(
     .bind(identity.user_id)
     .fetch_one(state.pool()?)
     .await?;
-    let organizations = crate::orgs::list_for_identity(&state, &identity).await?;
-    let mut value = json!({"user":{"id":user.try_get::<Uuid,_>("id")?,"email":user.try_get::<String,_>("email")?,"display_name":user.try_get::<String,_>("display_name")?,"picture":user.try_get::<Option<String>,_>("picture")?},"organizations":organizations});
+    let projects = crate::projects::list_for_identity(&state, &identity).await?;
+    let mut value = json!({"user":{"id":user.try_get::<Uuid,_>("id")?,"email":user.try_get::<String,_>("email")?,"display_name":user.try_get::<String,_>("display_name")?,"picture":user.try_get::<Option<String>,_>("picture")?},"projects":projects,"csrf_token":null});
     if identity.credential_kind == "session" {
         let token = read_cookie(&headers, "starkbot_session").ok_or_else(ApiError::unauthorized)?;
         value["csrf_token"] = json!(auth::csrf_token(&token));
-    } else {
-        let row = sqlx::query("SELECT org_id FROM starkbot_identity_refresh($1,'api_key')")
-            .bind(identity.credential_id)
-            .fetch_one(state.pool()?)
-            .await?;
-        value["org_id"] = json!(row.try_get::<Uuid, _>("org_id")?);
     }
     Ok(Json(value))
 }
@@ -405,7 +399,7 @@ async fn device_start(State(state): State<AppState>) -> ApiResult<Json<Value>> {
 struct DevicePoll {
     device_code: String,
 }
-#[utoipa::path(post,path="/api/v2/device/poll",request_body=Value,responses((status=200,description="pending, or one-use approved key and org_id",body=Value),(status=429,description="Poll interval exceeded")),tag="Identity")]
+#[utoipa::path(post,path="/api/v2/device/poll",request_body=Value,responses((status=200,description="pending, or one-use approved key and project_id",body=Value),(status=429,description="Poll interval exceeded")),tag="Identity")]
 async fn device_poll(
     State(state): State<AppState>,
     Json(input): Json<DevicePoll>,
@@ -433,39 +427,39 @@ async fn device_poll(
         tx.commit().await?;
         return Ok(Json(json!({"status":"pending"})));
     };
-    let org: Uuid = row.try_get("org_id")?;
-    sqlx::query(
-        "SELECT set_config('starkbot.org_id',$1,true),set_config('starkbot.user_id',$2,true)",
-    )
-    .bind(org.to_string())
-    .bind(user.to_string())
-    .execute(&mut *tx)
-    .await?;
-    let membership=sqlx::query("SELECT m.id,m.version,m.role FROM memberships m JOIN users u ON u.id=m.user_id WHERE m.org_id=$1 AND m.user_id=$2 AND m.status='active' AND u.disabled_at IS NULL FOR SHARE OF m,u").bind(org).bind(user).fetch_optional(&mut *tx).await?.ok_or_else(ApiError::forbidden)?;
+    let project: Uuid = row.try_get("project_id")?;
+    sqlx::query("SELECT set_config('app.project_id',$1,true),set_config('app.user_id',$2,true)")
+        .bind(project.to_string())
+        .bind(user.to_string())
+        .execute(&mut *tx)
+        .await?;
+    let membership=sqlx::query("SELECT m.id,m.version,m.role FROM project_memberships m JOIN users u ON u.id=m.user_id WHERE m.project_id=$1 AND m.user_id=$2 AND m.status='active' AND u.disabled_at IS NULL FOR SHARE OF m,u").bind(project).bind(user).fetch_optional(&mut *tx).await?.ok_or_else(ApiError::forbidden)?;
     if membership.try_get::<i64, _>("version")? != row.try_get::<i64, _>("membership_version")? {
         return Err(ApiError::forbidden());
     }
     let scope: String = row.try_get("scope")?;
-    crate::orgs::check_key_scope(&membership.try_get::<String, _>("role")?, &scope)?;
+    crate::projects::check_key_scope(&membership.try_get::<String, _>("role")?, &scope)?;
     let key = new_key();
     let key_id = Uuid::new_v4();
-    sqlx::query("INSERT INTO api_keys(id,name,key_hash,scope,org_id,user_id,membership_id,membership_version,expires_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,now()+interval '90 days')").bind(key_id).bind(row.try_get::<String,_>("name")?).bind(auth::key_hash(&key)).bind(&scope).bind(org).bind(user).bind(membership.try_get::<Uuid,_>("id")?).bind(membership.try_get::<i64,_>("version")?).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO api_keys(id,name,key_hash,scope,project_id,user_id,membership_id,membership_version,expires_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,now()+interval '90 days')").bind(key_id).bind(row.try_get::<String,_>("name")?).bind(auth::key_hash(&key)).bind(&scope).bind(project).bind(user).bind(membership.try_get::<Uuid,_>("id")?).bind(membership.try_get::<i64,_>("version")?).execute(&mut *tx).await?;
     sqlx::query("UPDATE device_authorizations SET consumed_at=now(),key_id=$2 WHERE id=$1")
         .bind(id)
         .bind(key_id)
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
-    Ok(Json(json!({"status":"approved","key":key,"org_id":org})))
+    Ok(Json(
+        json!({"status":"approved","key":key,"project_id":project}),
+    ))
 }
 #[derive(Deserialize)]
 struct DeviceApprove {
     user_code: String,
-    org_id: Uuid,
+    project_id: Uuid,
     name: Option<String>,
     scope: Option<String>,
 }
-/// Browser session and CSRF required. Approves a real organization-bound key for the requesting device.
+/// Browser session and CSRF required. Approves a project-bound key for the requesting device.
 #[utoipa::path(post,path="/api/v2/device/approve",request_body=Value,responses((status=200,body=Value),(status=403,description="Role or CSRF denied")),tag="Identity")]
 async fn device_approve(
     State(state): State<AppState>,
@@ -474,18 +468,18 @@ async fn device_approve(
 ) -> ApiResult<Json<Value>> {
     identity.browser()?;
     let mut tx = identity.transaction(&state).await?;
-    sqlx::query("SELECT set_config('starkbot.org_id',$1,true)")
-        .bind(input.org_id.to_string())
+    sqlx::query("SELECT set_config('app.project_id',$1,true)")
+        .bind(input.project_id.to_string())
         .execute(&mut *tx)
         .await?;
-    let membership=sqlx::query("SELECT id,version,role FROM memberships WHERE org_id=$1 AND user_id=$2 AND status='active' FOR SHARE").bind(input.org_id).bind(identity.user_id).fetch_optional(&mut *tx).await?.ok_or_else(ApiError::forbidden)?;
+    let membership=sqlx::query("SELECT id,version,role FROM project_memberships WHERE project_id=$1 AND user_id=$2 AND status='active' FOR SHARE").bind(input.project_id).bind(identity.user_id).fetch_optional(&mut *tx).await?.ok_or_else(ApiError::forbidden)?;
     let scope = input.scope.unwrap_or_else(|| "control".into());
-    crate::orgs::check_key_scope(&membership.try_get::<String, _>("role")?, &scope)?;
+    crate::projects::check_key_scope(&membership.try_get::<String, _>("role")?, &scope)?;
     let name = input.name.unwrap_or_else(|| "Native device".into());
     if name.trim().is_empty() || name.len() > 100 || input.user_code.len() > 64 {
         return Err(ApiError::bad("invalid device approval"));
     }
-    let result=sqlx::query("UPDATE device_authorizations SET approved_by=$2,org_id=$3,membership_version=$4,scope=$5,name=$6 WHERE user_code_hash=$1 AND approved_by IS NULL AND expires_at>now() AND consumed_at IS NULL").bind(auth::key_hash(&input.user_code.trim().to_uppercase())).bind(identity.user_id).bind(input.org_id).bind(membership.try_get::<i64,_>("version")?).bind(scope).bind(name).execute(&mut *tx).await?;
+    let result=sqlx::query("UPDATE device_authorizations SET approved_by=$2,project_id=$3,membership_version=$4,scope=$5,name=$6 WHERE user_code_hash=$1 AND approved_by IS NULL AND expires_at>now() AND consumed_at IS NULL").bind(auth::key_hash(&input.user_code.trim().to_uppercase())).bind(identity.user_id).bind(input.project_id).bind(membership.try_get::<i64,_>("version")?).bind(scope).bind(name).execute(&mut *tx).await?;
     if result.rows_affected() != 1 {
         return Err(ApiError::bad(
             "device authorization expired or already approved",
@@ -742,18 +736,19 @@ mzmR3Z6YgSkQOorLRivdtg==
     }
     #[test]
     fn key_scope_is_intersected_with_membership_role() {
-        for role in ["owner", "admin", "member", "viewer"] {
-            assert!(crate::orgs::check_key_scope(role, "read").is_ok());
+        for role in ["admin", "member", "viewer"] {
+            assert!(crate::projects::check_key_scope(role, "read").is_ok());
             assert_eq!(
-                crate::orgs::check_key_scope(role, "control").is_ok(),
+                crate::projects::check_key_scope(role, "control").is_ok(),
                 role != "viewer"
             );
             assert_eq!(
-                crate::orgs::check_key_scope(role, "admin").is_ok(),
-                matches!(role, "owner" | "admin")
+                crate::projects::check_key_scope(role, "admin").is_ok(),
+                role == "admin"
             );
-            assert!(crate::orgs::check_key_scope(role, "owner").is_err());
+            assert!(crate::projects::check_key_scope(role, "owner").is_err());
         }
+        assert!(crate::projects::check_key_scope("owner", "read").is_err());
     }
     #[test]
     fn browser_csrf_is_bound_to_the_session_secret() {

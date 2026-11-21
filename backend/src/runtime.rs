@@ -74,9 +74,9 @@ impl RunRuntime {
     async fn binding(&self) -> Result<ToolContext> {
         let mut tx = self.fence.transaction().await?;
         let workspace_id =
-            sqlx::query_scalar("SELECT workspace_id FROM sessions WHERE id=$1 AND org_id=$2")
+            sqlx::query_scalar("SELECT workspace_id FROM sessions WHERE id=$1 AND project_id=$2")
                 .bind(self.session.id)
-                .bind(self.session.org_id)
+                .bind(self.session.project_id)
                 .fetch_one(&mut *tx)
                 .await?;
         Ok(ToolContext {
@@ -270,7 +270,7 @@ impl Runtime for RunRuntime {
         for row in rows {
             let authorized = store::actor_authorized(
                 &mut tx,
-                self.session.org_id,
+                self.session.project_id,
                 row.try_get("user_id")?,
                 row.try_get("membership_id")?,
                 row.try_get("membership_version")?,
@@ -397,17 +397,17 @@ impl Runtime for RunRuntime {
         }
         if self.state.executor.is_none() {
             tx.commit().await?;
-            return self.pause(call, "Remote coding tools require an active organization Buildr connection. Connect Buildr in organization settings, then start a new run; this run has no remote funding and no host command was executed.", false).await;
+            return self.pause(call, "Remote coding tools require an active project Buildr connection. Connect Buildr in project settings, then start a new run; this run has no remote funding and no host command was executed.", false).await;
         }
         if !recovering {
-            crate::integrations::execution_allowed(&mut tx, self.session.org_id)
+            crate::integrations::execution_allowed(&mut tx, self.session.project_id)
                 .await
                 .map_err(|e| anyhow::anyhow!("{}", e.2))?;
         }
-        let org_policy = crate::integrations::policy_in_tx(&mut tx, self.session.org_id)
+        let project_policy = crate::integrations::policy_in_tx(&mut tx, self.session.project_id)
             .await
             .map_err(|e| anyhow::anyhow!("{}", e.2))?;
-        let policy = store::intersect_policy(&self.session.policy, &org_policy);
+        let policy = store::intersect_policy(&self.session.policy, &project_policy);
         if !policy.allows(&permission) && !recovering {
             let binding = store::approval_binding(&mut tx, self.fence.run_id, &context).await?;
             let approval_digest = store::digest(&json!({"call":call,"binding":binding}))?;
@@ -422,7 +422,7 @@ impl Runtime for RunRuntime {
                 let expires: chrono::DateTime<chrono::Utc> = row.try_get("expires_at")?;
                 let approver = store::actor_authorized(
                     &mut tx,
-                    self.session.org_id,
+                    self.session.project_id,
                     row.try_get("resolved_by")?,
                     row.try_get("approver_membership_id")?,
                     row.try_get("approver_membership_version")?,
@@ -593,7 +593,7 @@ impl RemoteEvents for ToolSink<'_> {
             if !store::run_authorized(&mut tx, self.runtime.fence.run_id).await? {
                 bail!("initiating authority or connection revoked before remote effect");
             }
-            crate::integrations::execution_allowed(&mut tx, self.runtime.session.org_id)
+            crate::integrations::execution_allowed(&mut tx, self.runtime.session.project_id)
                 .await
                 .map_err(|e| anyhow::anyhow!("{}", e.2))?;
             let call: Value = sqlx::query_scalar(
@@ -605,9 +605,10 @@ impl RemoteEvents for ToolSink<'_> {
             .await?;
             let call: ToolCall = serde_json::from_value(call)?;
             let permission = ToolExecutor::permission(&call)?;
-            let allowed = crate::integrations::policy_in_tx(&mut tx, self.runtime.session.org_id)
-                .await
-                .map_err(|e| anyhow::anyhow!("{}", e.2))?;
+            let allowed =
+                crate::integrations::policy_in_tx(&mut tx, self.runtime.session.project_id)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("{}", e.2))?;
             if !store::intersect_policy(&self.runtime.session.policy, &allowed).allows(&permission)
             {
                 let approval = sqlx::query(
@@ -618,7 +619,7 @@ impl RemoteEvents for ToolSink<'_> {
                 .fetch_optional(&mut *tx)
                 .await?;
                 let Some(approval) = approval else {
-                    bail!("organization policy changed; exact-action approval is now required");
+                    bail!("project policy changed; exact-action approval is now required");
                 };
                 let workspace_id =
                     sqlx::query_scalar("SELECT workspace_id FROM sessions WHERE id=$1")

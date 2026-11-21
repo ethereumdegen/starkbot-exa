@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       live:
-        description: Authorize 35 real paid model attempts in an isolated organization and dedicated workspaces (never provisioning)
+        description: Authorize 35 real paid model attempts in an isolated project and dedicated workspaces (never provisioning)
         type: boolean
         default: false
         required: true
@@ -89,9 +89,8 @@ jobs:
     env:
       STARKBOT_URL: ${{ secrets.STARKBOT_URL }}
       STARKBOT_API_KEY: ${{ secrets.STARKBOT_API_KEY }}
-      STARKBOT_ORG_ID: ${{ vars.STARKBOT_ORG_ID }}
-      STARKBOT_EVAL_PROJECT_ID: ${{ vars.STARKBOT_EVAL_PROJECT_ID }}
-      STARKBOT_EVAL_ISOLATED_ORG: ${{ vars.STARKBOT_EVAL_ISOLATED_ORG }}
+      STARKBOT_PROJECT_ID: ${{ vars.STARKBOT_PROJECT_ID }}
+      STARKBOT_EVAL_ISOLATED_PROJECT: ${{ vars.STARKBOT_EVAL_ISOLATED_PROJECT }}
       BUILDR_API_KEY: ${{ secrets.BUILDR_API_KEY }}
       OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}

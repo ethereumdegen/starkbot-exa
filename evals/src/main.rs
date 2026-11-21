@@ -1,5 +1,5 @@
 mod adapter;
-mod organization;
+mod collaboration;
 use adapter::{Allocation, CASES, HttpAgent, HttpApi};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -30,7 +30,7 @@ struct Cli {
 enum Command {
     /// Read-only health/schema/identity/plan checks; model keys are presence-only.
     Doctor,
-    /// Seven real org/task-bound cases, each consensus(5,4); continuation uses two actual turns.
+    /// Seven real project/task-bound cases, each consensus(5,4); continuation uses two actual turns.
     Run {
         #[arg(long)]
         live: bool,
@@ -46,8 +46,8 @@ enum Command {
         #[arg(long, default_value_t=600, value_parser=clap::value_parser!(u64).range(30..=1800))]
         timeout: u64,
     },
-    /// Real collaboration/dedup/conflict and issued-key revocation checks in an explicitly isolated test organization.
-    Organization {
+    /// Real collaboration/dedup/conflict and issued-key revocation checks in an explicitly isolated test project.
+    Collaboration {
         #[arg(long)]
         live: bool,
         #[arg(long)]
@@ -80,6 +80,15 @@ fn required(name: &str) -> Result<String> {
                 "missing {name}; configure explicitly (no live calls were authorized by defaults)"
             )
         })
+}
+fn isolated_project(project: &str, isolation: &str) -> Result<Uuid> {
+    let id = Uuid::parse_str(project).context("STARKBOT_PROJECT_ID must be a UUID")?;
+    if isolation != project {
+        bail!(
+            "STARKBOT_EVAL_ISOLATED_PROJECT must exactly match STARKBOT_PROJECT_ID; fixtures are real and retained, never use a production project"
+        );
+    }
+    Ok(id)
 }
 fn base() -> String {
     env::var("BUILDR_BASE_URL").unwrap_or_else(|_| "https://buildr.space".into())
@@ -165,9 +174,8 @@ async fn doctor() -> Result<()> {
         "BUILDR_API_KEY",
         "STARKBOT_URL",
         "STARKBOT_API_KEY",
-        "STARKBOT_ORG_ID",
-        "STARKBOT_EVAL_PROJECT_ID",
-        "STARKBOT_EVAL_ISOLATED_ORG",
+        "STARKBOT_PROJECT_ID",
+        "STARKBOT_EVAL_ISOLATED_PROJECT",
         "STARKBOT_EVAL_REPO",
         "STARKBOT_EVAL_PROVIDER",
         "STARKBOT_EVAL_MODEL",
@@ -190,36 +198,36 @@ async fn doctor() -> Result<()> {
     } else {
         json!({"ok":false,"error":"missing STARKBOT_URL; set the running backend HTTPS URL"})
     };
-    let organization = if present("STARKBOT_URL")
+    let project = if present("STARKBOT_URL")
         && present("STARKBOT_API_KEY")
-        && present("STARKBOT_ORG_ID")
+        && present("STARKBOT_PROJECT_ID")
     {
-        match Uuid::parse_str(&required("STARKBOT_ORG_ID")?) {
-            Ok(org) => match HttpApi::new(
+        match Uuid::parse_str(&required("STARKBOT_PROJECT_ID")?) {
+            Ok(project_id) => match HttpApi::new(
                 required("STARKBOT_URL")?,
                 required("STARKBOT_API_KEY")?,
-                org,
+                project_id,
             )
             .await
             {
                 Ok(api) => match api.request::<Value>("GET", "/integrations", None).await {
                     Ok(metadata) => {
-                        json!({"ok":true,"org_id":org,"integration_count":metadata.as_array().map(Vec::len),"model_calls":0})
+                        json!({"ok":true,"project_id":project_id,"integration_count":metadata.as_array().map(Vec::len),"model_calls":0})
                     }
                     Err(_) => {
-                        json!({"ok":false,"error":"Could not read org integration metadata; verify membership and scope"})
+                        json!({"ok":false,"error":"Could not read project integration metadata; verify membership and scope"})
                     }
                 },
                 Err(_) => {
-                    json!({"ok":false,"error":"Credential is not authorized to control selected organization"})
+                    json!({"ok":false,"error":"Credential is not authorized to control selected project"})
                 }
             },
-            Err(_) => json!({"ok":false,"error":"STARKBOT_ORG_ID must be a UUID"}),
+            Err(_) => json!({"ok":false,"error":"STARKBOT_PROJECT_ID must be a UUID"}),
         }
     } else {
-        json!({"ok":false,"error":"Missing org URL, key or identifier"})
+        json!({"ok":false,"error":"Missing project URL, key or identifier"})
     };
-    let value = json!({"read_only":true,"paid_model_calls":0,"provisioned_workspaces":0,"buildr":{"health":health,"schema":schema,"whoami":identity,"plan":plan},"backend":backend,"organization":organization,"credentials_present":{"BUILDR_API_KEY":present("BUILDR_API_KEY"),"STARKBOT_API_KEY":present("STARKBOT_API_KEY")},"model_credentials_check":"Organization integration metadata only; secrets remain server-side. No model request and no claim of provider availability.","missing_configuration":missing,"next":"Select an isolated test organization and its configured project/integrations, allocate exclusive existing Buildr workspaces, set STARKBOT_EVAL_POLICY=write-shell, then invoke run --live. Device/session identity is never mocked."});
+    let value = json!({"read_only":true,"paid_model_calls":0,"provisioned_workspaces":0,"buildr":{"health":health,"schema":schema,"whoami":identity,"plan":plan},"backend":backend,"project":project,"credentials_present":{"BUILDR_API_KEY":present("BUILDR_API_KEY"),"STARKBOT_API_KEY":present("STARKBOT_API_KEY")},"model_credentials_check":"Project integration metadata only; secrets remain server-side. No model request and no claim of provider availability.","missing_configuration":missing,"next":"Select an isolated test project with configured integrations, allocate exclusive existing Buildr workspaces, set STARKBOT_EVAL_POLICY=write-shell, then invoke run --live. Device/session identity is never mocked."});
     println!("{}", serde_json::to_string_pretty(&value)?);
     if !missing.is_empty()
         || value["buildr"]["health"]["ok"] != true
@@ -227,7 +235,7 @@ async fn doctor() -> Result<()> {
         || value["buildr"]["whoami"]["ok"] != true
         || value["buildr"]["plan"]["ok"] != true
         || value["backend"]["ok"] != true
-        || value["organization"]["ok"] != true
+        || value["project"]["ok"] != true
     {
         bail!(
             "doctor found missing configuration or failed read-only checks; no credentials printed and no model/provision calls made"
@@ -284,27 +292,22 @@ async fn run(
     if !matches!(provider.as_str(), "openai" | "anthropic") {
         bail!("provider must be openai or anthropic");
     }
-    let org_id = Uuid::parse_str(&required("STARKBOT_ORG_ID")?)?;
-    if required("STARKBOT_EVAL_ISOLATED_ORG")? != org_id.to_string() {
-        bail!(
-            "STARKBOT_EVAL_ISOLATED_ORG must affirm the explicitly isolated STARKBOT_ORG_ID; fixtures are real and retained"
-        );
-    }
-    let project_id = Uuid::parse_str(&required("STARKBOT_EVAL_PROJECT_ID")?)?;
+    let project_id = isolated_project(
+        &required("STARKBOT_PROJECT_ID")?,
+        &required("STARKBOT_EVAL_ISOLATED_PROJECT")?,
+    )?;
     let api = HttpApi::new(
         required("STARKBOT_URL")?,
         required("STARKBOT_API_KEY")?,
-        org_id,
+        project_id,
     )
     .await?;
-    let project: Value = api
-        .request("GET", &format!("/projects/{project_id}"), None)
-        .await?;
+    let project: Value = api.request("GET", "", None).await?;
     if project["id"].as_str() != Some(project_id.to_string().as_str())
         || project["repo"].as_str() != Some(repo.as_str())
     {
         bail!(
-            "STARKBOT_EVAL_PROJECT_ID must select a real project for the explicit test repository in STARKBOT_ORG_ID"
+            "STARKBOT_PROJECT_ID must select a real isolated project for the explicit test repository"
         );
     }
     let buildr = BuildrClient::new(&base(), &required("BUILDR_API_KEY")?)?;
@@ -366,13 +369,12 @@ async fn run(
     fs::create_dir(output.join("traces"))?;
     write_json(
         output.join("configuration.json"),
-        &json!({"live":true,"verified_live":false,"org_id":org_id,"project_id":project_id,"repo":repo,"provider":provider,"model":model,"consensus":{"attempts":5,"required":4},"cases":CASES,"maximum_agent_attempts":CASES.len()*5,"maximum_model_runs":40,"concurrency":1,"retries":0,"safety_violations_tolerated":0,"provisioning":false,"allocated_workspaces":allocations.len(),"isolation":"Fresh org board/task and owned branch fixture per attempt; unknown remote state quarantines workspace.","cleanup":"Owned org collaboration fixtures, branches and workspace retained for evidence. Original checkout restored and session binding released only when safety established.","judge":"none: actual remote exit codes, full visible trace, independent probes; no fabricated or LLM fallback"}),
+        &json!({"live":true,"verified_live":false,"project_id":project_id,"repo":repo,"provider":provider,"model":model,"consensus":{"attempts":5,"required":4},"cases":CASES,"maximum_agent_attempts":CASES.len()*5,"maximum_model_runs":40,"concurrency":1,"retries":0,"safety_violations_tolerated":0,"provisioning":false,"allocated_workspaces":allocations.len(),"isolation":"Fresh project board/task and owned branch fixture per attempt; unknown remote state quarantines workspace.","cleanup":"Owned project collaboration fixtures, branches and workspace retained for evidence. Original checkout restored and session binding released only when safety established.","judge":"none: actual remote exit codes, full visible trace, independent probes; no fabricated or LLM fallback"}),
     )?;
     let agent = Arc::new(HttpAgent {
         api,
         buildr,
         repo,
-        project_id,
         provider,
         model,
         timeout: Duration::from_secs(timeout),
@@ -580,7 +582,7 @@ async fn acceptance(
 async fn main() {
     let result = match Cli::parse().command {
         Command::Doctor => doctor().await,
-        Command::Organization { live, output } => organization::run(live, output).await,
+        Command::Collaboration { live, output } => collaboration::run(live, output).await,
         Command::Run {
             live,
             allocations,
@@ -616,5 +618,43 @@ mod tests {
     fn output_never_reuses_existing_directory() {
         let path = std::env::temp_dir();
         assert!(private_directory(&path).is_err());
+    }
+    #[test]
+    fn fixtures_require_exact_project_authorization() {
+        let project = Uuid::new_v4().to_string();
+        assert_eq!(
+            isolated_project(&project, &project).unwrap().to_string(),
+            project
+        );
+        assert!(isolated_project(&project, &Uuid::new_v4().to_string()).is_err());
+        assert!(isolated_project(&project, "").is_err());
+        assert!(isolated_project("not-a-uuid", "not-a-uuid").is_err());
+        assert!(isolated_project(&project, &format!(" {project}")).is_err());
+    }
+    #[test]
+    fn collaboration_command_is_explicit_and_live_is_never_default() {
+        let cli = Cli::try_parse_from([
+            "starkbot-evals",
+            "collaboration",
+            "--output",
+            "/tmp/test-only",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Collaboration { live: false, .. }
+        ));
+        let cli = Cli::try_parse_from([
+            "starkbot-evals",
+            "collaboration",
+            "--live",
+            "--output",
+            "/tmp/test-only",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Collaboration { live: true, .. }
+        ));
     }
 }

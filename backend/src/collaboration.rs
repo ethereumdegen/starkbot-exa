@@ -1,4 +1,4 @@
-//! Organization-shared chat and tasks. HTTP and WebSocket commands share one durable transaction.
+//! Project-shared chat and tasks. HTTP and WebSocket commands share one durable transaction.
 use crate::{
     AppState,
     auth::{ApiError, ApiResult, Principal},
@@ -19,7 +19,7 @@ use uuid::Uuid;
 type Tx<'a> = Transaction<'a, Postgres>;
 const RANK_STEP: i64 = 1_048_576;
 const MESSAGE_SELECT: &str = "SELECT to_jsonb(m) || jsonb_build_object('position',m.position::text,'author_name',u.display_name) AS data FROM chat_messages m JOIN users u ON u.id=m.author_id";
-const NOTE_SELECT: &str = "SELECT to_jsonb(n) || jsonb_build_object('rank',n.rank::text,'project_id',b.project_id) AS data FROM notes n JOIN boards b ON b.org_id=n.org_id AND b.id=n.board_id";
+const NOTE_SELECT: &str = "SELECT to_jsonb(n) || jsonb_build_object('rank',n.rank::text,'project_id',b.project_id) AS data FROM notes n JOIN boards b ON b.project_id=n.project_id AND b.id=n.board_id";
 
 #[derive(Debug, Clone, Deserialize, Serialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
@@ -29,14 +29,14 @@ pub struct Command {
     /// channel.create, chat.send/edit/delete/read, board.create/update, column.create/update/move/delete,
     /// note.create/update/move/archive/comment, or link.create.
     pub operation: String,
-    /// Organization for creates, channel for chat, board for columns and notes.
+    /// Project for creates, channel for chat, board for columns and notes.
     pub resource_id: Uuid,
     /// Operation-specific fields. Conditional writes require the corresponding expected revision.
     pub payload: Value,
 }
 #[derive(Deserialize)]
 struct ResourcePath {
-    org_id: Uuid,
+    project_id: Uuid,
     id: Uuid,
 }
 #[derive(Default, Deserialize, utoipa::IntoParams)]
@@ -53,13 +53,8 @@ struct Search {
     limit: Option<i64>,
 }
 #[derive(Default, Deserialize, utoipa::IntoParams)]
+#[serde(deny_unknown_fields)]
 struct DirectoryPage {
-    after: Option<Uuid>,
-    limit: Option<i64>,
-}
-#[derive(Deserialize, utoipa::IntoParams)]
-struct ProjectDirectoryPage {
-    project_id: Uuid,
     after: Option<Uuid>,
     limit: Option<i64>,
 }
@@ -88,23 +83,23 @@ pub struct CollaborationDoc;
 
 pub fn router() -> Router<AppState> {
     Router::new()
-        .route("/api/v2/orgs/{org_id}/commands", post(command))
-        .route("/api/v2/orgs/{org_id}/channels", get(channels))
-        .route("/api/v2/orgs/{org_id}/channels/{id}", get(channel))
+        .route("/api/v2/projects/{project_id}/commands", post(command))
+        .route("/api/v2/projects/{project_id}/channels", get(channels))
+        .route("/api/v2/projects/{project_id}/channels/{id}", get(channel))
         .route(
-            "/api/v2/orgs/{org_id}/channels/{id}/messages",
+            "/api/v2/projects/{project_id}/channels/{id}/messages",
             get(messages),
         )
-        .route("/api/v2/orgs/{org_id}/chat/search", get(search))
-        .route("/api/v2/orgs/{org_id}/boards", get(boards))
-        .route("/api/v2/orgs/{org_id}/boards/{id}", get(board))
-        .route("/api/v2/orgs/{org_id}/notes/{id}", get(note))
+        .route("/api/v2/projects/{project_id}/chat/search", get(search))
+        .route("/api/v2/projects/{project_id}/boards", get(boards))
+        .route("/api/v2/projects/{project_id}/boards/{id}", get(board))
+        .route("/api/v2/projects/{project_id}/notes/{id}", get(note))
         .route(
-            "/api/v2/orgs/{org_id}/notes/{id}/revisions",
+            "/api/v2/projects/{project_id}/notes/{id}/revisions",
             get(note_revisions),
         )
 }
-#[utoipa::path(post,path="/api/v2/orgs/{org_id}/commands",request_body=Command,responses((status=200,body=Value),(status=409,description="Version conflict includes error.current and error.draft; command retries return original receipt")),security(("bearer"=[])))]
+#[utoipa::path(post,path="/api/v2/projects/{project_id}/commands",request_body=Command,responses((status=200,body=Value),(status=409,description="Version conflict includes error.current and error.draft; command retries return original receipt")),security(("bearer"=[])))]
 async fn command(
     State(state): State<AppState>,
     principal: Principal,
@@ -115,29 +110,28 @@ async fn command(
 fn forbidden(message: &str) -> ApiError {
     ApiError::new(StatusCode::FORBIDDEN, "forbidden", message)
 }
-fn path_org(p: &Principal, path: &ResourcePath) -> ApiResult<()> {
-    if p.org_id != path.org_id {
+fn path_project(p: &Principal, path: &ResourcePath) -> ApiResult<()> {
+    if p.project_id != path.project_id {
         return Err(ApiError::not_found());
     }
     Ok(())
 }
-async fn exists(tx: &mut Tx<'_>, org: Uuid, kind: &str, id: Uuid) -> ApiResult<()> {
+async fn exists(tx: &mut Tx<'_>, project: Uuid, kind: &str, id: Uuid) -> ApiResult<()> {
     let table = match kind {
-        "org" => "organizations",
+        "project" => "projects",
         "channel" => "channels",
         "board" => "boards",
         "session" => "sessions",
         "note" => "notes",
-        "project" => "projects",
         _ => return Err(ApiError::bad("invalid resource stream")),
     };
-    let sql = if kind == "org" {
-        "SELECT EXISTS(SELECT 1 FROM organizations WHERE id=$1 AND id=$2)".to_string()
+    let sql = if kind == "project" {
+        "SELECT EXISTS(SELECT 1 FROM projects WHERE id=$1 AND id=$2)".to_string()
     } else {
-        format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE org_id=$1 AND id=$2)")
+        format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE project_id=$1 AND id=$2)")
     };
     if !sqlx::query_scalar::<_, bool>(&sql)
-        .bind(org)
+        .bind(project)
         .bind(id)
         .fetch_one(&mut **tx)
         .await?
@@ -153,23 +147,23 @@ pub async fn authorize_stream(
     id: Uuid,
 ) -> ApiResult<()> {
     let mut tx = principal.transaction(state).await?;
-    exists(&mut tx, principal.org_id, stream, id).await?;
+    exists(&mut tx, principal.project_id, stream, id).await?;
     tx.commit().await?;
     Ok(())
 }
-/// Domain writers and snapshot readers share a resource lock, never an organization row lock.
+/// Domain writers and snapshot readers share a resource lock, never a project row lock.
 /// Acquire authority locks first, then command receipt (if any), then resources in
 /// lexicographic (stream, UUID) order. Event-head locks are acquired only afterwards.
 pub async fn lock_resource(
     tx: &mut Tx<'_>,
-    org: Uuid,
+    project: Uuid,
     stream: &str,
     id: Uuid,
     exclusive: bool,
 ) -> ApiResult<()> {
     lock_key(
         tx,
-        &format!("starkbot:resource:{org}:{stream}:{id}"),
+        &format!("starkbot:resource:{project}:{stream}:{id}"),
         exclusive,
     )
     .await
@@ -190,11 +184,11 @@ async fn snapshot<'a>(
     id: Uuid,
 ) -> ApiResult<Tx<'a>> {
     let mut tx = p.transaction(state).await?;
-    lock_resource(&mut tx, p.org_id, stream, id, false).await?;
+    lock_resource(&mut tx, p.project_id, stream, id, false).await?;
     Ok(tx)
 }
-async fn head(tx: &mut Tx<'_>, org: Uuid, stream: &str, id: Uuid) -> ApiResult<String> {
-    realtime::head(tx, org, stream, id)
+async fn head(tx: &mut Tx<'_>, project: Uuid, stream: &str, id: Uuid) -> ApiResult<String> {
+    realtime::head(tx, project, stream, id)
         .await
         .map(|v| v.to_string())
         .map_err(|e| {
@@ -202,31 +196,33 @@ async fn head(tx: &mut Tx<'_>, org: Uuid, stream: &str, id: Uuid) -> ApiResult<S
             ApiError::unavailable("event store unavailable")
         })
 }
-async fn message_value(tx: &mut Tx<'_>, org: Uuid, id: Uuid) -> ApiResult<Value> {
-    sqlx::query_scalar(&format!("{MESSAGE_SELECT} WHERE m.org_id=$1 AND m.id=$2"))
-        .bind(org)
+async fn message_value(tx: &mut Tx<'_>, project: Uuid, id: Uuid) -> ApiResult<Value> {
+    sqlx::query_scalar(&format!(
+        "{MESSAGE_SELECT} WHERE m.project_id=$1 AND m.id=$2"
+    ))
+    .bind(project)
+    .bind(id)
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or_else(ApiError::not_found)
+}
+async fn note_value(tx: &mut Tx<'_>, project: Uuid, id: Uuid) -> ApiResult<Value> {
+    sqlx::query_scalar(&format!("{NOTE_SELECT} WHERE n.project_id=$1 AND n.id=$2"))
+        .bind(project)
         .bind(id)
         .fetch_optional(&mut **tx)
         .await?
         .ok_or_else(ApiError::not_found)
 }
-async fn note_value(tx: &mut Tx<'_>, org: Uuid, id: Uuid) -> ApiResult<Value> {
-    sqlx::query_scalar(&format!("{NOTE_SELECT} WHERE n.org_id=$1 AND n.id=$2"))
-        .bind(org)
-        .bind(id)
-        .fetch_optional(&mut **tx)
-        .await?
-        .ok_or_else(ApiError::not_found)
-}
-async fn column_value(tx: &mut Tx<'_>, org: Uuid, id: Uuid) -> ApiResult<Value> {
-    sqlx::query_scalar("SELECT to_jsonb(c)||jsonb_build_object('rank',c.rank::text) FROM board_columns c WHERE org_id=$1 AND id=$2")
-        .bind(org).bind(id).fetch_optional(&mut **tx).await?.ok_or_else(ApiError::not_found)
+async fn column_value(tx: &mut Tx<'_>, project: Uuid, id: Uuid) -> ApiResult<Value> {
+    sqlx::query_scalar("SELECT to_jsonb(c)||jsonb_build_object('rank',c.rank::text) FROM board_columns c WHERE project_id=$1 AND id=$2")
+        .bind(project).bind(id).fetch_optional(&mut **tx).await?.ok_or_else(ApiError::not_found)
 }
 async fn channel_value(tx: &mut Tx<'_>, p: &Principal, id: Uuid) -> ApiResult<Value> {
-    sqlx::query_scalar("SELECT to_jsonb(c)||jsonb_build_object('read_position',COALESCE(r.position,0)::text,'last_position',COALESCE((SELECT max(position) FROM chat_messages m WHERE m.org_id=c.org_id AND m.channel_id=c.id),0)::text,'unread_count',(SELECT count(*)::text FROM chat_messages m WHERE m.org_id=c.org_id AND m.channel_id=c.id AND m.position>COALESCE(r.position,0) AND m.deleted_at IS NULL AND m.author_id<>$2)) FROM channels c LEFT JOIN chat_read_positions r ON r.org_id=c.org_id AND r.channel_id=c.id AND r.user_id=$2 WHERE c.org_id=$1 AND c.id=$3")
-        .bind(p.org_id).bind(p.user_id).bind(id).fetch_optional(&mut **tx).await?.ok_or_else(ApiError::not_found)
+    sqlx::query_scalar("SELECT to_jsonb(c)||jsonb_build_object('read_position',COALESCE(r.position,0)::text,'last_position',COALESCE((SELECT max(position) FROM chat_messages m WHERE m.project_id=c.project_id AND m.channel_id=c.id),0)::text,'unread_count',(SELECT count(*)::text FROM chat_messages m WHERE m.project_id=c.project_id AND m.channel_id=c.id AND m.position>COALESCE(r.position,0) AND m.deleted_at IS NULL AND m.author_id<>$2)) FROM channels c LEFT JOIN chat_read_positions r ON r.project_id=c.project_id AND r.channel_id=c.id AND r.user_id=$2 WHERE c.project_id=$1 AND c.id=$3")
+        .bind(p.project_id).bind(p.user_id).bind(id).fetch_optional(&mut **tx).await?.ok_or_else(ApiError::not_found)
 }
-#[utoipa::path(get,path="/api/v2/orgs/{org_id}/channels",params(DirectoryPage),responses((status=200,body=Value)),security(("bearer"=[])))]
+#[utoipa::path(get,path="/api/v2/projects/{project_id}/channels",params(DirectoryPage),responses((status=200,body=Value)),security(("bearer"=[])))]
 async fn channels(
     State(state): State<AppState>,
     p: Principal,
@@ -236,8 +232,8 @@ async fn channels(
     // One SQL statement gives directory entries and unread counters one MVCC snapshot,
     // without freezing independent channel writers while loading a directory.
     let limit = page.limit.unwrap_or(50).clamp(1, 100);
-    let mut values:Vec<Value>=sqlx::query_scalar("SELECT to_jsonb(c)||jsonb_build_object('read_position',COALESCE(r.position,0)::text,'last_position',COALESCE((SELECT max(position) FROM chat_messages m WHERE m.org_id=c.org_id AND m.channel_id=c.id),0)::text,'unread_count',(SELECT count(*)::text FROM chat_messages m WHERE m.org_id=c.org_id AND m.channel_id=c.id AND m.position>COALESCE(r.position,0) AND m.deleted_at IS NULL AND m.author_id<>$2)) FROM channels c LEFT JOIN chat_read_positions r ON r.org_id=c.org_id AND r.channel_id=c.id AND r.user_id=$2 WHERE c.org_id=$1 AND ($3::uuid IS NULL OR (c.created_at,c.id)>(SELECT created_at,id FROM channels WHERE org_id=$1 AND id=$3)) ORDER BY c.created_at,c.id LIMIT $4")
-        .bind(p.org_id).bind(p.user_id).bind(page.after).bind(limit+1).fetch_all(&mut *tx).await?;
+    let mut values:Vec<Value>=sqlx::query_scalar("SELECT to_jsonb(c)||jsonb_build_object('read_position',COALESCE(r.position,0)::text,'last_position',COALESCE((SELECT max(position) FROM chat_messages m WHERE m.project_id=c.project_id AND m.channel_id=c.id),0)::text,'unread_count',(SELECT count(*)::text FROM chat_messages m WHERE m.project_id=c.project_id AND m.channel_id=c.id AND m.position>COALESCE(r.position,0) AND m.deleted_at IS NULL AND m.author_id<>$2)) FROM channels c LEFT JOIN chat_read_positions r ON r.project_id=c.project_id AND r.channel_id=c.id AND r.user_id=$2 WHERE c.project_id=$1 AND ($3::uuid IS NULL OR (c.created_at,c.id)>(SELECT created_at,id FROM channels WHERE project_id=$1 AND id=$3)) ORDER BY c.created_at,c.id LIMIT $4")
+        .bind(p.project_id).bind(p.user_id).bind(page.after).bind(limit+1).fetch_all(&mut *tx).await?;
     let has_more = values.len() > limit as usize;
     values.truncate(limit as usize);
     let next_after = if has_more {
@@ -265,25 +261,25 @@ fn page_values(page: &Page) -> ApiResult<(Option<i64>, i64)> {
     Ok((before, page.limit.unwrap_or(50).clamp(1, 100)))
 }
 async fn message_page(tx: &mut Tx<'_>, p: &Principal, id: Uuid, page: &Page) -> ApiResult<Value> {
-    exists(tx, p.org_id, "channel", id).await?;
+    exists(tx, p.project_id, "channel", id).await?;
     let (before, limit) = page_values(page)?;
-    let mut values: Vec<Value> = sqlx::query_scalar(&format!("{MESSAGE_SELECT} WHERE m.org_id=$1 AND m.channel_id=$2 AND ($3::bigint IS NULL OR m.position<$3) AND ($4::uuid IS NULL OR m.reply_to=$4 OR m.id=$4) ORDER BY m.position DESC LIMIT $5"))
-        .bind(p.org_id).bind(id).bind(before).bind(page.reply_to).bind(limit+1).fetch_all(&mut **tx).await?;
+    let mut values: Vec<Value> = sqlx::query_scalar(&format!("{MESSAGE_SELECT} WHERE m.project_id=$1 AND m.channel_id=$2 AND ($3::bigint IS NULL OR m.position<$3) AND ($4::uuid IS NULL OR m.reply_to=$4 OR m.id=$4) ORDER BY m.position DESC LIMIT $5"))
+        .bind(p.project_id).bind(id).bind(before).bind(page.reply_to).bind(limit+1).fetch_all(&mut **tx).await?;
     let has_more = values.len() > limit as usize;
     values.truncate(limit as usize);
     values.reverse();
     let next = values.first().and_then(|v| v.get("position")).cloned();
     Ok(
-        json!({"messages":values,"cursor":head(tx,p.org_id,"channel",id).await?,"has_more":has_more,"next_before":if has_more {next} else {None}}),
+        json!({"messages":values,"cursor":head(tx,p.project_id,"channel",id).await?,"has_more":has_more,"next_before":if has_more {next} else {None}}),
     )
 }
-#[utoipa::path(get,path="/api/v2/orgs/{org_id}/channels/{id}",responses((status=200,body=Value)),security(("bearer"=[])))]
+#[utoipa::path(get,path="/api/v2/projects/{project_id}/channels/{id}",responses((status=200,body=Value)),security(("bearer"=[])))]
 async fn channel(
     State(state): State<AppState>,
     p: Principal,
     Path(path): Path<ResourcePath>,
 ) -> ApiResult<Json<Value>> {
-    path_org(&p, &path)?;
+    path_project(&p, &path)?;
     let mut tx = snapshot(&state, &p, "channel", path.id).await?;
     let ch = channel_value(&mut tx, &p, path.id).await?;
     let mut value = message_page(&mut tx, &p, path.id, &Page::default()).await?;
@@ -291,20 +287,20 @@ async fn channel(
     tx.commit().await?;
     Ok(Json(value))
 }
-#[utoipa::path(get,path="/api/v2/orgs/{org_id}/channels/{id}/messages",params(Page),responses((status=200,body=Value)),security(("bearer"=[])))]
+#[utoipa::path(get,path="/api/v2/projects/{project_id}/channels/{id}/messages",params(Page),responses((status=200,body=Value)),security(("bearer"=[])))]
 async fn messages(
     State(state): State<AppState>,
     p: Principal,
     Path(path): Path<ResourcePath>,
     Query(page): Query<Page>,
 ) -> ApiResult<Json<Value>> {
-    path_org(&p, &path)?;
+    path_project(&p, &path)?;
     let mut tx = snapshot(&state, &p, "channel", path.id).await?;
     let value = message_page(&mut tx, &p, path.id, &page).await?;
     tx.commit().await?;
     Ok(Json(value))
 }
-#[utoipa::path(get,path="/api/v2/orgs/{org_id}/chat/search",params(Search),responses((status=200,body=Value)),security(("bearer"=[])))]
+#[utoipa::path(get,path="/api/v2/projects/{project_id}/chat/search",params(Search),responses((status=200,body=Value)),security(("bearer"=[])))]
 async fn search(
     State(state): State<AppState>,
     p: Principal,
@@ -323,24 +319,23 @@ async fn search(
         .transpose()?;
     let mut tx = p.transaction(&state).await?;
     if let Some(id) = query.channel_id {
-        exists(&mut tx, p.org_id, "channel", id).await?;
+        exists(&mut tx, p.project_id, "channel", id).await?;
     }
-    let values:Vec<Value>=sqlx::query_scalar(&format!("{MESSAGE_SELECT} WHERE m.org_id=$1 AND m.deleted_at IS NULL AND to_tsvector('simple',m.body) @@ plainto_tsquery('simple',$2) AND ($3::uuid IS NULL OR m.channel_id=$3) AND ($4::uuid IS NULL OR (m.created_at,m.id)<(SELECT created_at,id FROM chat_messages WHERE org_id=$1 AND id=$4)) ORDER BY m.created_at DESC,m.id DESC LIMIT $5"))
-        .bind(p.org_id).bind(query.q).bind(query.channel_id).bind(before).bind(query.limit.unwrap_or(50).clamp(1,100)).fetch_all(&mut *tx).await?;
+    let values:Vec<Value>=sqlx::query_scalar(&format!("{MESSAGE_SELECT} WHERE m.project_id=$1 AND m.deleted_at IS NULL AND to_tsvector('simple',m.body) @@ plainto_tsquery('simple',$2) AND ($3::uuid IS NULL OR m.channel_id=$3) AND ($4::uuid IS NULL OR (m.created_at,m.id)<(SELECT created_at,id FROM chat_messages WHERE project_id=$1 AND id=$4)) ORDER BY m.created_at DESC,m.id DESC LIMIT $5"))
+        .bind(p.project_id).bind(query.q).bind(query.channel_id).bind(before).bind(query.limit.unwrap_or(50).clamp(1,100)).fetch_all(&mut *tx).await?;
     tx.commit().await?;
     Ok(Json(json!(values)))
 }
-#[utoipa::path(get,path="/api/v2/orgs/{org_id}/boards",params(ProjectDirectoryPage),responses((status=200,body=Value)),security(("bearer"=[])))]
+#[utoipa::path(get,path="/api/v2/projects/{project_id}/boards",params(DirectoryPage),responses((status=200,body=Value)),security(("bearer"=[])))]
 async fn boards(
     State(state): State<AppState>,
     p: Principal,
-    Query(page): Query<ProjectDirectoryPage>,
+    Query(page): Query<DirectoryPage>,
 ) -> ApiResult<Json<Value>> {
     let mut tx = p.transaction(&state).await?;
-    exists(&mut tx, p.org_id, "project", page.project_id).await?;
     let limit = page.limit.unwrap_or(50).clamp(1, 100);
-    let mut values:Vec<Value>=sqlx::query_scalar("SELECT to_jsonb(b) FROM boards b WHERE org_id=$1 AND project_id=$2 AND ($3::uuid IS NULL OR (created_at,id)>(SELECT created_at,id FROM boards WHERE org_id=$1 AND project_id=$2 AND id=$3)) ORDER BY created_at,id LIMIT $4")
-        .bind(p.org_id).bind(page.project_id).bind(page.after).bind(limit+1).fetch_all(&mut *tx).await?;
+    let mut values:Vec<Value>=sqlx::query_scalar("SELECT to_jsonb(b) FROM boards b WHERE project_id=$1 AND ($2::uuid IS NULL OR (created_at,id)>(SELECT created_at,id FROM boards WHERE project_id=$1 AND id=$2)) ORDER BY created_at,id LIMIT $3")
+        .bind(p.project_id).bind(page.after).bind(limit+1).fetch_all(&mut *tx).await?;
     let has_more = values.len() > limit as usize;
     values.truncate(limit as usize);
     let next_after = if has_more {
@@ -353,28 +348,28 @@ async fn boards(
         json!({"boards":values,"has_more":has_more,"next_after":next_after}),
     ))
 }
-#[utoipa::path(get,path="/api/v2/orgs/{org_id}/boards/{id}",params(BoardPage),responses((status=200,body=Value)),security(("bearer"=[])))]
+#[utoipa::path(get,path="/api/v2/projects/{project_id}/boards/{id}",params(BoardPage),responses((status=200,body=Value)),security(("bearer"=[])))]
 async fn board(
     State(state): State<AppState>,
     p: Principal,
     Path(path): Path<ResourcePath>,
     Query(page): Query<BoardPage>,
 ) -> ApiResult<Json<Value>> {
-    path_org(&p, &path)?;
+    path_project(&p, &path)?;
     let mut tx = snapshot(&state, &p, "board", path.id).await?;
     let board: Value =
-        sqlx::query_scalar("SELECT to_jsonb(b) FROM boards b WHERE org_id=$1 AND id=$2")
-            .bind(p.org_id)
+        sqlx::query_scalar("SELECT to_jsonb(b) FROM boards b WHERE project_id=$1 AND id=$2")
+            .bind(p.project_id)
             .bind(path.id)
             .fetch_optional(&mut *tx)
             .await?
             .ok_or_else(ApiError::not_found)?;
-    let columns:Vec<Value>=sqlx::query_scalar("SELECT to_jsonb(c)||jsonb_build_object('rank',c.rank::text) FROM board_columns c WHERE org_id=$1 AND board_id=$2 ORDER BY rank,id").bind(p.org_id).bind(path.id).fetch_all(&mut *tx).await?;
+    let columns:Vec<Value>=sqlx::query_scalar("SELECT to_jsonb(c)||jsonb_build_object('rank',c.rank::text) FROM board_columns c WHERE project_id=$1 AND board_id=$2 ORDER BY rank,id").bind(p.project_id).bind(path.id).fetch_all(&mut *tx).await?;
     let limit = page.limit.unwrap_or(100).clamp(1, 200);
     // Cards carry only a short preview. Full Markdown/checklists are fetched on demand.
     // Immutable creation order prevents a concurrent rank change from skipping a later page.
-    let mut notes:Vec<Value>=sqlx::query_scalar("SELECT (to_jsonb(n)-'body'-'checklist')||jsonb_build_object('rank',n.rank::text,'body',left(n.body,160),'checklist','[]'::jsonb,'checklist_count',jsonb_array_length(n.checklist),'summary',true) FROM notes n WHERE n.org_id=$1 AND n.board_id=$2 AND ($3::uuid IS NULL OR (n.created_at,n.id)<(SELECT created_at,id FROM notes WHERE org_id=$1 AND board_id=$2 AND id=$3)) ORDER BY n.created_at DESC,n.id DESC LIMIT $4")
-        .bind(p.org_id).bind(path.id).bind(page.before).bind(limit+1).fetch_all(&mut *tx).await?;
+    let mut notes:Vec<Value>=sqlx::query_scalar("SELECT (to_jsonb(n)-'body'-'checklist')||jsonb_build_object('rank',n.rank::text,'body',left(n.body,160),'checklist','[]'::jsonb,'checklist_count',jsonb_array_length(n.checklist),'summary',true) FROM notes n WHERE n.project_id=$1 AND n.board_id=$2 AND ($3::uuid IS NULL OR (n.created_at,n.id)<(SELECT created_at,id FROM notes WHERE project_id=$1 AND board_id=$2 AND id=$3)) ORDER BY n.created_at DESC,n.id DESC LIMIT $4")
+        .bind(p.project_id).bind(path.id).bind(page.before).bind(limit+1).fetch_all(&mut *tx).await?;
     let has_more = notes.len() > limit as usize;
     notes.truncate(limit as usize);
     let next_before = if has_more {
@@ -382,49 +377,50 @@ async fn board(
     } else {
         None
     };
-    let cursor = head(&mut tx, p.org_id, "board", path.id).await?;
+    let cursor = head(&mut tx, p.project_id, "board", path.id).await?;
     tx.commit().await?;
     Ok(Json(
         json!({"board":board,"columns":columns,"notes":notes,"cursor":cursor,"has_more":has_more,"next_before":next_before}),
     ))
 }
-#[utoipa::path(get,path="/api/v2/orgs/{org_id}/notes/{id}",responses((status=200,body=Value)),security(("bearer"=[])))]
+#[utoipa::path(get,path="/api/v2/projects/{project_id}/notes/{id}",responses((status=200,body=Value)),security(("bearer"=[])))]
 async fn note(
     State(state): State<AppState>,
     p: Principal,
     Path(path): Path<ResourcePath>,
 ) -> ApiResult<Json<Value>> {
-    path_org(&p, &path)?;
+    path_project(&p, &path)?;
     let mut tx = p.transaction(&state).await?;
-    let board: Uuid = sqlx::query_scalar("SELECT board_id FROM notes WHERE org_id=$1 AND id=$2")
-        .bind(p.org_id)
-        .bind(path.id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(ApiError::not_found)?;
-    lock_resource(&mut tx, p.org_id, "board", board, false).await?;
-    let note = note_value(&mut tx, p.org_id, path.id).await?;
-    let comments:Vec<Value>=sqlx::query_scalar("SELECT to_jsonb(c)||jsonb_build_object('author_name',u.display_name) FROM note_comments c JOIN users u ON u.id=c.author_id WHERE c.org_id=$1 AND c.note_id=$2 ORDER BY c.created_at,c.id").bind(p.org_id).bind(path.id).fetch_all(&mut *tx).await?;
-    let linked_messages:Vec<Value>=sqlx::query_scalar(&format!("{MESSAGE_SELECT} JOIN chat_note_links l ON l.org_id=m.org_id AND l.chat_message_id=m.id WHERE l.org_id=$1 AND l.note_id=$2 ORDER BY m.created_at,m.id")).bind(p.org_id).bind(path.id).fetch_all(&mut *tx).await?;
-    let sessions:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('id',s.id,'title',s.title,'project_id',s.project_id,'created_at',s.created_at) FROM sessions s JOIN note_session_links l ON l.org_id=s.org_id AND l.session_id=s.id WHERE l.org_id=$1 AND l.note_id=$2 ORDER BY s.created_at,s.id").bind(p.org_id).bind(path.id).fetch_all(&mut *tx).await?;
+    let board: Uuid =
+        sqlx::query_scalar("SELECT board_id FROM notes WHERE project_id=$1 AND id=$2")
+            .bind(p.project_id)
+            .bind(path.id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(ApiError::not_found)?;
+    lock_resource(&mut tx, p.project_id, "board", board, false).await?;
+    let note = note_value(&mut tx, p.project_id, path.id).await?;
+    let comments:Vec<Value>=sqlx::query_scalar("SELECT to_jsonb(c)||jsonb_build_object('author_name',u.display_name) FROM note_comments c JOIN users u ON u.id=c.author_id WHERE c.project_id=$1 AND c.note_id=$2 ORDER BY c.created_at,c.id").bind(p.project_id).bind(path.id).fetch_all(&mut *tx).await?;
+    let linked_messages:Vec<Value>=sqlx::query_scalar(&format!("{MESSAGE_SELECT} JOIN chat_note_links l ON l.project_id=m.project_id AND l.chat_message_id=m.id WHERE l.project_id=$1 AND l.note_id=$2 ORDER BY m.created_at,m.id")).bind(p.project_id).bind(path.id).fetch_all(&mut *tx).await?;
+    let sessions:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('id',s.id,'title',s.title,'project_id',s.project_id,'created_at',s.created_at) FROM sessions s JOIN note_session_links l ON l.project_id=s.project_id AND l.session_id=s.id WHERE l.project_id=$1 AND l.note_id=$2 ORDER BY s.created_at,s.id").bind(p.project_id).bind(path.id).fetch_all(&mut *tx).await?;
     // This cursor covers note state, comments and link membership. Linked chat/session
     // bodies and display titles are reference enrichment governed by their own streams.
-    let cursor = head(&mut tx, p.org_id, "board", board).await?;
+    let cursor = head(&mut tx, p.project_id, "board", board).await?;
     tx.commit().await?;
     Ok(Json(
         json!({"note":note,"comments":comments,"links":{"messages":linked_messages,"sessions":sessions},"cursor":cursor}),
     ))
 }
-#[utoipa::path(get,path="/api/v2/orgs/{org_id}/notes/{id}/revisions",responses((status=200,body=Value)),security(("bearer"=[])))]
+#[utoipa::path(get,path="/api/v2/projects/{project_id}/notes/{id}/revisions",responses((status=200,body=Value)),security(("bearer"=[])))]
 async fn note_revisions(
     State(state): State<AppState>,
     p: Principal,
     Path(path): Path<ResourcePath>,
 ) -> ApiResult<Json<Value>> {
-    path_org(&p, &path)?;
+    path_project(&p, &path)?;
     let mut tx = p.transaction(&state).await?;
-    exists(&mut tx, p.org_id, "note", path.id).await?;
-    let values:Vec<Value>=sqlx::query_scalar("SELECT to_jsonb(r) FROM note_revisions r WHERE org_id=$1 AND note_id=$2 ORDER BY created_at DESC,version DESC,placement_version DESC LIMIT 100").bind(p.org_id).bind(path.id).fetch_all(&mut *tx).await?;
+    exists(&mut tx, p.project_id, "note", path.id).await?;
+    let values:Vec<Value>=sqlx::query_scalar("SELECT to_jsonb(r) FROM note_revisions r WHERE project_id=$1 AND note_id=$2 ORDER BY created_at DESC,version DESC,placement_version DESC LIMIT 100").bind(p.project_id).bind(path.id).fetch_all(&mut *tx).await?;
     tx.commit().await?;
     Ok(Json(json!(values)))
 }
@@ -486,8 +482,8 @@ fn board_id(note: &Value) -> ApiResult<Uuid> {
     uuid(note, "board_id")
 }
 async fn revision(tx: &mut Tx<'_>, p: &Principal, current: &Value) -> ApiResult<()> {
-    sqlx::query("INSERT INTO note_revisions(org_id,note_id,version,placement_version,snapshot,actor_id) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING")
-        .bind(p.org_id).bind(uuid(current,"id")?).bind(current["version"].as_i64()).bind(current["placement_version"].as_i64()).bind(current).bind(p.user_id).execute(&mut **tx).await?;
+    sqlx::query("INSERT INTO note_revisions(project_id,note_id,version,placement_version,snapshot,actor_id) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING")
+        .bind(p.project_id).bind(uuid(current,"id")?).bind(current["version"].as_i64()).bind(current["placement_version"].as_i64()).bind(current).bind(p.user_id).execute(&mut **tx).await?;
     Ok(())
 }
 async fn emit(
@@ -498,7 +494,7 @@ async fn emit(
     kind: &str,
     data: Value,
 ) -> ApiResult<Value> {
-    realtime::emit(tx, p.org_id, stream, id, kind, data)
+    realtime::emit(tx, p.project_id, stream, id, kind, data)
         .await
         .map_err(|e| {
             tracing::warn!(error=%e,"writing collaboration event");
@@ -528,9 +524,9 @@ async fn event_result(
     let activity = emit(
         tx,
         p,
-        "org",
-        p.org_id,
-        "org.activity",
+        "project",
+        p.project_id,
+        "project.activity",
         json!({"action":cmd.operation,"actor_id":p.user_id,"resource_id":resource,"data":result}),
     )
     .await?;
@@ -555,19 +551,19 @@ pub async fn execute(state: &AppState, principal: &Principal, cmd: Command) -> A
     // A dedicated key serializes identical IDs even if a malicious retry changes resource_id.
     lock_key(
         &mut tx,
-        &format!("starkbot:receipt:{}:{}:{}", p.org_id, p.user_id, cmd.id),
+        &format!("starkbot:receipt:{}:{}:{}", p.project_id, p.user_id, cmd.id),
         true,
     )
     .await?;
-    if let Some(row)=sqlx::query("SELECT request_digest,result FROM command_receipts WHERE org_id=$1 AND actor_id=$2 AND command_id=$3")
-        .bind(p.org_id).bind(p.user_id).bind(cmd.id).fetch_optional(&mut *tx).await? {
+    if let Some(row)=sqlx::query("SELECT request_digest,result FROM command_receipts WHERE project_id=$1 AND actor_id=$2 AND command_id=$3")
+        .bind(p.project_id).bind(p.user_id).bind(cmd.id).fetch_optional(&mut *tx).await? {
         if row.try_get::<String,_>("request_digest")?!=digest { return Err(ApiError::conflict("command ID was already used with a different request")); }
         let result=row.try_get("result")?;
         tx.commit().await?;
         return Ok(result);
     }
     let stream = match cmd.operation.as_str() {
-        "channel.create" | "board.create" => "org",
+        "channel.create" | "board.create" => "project",
         op if op.starts_with("chat.") => "channel",
         op if op.starts_with("board.")
             || op.starts_with("column.")
@@ -578,27 +574,32 @@ pub async fn execute(state: &AppState, principal: &Principal, cmd: Command) -> A
         }
         _ => return Err(ApiError::bad("unsupported collaboration operation")),
     };
-    lock_resource(&mut tx, p.org_id, stream, cmd.resource_id, true).await?;
+    lock_resource(&mut tx, p.project_id, stream, cmd.resource_id, true).await?;
     let result = apply(&mut tx, &p, &cmd).await?;
-    sqlx::query("INSERT INTO command_receipts(org_id,actor_id,command_id,request_digest,result) VALUES($1,$2,$3,$4,$5)")
-        .bind(p.org_id).bind(p.user_id).bind(cmd.id).bind(digest).bind(&result).execute(&mut *tx).await?;
-    sqlx::query("INSERT INTO collaboration_audit(id,org_id,actor_id,credential_id,action,resource_id,data) VALUES($1,$2,$3,$4,$5,$6,$7)")
-        .bind(Uuid::new_v4()).bind(p.org_id).bind(p.user_id).bind(p.credential_id).bind(&cmd.operation).bind(cmd.resource_id).bind(json!({"command_id":cmd.id})).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO command_receipts(project_id,actor_id,command_id,request_digest,result) VALUES($1,$2,$3,$4,$5)")
+        .bind(p.project_id).bind(p.user_id).bind(cmd.id).bind(digest).bind(&result).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO collaboration_audit(id,project_id,actor_id,credential_id,action,resource_id,data) VALUES($1,$2,$3,$4,$5,$6,$7)")
+        .bind(Uuid::new_v4()).bind(p.project_id).bind(p.user_id).bind(p.credential_id).bind(&cmd.operation).bind(cmd.resource_id).bind(json!({"command_id":cmd.id})).execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(result)
 }
 
 async fn apply(tx: &mut Tx<'_>, p: &Principal, cmd: &Command) -> ApiResult<Value> {
     let body = &cmd.payload;
+    if matches!(cmd.operation.as_str(), "channel.create" | "board.create")
+        && body.get("project_id").is_some()
+    {
+        return Err(ApiError::bad("project scope comes from the request path"));
+    }
     let resource = cmd.resource_id;
     match cmd.operation.as_str() {
         "channel.create" => {
-            exists(tx, p.org_id, "org", resource).await?;
+            exists(tx, p.project_id, "project", resource).await?;
             let name = text(body, "name", 100)?;
             let id = Uuid::new_v4();
-            sqlx::query("INSERT INTO channels(id,org_id,name,created_by) VALUES($1,$2,$3,$4)")
+            sqlx::query("INSERT INTO channels(id,project_id,name,created_by) VALUES($1,$2,$3,$4)")
                 .bind(id)
-                .bind(p.org_id)
+                .bind(p.project_id)
                 .bind(name)
                 .bind(p.user_id)
                 .execute(&mut **tx)
@@ -608,32 +609,32 @@ async fn apply(tx: &mut Tx<'_>, p: &Principal, cmd: &Command) -> ApiResult<Value
                 tx,
                 p,
                 cmd,
-                "org",
-                p.org_id,
-                "org.channel_created",
+                "project",
+                p.project_id,
+                "project.channel_created",
                 json!({"channel":value}),
             )
             .await
         }
         "chat.send" => {
-            exists(tx, p.org_id, "channel", resource).await?;
+            exists(tx, p.project_id, "channel", resource).await?;
             let message_body = text(body, "body", 32000)?;
             let reply = optional_uuid(body, "reply_to")?;
             if let Some(reply) = reply {
-                let target = message_value(tx, p.org_id, reply).await?;
+                let target = message_value(tx, p.project_id, reply).await?;
                 if uuid(&target, "channel_id")? != resource {
                     return Err(ApiError::not_found());
                 }
             }
             let id = Uuid::new_v4();
-            let position = realtime::head(tx, p.org_id, "channel", resource)
+            let position = realtime::head(tx, p.project_id, "channel", resource)
                 .await
                 .map_err(|_| ApiError::unavailable("event store unavailable"))?
                 .checked_add(1)
                 .ok_or_else(|| ApiError::conflict("channel position exhausted"))?;
-            sqlx::query("INSERT INTO chat_messages(id,org_id,channel_id,author_id,body,reply_to,position) VALUES($1,$2,$3,$4,$5,$6,$7)")
-                .bind(id).bind(p.org_id).bind(resource).bind(p.user_id).bind(message_body).bind(reply).bind(position).execute(&mut **tx).await?;
-            let value = message_value(tx, p.org_id, id).await?;
+            sqlx::query("INSERT INTO chat_messages(id,project_id,channel_id,author_id,body,reply_to,position) VALUES($1,$2,$3,$4,$5,$6,$7)")
+                .bind(id).bind(p.project_id).bind(resource).bind(p.user_id).bind(message_body).bind(reply).bind(position).execute(&mut **tx).await?;
+            let value = message_value(tx, p.project_id, id).await?;
             event_result(
                 tx,
                 p,
@@ -646,16 +647,16 @@ async fn apply(tx: &mut Tx<'_>, p: &Principal, cmd: &Command) -> ApiResult<Value
             .await
         }
         "chat.edit" | "chat.delete" => {
-            exists(tx, p.org_id, "channel", resource).await?;
+            exists(tx, p.project_id, "channel", resource).await?;
             let id = uuid(body, "message_id")?;
-            let current = message_value(tx, p.org_id, id).await?;
+            let current = message_value(tx, p.project_id, id).await?;
             if uuid(&current, "channel_id")? != resource {
                 return Err(ApiError::not_found());
             }
             let author = uuid(&current, "author_id")?;
-            if author != p.user_id && !matches!(p.role.as_str(), "owner" | "admin") {
+            if author != p.user_id && p.role != "admin" {
                 return Err(forbidden(
-                    "only the author or an organization administrator can edit this message",
+                    "only the author or a project administrator can edit this message",
                 ));
             }
             cas(&current, body, "version", "expected_version")?;
@@ -672,15 +673,15 @@ async fn apply(tx: &mut Tx<'_>, p: &Principal, cmd: &Command) -> ApiResult<Value
             } else {
                 text(body, "body", 32000)?
             };
-            sqlx::query("INSERT INTO chat_message_revisions(org_id,message_id,version,body,actor_id) SELECT org_id,id,version,body,$3 FROM chat_messages WHERE org_id=$1 AND id=$2")
-                .bind(p.org_id).bind(id).bind(p.user_id).execute(&mut **tx).await?;
-            sqlx::query("UPDATE chat_messages SET body=$3,version=version+1,edited_at=now(),deleted_at=CASE WHEN $4 THEN now() ELSE NULL END WHERE org_id=$1 AND id=$2")
-                .bind(p.org_id).bind(id).bind(new_body).bind(deleting).execute(&mut **tx).await?;
-            let value = message_value(tx, p.org_id, id).await?;
+            sqlx::query("INSERT INTO chat_message_revisions(project_id,message_id,version,body,actor_id) SELECT project_id,id,version,body,$3 FROM chat_messages WHERE project_id=$1 AND id=$2")
+                .bind(p.project_id).bind(id).bind(p.user_id).execute(&mut **tx).await?;
+            sqlx::query("UPDATE chat_messages SET body=$3,version=version+1,edited_at=now(),deleted_at=CASE WHEN $4 THEN now() ELSE NULL END WHERE project_id=$1 AND id=$2")
+                .bind(p.project_id).bind(id).bind(new_body).bind(deleting).execute(&mut **tx).await?;
+            let value = message_value(tx, p.project_id, id).await?;
             event_result(tx,p,cmd,"channel",resource,if deleting {"chat.message_deleted"} else {"chat.message_updated"},json!({"message":value,"moderated_by":if author!=p.user_id {Some(p.user_id)} else {None}})).await
         }
         "chat.read" => {
-            exists(tx, p.org_id, "channel", resource).await?;
+            exists(tx, p.project_id, "channel", resource).await?;
             let requested = match body.get("position") {
                 Some(Value::String(s)) => s.parse::<i64>().ok(),
                 Some(v) => v.as_i64(),
@@ -688,59 +689,44 @@ async fn apply(tx: &mut Tx<'_>, p: &Principal, cmd: &Command) -> ApiResult<Value
             }
             .filter(|v| *v >= 0)
             .ok_or_else(|| ApiError::bad("position must be a nonnegative decimal integer"))?;
-            let current_head = realtime::head(tx, p.org_id, "channel", resource)
+            let current_head = realtime::head(tx, p.project_id, "channel", resource)
                 .await
                 .map_err(|_| ApiError::unavailable("event store unavailable"))?;
             if requested > current_head {
                 return Err(ApiError::bad("read position exceeds channel head"));
             }
-            let position:i64=sqlx::query_scalar("INSERT INTO chat_read_positions(org_id,channel_id,user_id,position) VALUES($1,$2,$3,$4) ON CONFLICT(org_id,channel_id,user_id) DO UPDATE SET position=GREATEST(chat_read_positions.position,excluded.position),updated_at=now() RETURNING position")
-                .bind(p.org_id).bind(resource).bind(p.user_id).bind(requested).fetch_one(&mut **tx).await?;
+            let position:i64=sqlx::query_scalar("INSERT INTO chat_read_positions(project_id,channel_id,user_id,position) VALUES($1,$2,$3,$4) ON CONFLICT(project_id,channel_id,user_id) DO UPDATE SET position=GREATEST(chat_read_positions.position,excluded.position),updated_at=now() RETURNING position")
+                .bind(p.project_id).bind(resource).bind(p.user_id).bind(requested).fetch_one(&mut **tx).await?;
             let value =
                 json!({"channel_id":resource,"user_id":p.user_id,"position":position.to_string()});
-            // Marking a channel read must not advance that same channel's unread watermark.
-            let event = emit(
-                tx,
-                p,
-                "org",
-                p.org_id,
-                "chat.read",
-                json!({"read_position":value,"command_id":cmd.id,"actor_id":p.user_id}),
-            )
-            .await?;
-            Ok(
-                json!({"read_position":value,"command_id":cmd.id,"actor_id":p.user_id,"events":[event_reference(event)]}),
-            )
+            // Read cursors are actor-private state, never shared replay or unread activity.
+            Ok(json!({"read_position":value,"command_id":cmd.id,"actor_id":p.user_id,"events":[]}))
         }
         "board.create" => {
-            exists(tx, p.org_id, "org", resource).await?;
-            let project_id = uuid(body, "project_id")?;
-            exists(tx, p.org_id, "project", project_id).await?;
+            exists(tx, p.project_id, "project", resource).await?;
             let id = Uuid::new_v4();
-            sqlx::query(
-                "INSERT INTO boards(id,org_id,name,created_by,project_id) VALUES($1,$2,$3,$4,$5)",
-            )
-            .bind(id)
-            .bind(p.org_id)
-            .bind(text(body, "name", 100)?)
-            .bind(p.user_id)
-            .bind(project_id)
-            .execute(&mut **tx)
-            .await?;
+            sqlx::query("INSERT INTO boards(id,project_id,name,created_by) VALUES($1,$2,$3,$4)")
+                .bind(id)
+                .bind(p.project_id)
+                .bind(text(body, "name", 100)?)
+                .bind(p.user_id)
+                .execute(&mut **tx)
+                .await?;
             for (index, name) in ["Backlog", "Ready", "In Progress", "Review", "Done"]
                 .into_iter()
                 .enumerate()
             {
-                sqlx::query("INSERT INTO board_columns(id,org_id,board_id,name,rank) VALUES($1,$2,$3,$4,$5)")
-                    .bind(Uuid::new_v4()).bind(p.org_id).bind(id).bind(name).bind((index as i64+1)*RANK_STEP).execute(&mut **tx).await?;
+                sqlx::query("INSERT INTO board_columns(id,project_id,board_id,name,rank) VALUES($1,$2,$3,$4,$5)")
+                    .bind(Uuid::new_v4()).bind(p.project_id).bind(id).bind(name).bind((index as i64+1)*RANK_STEP).execute(&mut **tx).await?;
             }
-            let value: Value =
-                sqlx::query_scalar("SELECT to_jsonb(b) FROM boards b WHERE org_id=$1 AND id=$2")
-                    .bind(p.org_id)
-                    .bind(id)
-                    .fetch_one(&mut **tx)
-                    .await?;
-            let columns:Vec<Value>=sqlx::query_scalar("SELECT to_jsonb(c)||jsonb_build_object('rank',c.rank::text) FROM board_columns c WHERE org_id=$1 AND board_id=$2 ORDER BY rank,id").bind(p.org_id).bind(id).fetch_all(&mut **tx).await?;
+            let value: Value = sqlx::query_scalar(
+                "SELECT to_jsonb(b) FROM boards b WHERE project_id=$1 AND id=$2",
+            )
+            .bind(p.project_id)
+            .bind(id)
+            .fetch_one(&mut **tx)
+            .await?;
+            let columns:Vec<Value>=sqlx::query_scalar("SELECT to_jsonb(c)||jsonb_build_object('rank',c.rank::text) FROM board_columns c WHERE project_id=$1 AND board_id=$2 ORDER BY rank,id").bind(p.project_id).bind(id).fetch_all(&mut **tx).await?;
             event_result(
                 tx,
                 p,
@@ -753,16 +739,17 @@ async fn apply(tx: &mut Tx<'_>, p: &Principal, cmd: &Command) -> ApiResult<Value
             .await
         }
         "board.update" => {
-            exists(tx, p.org_id, "board", resource).await?;
-            let current: Value =
-                sqlx::query_scalar("SELECT to_jsonb(b) FROM boards b WHERE org_id=$1 AND id=$2")
-                    .bind(p.org_id)
-                    .bind(resource)
-                    .fetch_one(&mut **tx)
-                    .await?;
+            exists(tx, p.project_id, "board", resource).await?;
+            let current: Value = sqlx::query_scalar(
+                "SELECT to_jsonb(b) FROM boards b WHERE project_id=$1 AND id=$2",
+            )
+            .bind(p.project_id)
+            .bind(resource)
+            .fetch_one(&mut **tx)
+            .await?;
             cas(&current, body, "version", "expected_version")?;
-            let value:Value=sqlx::query_scalar("UPDATE boards b SET name=$3,version=version+1 WHERE org_id=$1 AND id=$2 RETURNING to_jsonb(b)")
-                .bind(p.org_id).bind(resource).bind(text(body,"name",100)?).fetch_one(&mut **tx).await?;
+            let value:Value=sqlx::query_scalar("UPDATE boards b SET name=$3,version=version+1 WHERE project_id=$1 AND id=$2 RETURNING to_jsonb(b)")
+                .bind(p.project_id).bind(resource).bind(text(body,"name",100)?).fetch_one(&mut **tx).await?;
             event_result(
                 tx,
                 p,
@@ -775,11 +762,11 @@ async fn apply(tx: &mut Tx<'_>, p: &Principal, cmd: &Command) -> ApiResult<Value
             .await
         }
         "column.create" => {
-            exists(tx, p.org_id, "board", resource).await?;
+            exists(tx, p.project_id, "board", resource).await?;
             let count: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM board_columns WHERE org_id=$1 AND board_id=$2",
+                "SELECT count(*) FROM board_columns WHERE project_id=$1 AND board_id=$2",
             )
-            .bind(p.org_id)
+            .bind(p.project_id)
             .bind(resource)
             .fetch_one(&mut **tx)
             .await?;
@@ -789,16 +776,16 @@ async fn apply(tx: &mut Tx<'_>, p: &Principal, cmd: &Command) -> ApiResult<Value
             let id = Uuid::new_v4();
             let rank = rank_for(tx, p, resource, None, id, body, true).await?;
             sqlx::query(
-                "INSERT INTO board_columns(id,org_id,board_id,name,rank) VALUES($1,$2,$3,$4,$5)",
+                "INSERT INTO board_columns(id,project_id,board_id,name,rank) VALUES($1,$2,$3,$4,$5)",
             )
             .bind(id)
-            .bind(p.org_id)
+            .bind(p.project_id)
             .bind(resource)
             .bind(text(body, "name", 100)?)
             .bind(rank)
             .execute(&mut **tx)
             .await?;
-            let value = column_value(tx, p.org_id, id).await?;
+            let value = column_value(tx, p.project_id, id).await?;
             event_result(
                 tx,
                 p,
@@ -811,18 +798,18 @@ async fn apply(tx: &mut Tx<'_>, p: &Principal, cmd: &Command) -> ApiResult<Value
             .await
         }
         "column.update" | "column.move" | "column.delete" => {
-            exists(tx, p.org_id, "board", resource).await?;
+            exists(tx, p.project_id, "board", resource).await?;
             let id = uuid(body, "column_id")?;
-            let current = column_value(tx, p.org_id, id).await?;
+            let current = column_value(tx, p.project_id, id).await?;
             if uuid(&current, "board_id")? != resource {
                 return Err(ApiError::not_found());
             }
             cas(&current, body, "version", "expected_version")?;
             if cmd.operation == "column.delete" {
                 let count: i64 = sqlx::query_scalar(
-                    "SELECT count(*) FROM board_columns WHERE org_id=$1 AND board_id=$2",
+                    "SELECT count(*) FROM board_columns WHERE project_id=$1 AND board_id=$2",
                 )
-                .bind(p.org_id)
+                .bind(p.project_id)
                 .bind(resource)
                 .fetch_one(&mut **tx)
                 .await?;
@@ -835,14 +822,14 @@ async fn apply(tx: &mut Tx<'_>, p: &Principal, cmd: &Command) -> ApiResult<Value
                 loop {
                     // Moving removes these rows from the source column; the next bounded
                     // batch therefore starts at the same index without an OFFSET scan.
-                    let notes:Vec<Value>=sqlx::query_scalar(&format!("{NOTE_SELECT} WHERE n.org_id=$1 AND n.board_id=$2 AND n.column_id=$3 ORDER BY n.rank,n.id LIMIT 10")).bind(p.org_id).bind(resource).bind(id).fetch_all(&mut **tx).await?;
+                    let notes:Vec<Value>=sqlx::query_scalar(&format!("{NOTE_SELECT} WHERE n.project_id=$1 AND n.board_id=$2 AND n.column_id=$3 ORDER BY n.rank,n.id LIMIT 10")).bind(p.project_id).bind(resource).bind(id).fetch_all(&mut **tx).await?;
                     if notes.is_empty() {
                         break;
                     }
                     let target = target.ok_or_else(|| {
                         ApiError::conflict("move_to_column_id is required for a nonempty column")
                     })?;
-                    valid_column(tx, p.org_id, resource, target).await?;
+                    valid_column(tx, p.project_id, resource, target).await?;
                     if target == id {
                         return Err(ApiError::bad("destination must be a different column"));
                     }
@@ -852,9 +839,9 @@ async fn apply(tx: &mut Tx<'_>, p: &Principal, cmd: &Command) -> ApiResult<Value
                         let rank =
                             rank_for(tx, p, resource, Some(target), note_id, &json!({}), false)
                                 .await?;
-                        sqlx::query("UPDATE notes SET column_id=$3,rank=$4,placement_version=placement_version+1,updated_at=now() WHERE org_id=$1 AND id=$2")
-                            .bind(p.org_id).bind(note_id).bind(target).bind(rank).execute(&mut **tx).await?;
-                        let moved = note_value(tx, p.org_id, note_id).await?;
+                        sqlx::query("UPDATE notes SET column_id=$3,rank=$4,placement_version=placement_version+1,updated_at=now() WHERE project_id=$1 AND id=$2")
+                            .bind(p.project_id).bind(note_id).bind(target).bind(rank).execute(&mut **tx).await?;
+                        let moved = note_value(tx, p.project_id, note_id).await?;
                         emit(
                             tx,
                             p,
@@ -866,8 +853,8 @@ async fn apply(tx: &mut Tx<'_>, p: &Principal, cmd: &Command) -> ApiResult<Value
                         .await?;
                     }
                 }
-                sqlx::query("DELETE FROM board_columns WHERE org_id=$1 AND id=$2")
-                    .bind(p.org_id)
+                sqlx::query("DELETE FROM board_columns WHERE project_id=$1 AND id=$2")
+                    .bind(p.project_id)
                     .bind(id)
                     .execute(&mut **tx)
                     .await?;
@@ -884,9 +871,9 @@ async fn apply(tx: &mut Tx<'_>, p: &Principal, cmd: &Command) -> ApiResult<Value
             }
             if cmd.operation == "column.update" {
                 sqlx::query(
-                    "UPDATE board_columns SET name=$3,version=version+1 WHERE org_id=$1 AND id=$2",
+                    "UPDATE board_columns SET name=$3,version=version+1 WHERE project_id=$1 AND id=$2",
                 )
-                .bind(p.org_id)
+                .bind(p.project_id)
                 .bind(id)
                 .bind(text(body, "name", 100)?)
                 .execute(&mut **tx)
@@ -894,15 +881,15 @@ async fn apply(tx: &mut Tx<'_>, p: &Principal, cmd: &Command) -> ApiResult<Value
             } else {
                 let rank = rank_for(tx, p, resource, None, id, body, true).await?;
                 sqlx::query(
-                    "UPDATE board_columns SET rank=$3,version=version+1 WHERE org_id=$1 AND id=$2",
+                    "UPDATE board_columns SET rank=$3,version=version+1 WHERE project_id=$1 AND id=$2",
                 )
-                .bind(p.org_id)
+                .bind(p.project_id)
                 .bind(id)
                 .bind(rank)
                 .execute(&mut **tx)
                 .await?;
             }
-            let value = column_value(tx, p.org_id, id).await?;
+            let value = column_value(tx, p.project_id, id).await?;
             event_result(
                 tx,
                 p,
@@ -919,13 +906,13 @@ async fn apply(tx: &mut Tx<'_>, p: &Principal, cmd: &Command) -> ApiResult<Value
             .await
         }
         "note.create" => {
-            exists(tx, p.org_id, "board", resource).await?;
+            exists(tx, p.project_id, "board", resource).await?;
             let id = Uuid::new_v4();
             let column=match optional_uuid(body,"column_id")? {
                 Some(id)=>id,
-                None=>sqlx::query_scalar("SELECT id FROM board_columns WHERE org_id=$1 AND board_id=$2 ORDER BY rank,id LIMIT 1").bind(p.org_id).bind(resource).fetch_one(&mut **tx).await?,
+                None=>sqlx::query_scalar("SELECT id FROM board_columns WHERE project_id=$1 AND board_id=$2 ORDER BY rank,id LIMIT 1").bind(p.project_id).bind(resource).fetch_one(&mut **tx).await?,
             };
-            valid_column(tx, p.org_id, resource, column).await?;
+            valid_column(tx, p.project_id, resource, column).await?;
             let title = text(body, "title", 300)?;
             let note_body = optional_text(body, "body", "", 64000)?;
             let color = optional_text(body, "color", "yellow", 32)?;
@@ -935,9 +922,9 @@ async fn apply(tx: &mut Tx<'_>, p: &Principal, cmd: &Command) -> ApiResult<Value
             let x = coordinate(body, "x", 0.0, -1_000_000.0, 1_000_000.0)?;
             let y = coordinate(body, "y", 0.0, -1_000_000.0, 1_000_000.0)?;
             let rank = rank_for(tx, p, resource, Some(column), id, body, false).await?;
-            sqlx::query("INSERT INTO notes(id,org_id,board_id,column_id,title,body,color,x,y,rank,created_by) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)")
-                .bind(id).bind(p.org_id).bind(resource).bind(column).bind(title).bind(note_body).bind(color).bind(x).bind(y).bind(rank).bind(p.user_id).execute(&mut **tx).await?;
-            let value = note_value(tx, p.org_id, id).await?;
+            sqlx::query("INSERT INTO notes(id,project_id,board_id,column_id,title,body,color,x,y,rank,created_by) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)")
+                .bind(id).bind(p.project_id).bind(resource).bind(column).bind(title).bind(note_body).bind(color).bind(x).bind(y).bind(rank).bind(p.user_id).execute(&mut **tx).await?;
+            let value = note_value(tx, p.project_id, id).await?;
             event_result(
                 tx,
                 p,
@@ -951,7 +938,7 @@ async fn apply(tx: &mut Tx<'_>, p: &Principal, cmd: &Command) -> ApiResult<Value
         }
         "note.update" | "note.move" | "note.archive" | "note.comment" | "link.create" => {
             let id = uuid(body, "note_id")?;
-            let current = note_value(tx, p.org_id, id).await?;
+            let current = note_value(tx, p.project_id, id).await?;
             if board_id(&current)? != resource {
                 return Err(ApiError::not_found());
             }
@@ -960,7 +947,7 @@ async fn apply(tx: &mut Tx<'_>, p: &Principal, cmd: &Command) -> ApiResult<Value
                     cas(&current, body, "version", "expected_version")?;
                     revision(tx, p, &current).await?;
                     update_note(tx, p, id, &current, body).await?;
-                    let value = note_value(tx, p.org_id, id).await?;
+                    let value = note_value(tx, p.project_id, id).await?;
                     event_result(
                         tx,
                         p,
@@ -981,7 +968,7 @@ async fn apply(tx: &mut Tx<'_>, p: &Principal, cmd: &Command) -> ApiResult<Value
                     )?;
                     let column =
                         optional_uuid(body, "column_id")?.unwrap_or(uuid(&current, "column_id")?);
-                    valid_column(tx, p.org_id, resource, column).await?;
+                    valid_column(tx, p.project_id, resource, column).await?;
                     let x = coordinate(
                         body,
                         "x",
@@ -1022,9 +1009,9 @@ async fn apply(tx: &mut Tx<'_>, p: &Principal, cmd: &Command) -> ApiResult<Value
                             .ok_or_else(|| ApiError::bad("stored rank invalid"))?
                     };
                     revision(tx, p, &current).await?;
-                    sqlx::query("UPDATE notes SET column_id=$3,x=$4,y=$5,width=$6,height=$7,rank=$8,placement_version=placement_version+1,updated_at=now() WHERE org_id=$1 AND id=$2")
-                        .bind(p.org_id).bind(id).bind(column).bind(x).bind(y).bind(width).bind(height).bind(rank).execute(&mut **tx).await?;
-                    let value = note_value(tx, p.org_id, id).await?;
+                    sqlx::query("UPDATE notes SET column_id=$3,x=$4,y=$5,width=$6,height=$7,rank=$8,placement_version=placement_version+1,updated_at=now() WHERE project_id=$1 AND id=$2")
+                        .bind(p.project_id).bind(id).bind(column).bind(x).bind(y).bind(width).bind(height).bind(rank).execute(&mut **tx).await?;
+                    let value = note_value(tx, p.project_id, id).await?;
                     event_result(
                         tx,
                         p,
@@ -1045,8 +1032,8 @@ async fn apply(tx: &mut Tx<'_>, p: &Principal, cmd: &Command) -> ApiResult<Value
                             .ok_or_else(|| ApiError::bad("archived must be boolean"))?,
                     };
                     revision(tx, p, &current).await?;
-                    sqlx::query("UPDATE notes SET archived=$3,version=version+1,updated_at=now() WHERE org_id=$1 AND id=$2").bind(p.org_id).bind(id).bind(archived).execute(&mut **tx).await?;
-                    let value = note_value(tx, p.org_id, id).await?;
+                    sqlx::query("UPDATE notes SET archived=$3,version=version+1,updated_at=now() WHERE project_id=$1 AND id=$2").bind(p.project_id).bind(id).bind(archived).execute(&mut **tx).await?;
+                    let value = note_value(tx, p.project_id, id).await?;
                     event_result(
                         tx,
                         p,
@@ -1060,9 +1047,9 @@ async fn apply(tx: &mut Tx<'_>, p: &Principal, cmd: &Command) -> ApiResult<Value
                 }
                 "note.comment" => {
                     let comment_id = Uuid::new_v4();
-                    sqlx::query("INSERT INTO note_comments(id,org_id,note_id,author_id,body) VALUES($1,$2,$3,$4,$5)")
-                        .bind(comment_id).bind(p.org_id).bind(id).bind(p.user_id).bind(text(body,"body",32000)?).execute(&mut **tx).await?;
-                    let comment:Value=sqlx::query_scalar("SELECT to_jsonb(c)||jsonb_build_object('author_name',u.display_name) FROM note_comments c JOIN users u ON u.id=c.author_id WHERE c.org_id=$1 AND c.id=$2").bind(p.org_id).bind(comment_id).fetch_one(&mut **tx).await?;
+                    sqlx::query("INSERT INTO note_comments(id,project_id,note_id,author_id,body) VALUES($1,$2,$3,$4,$5)")
+                        .bind(comment_id).bind(p.project_id).bind(id).bind(p.user_id).bind(text(body,"body",32000)?).execute(&mut **tx).await?;
+                    let comment:Value=sqlx::query_scalar("SELECT to_jsonb(c)||jsonb_build_object('author_name',u.display_name) FROM note_comments c JOIN users u ON u.id=c.author_id WHERE c.project_id=$1 AND c.id=$2").bind(p.project_id).bind(comment_id).fetch_one(&mut **tx).await?;
                     event_result(
                         tx,
                         p,
@@ -1079,13 +1066,13 @@ async fn apply(tx: &mut Tx<'_>, p: &Principal, cmd: &Command) -> ApiResult<Value
                     let message = optional_uuid(body, "chat_message_id")?;
                     let link = match (session, message) {
                         (Some(session), None) => {
-                            exists(tx, p.org_id, "session", session).await?;
-                            sqlx::query("INSERT INTO note_session_links(org_id,note_id,session_id,created_by) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING").bind(p.org_id).bind(id).bind(session).bind(p.user_id).execute(&mut **tx).await?;
+                            exists(tx, p.project_id, "session", session).await?;
+                            sqlx::query("INSERT INTO note_session_links(project_id,note_id,session_id,created_by) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING").bind(p.project_id).bind(id).bind(session).bind(p.user_id).execute(&mut **tx).await?;
                             json!({"note_id":id,"session_id":session})
                         }
                         (None, Some(message)) => {
-                            message_value(tx, p.org_id, message).await?;
-                            sqlx::query("INSERT INTO chat_note_links(org_id,note_id,chat_message_id,created_by) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING").bind(p.org_id).bind(id).bind(message).bind(p.user_id).execute(&mut **tx).await?;
+                            message_value(tx, p.project_id, message).await?;
+                            sqlx::query("INSERT INTO chat_note_links(project_id,note_id,chat_message_id,created_by) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING").bind(p.project_id).bind(id).bind(message).bind(p.user_id).execute(&mut **tx).await?;
                             json!({"note_id":id,"chat_message_id":message})
                         }
                         _ => {
@@ -1125,11 +1112,11 @@ fn optional_text<'a>(
         ))),
     }
 }
-async fn valid_column(tx: &mut Tx<'_>, org: Uuid, board: Uuid, column: Uuid) -> ApiResult<()> {
+async fn valid_column(tx: &mut Tx<'_>, project: Uuid, board: Uuid, column: Uuid) -> ApiResult<()> {
     if !sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS(SELECT 1 FROM board_columns WHERE org_id=$1 AND board_id=$2 AND id=$3)",
+        "SELECT EXISTS(SELECT 1 FROM board_columns WHERE project_id=$1 AND board_id=$2 AND id=$3)",
     )
-    .bind(org)
+    .bind(project)
     .bind(board)
     .bind(column)
     .fetch_one(&mut **tx)
@@ -1166,10 +1153,10 @@ async fn update_note(
         optional_uuid(current, "assignee_id")?
     };
     if let Some(assignee) = assignee {
-        let active:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM memberships m JOIN users u ON u.id=m.user_id WHERE m.org_id=$1 AND m.user_id=$2 AND m.status='active' AND u.disabled_at IS NULL)").bind(p.org_id).bind(assignee).fetch_one(&mut **tx).await?;
+        let active:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM project_memberships m JOIN users u ON u.id=m.user_id WHERE m.project_id=$1 AND m.user_id=$2 AND m.status='active' AND u.disabled_at IS NULL)").bind(p.project_id).bind(assignee).fetch_one(&mut **tx).await?;
         if !active {
             return Err(ApiError::bad(
-                "assignee must be an active member of this organization",
+                "assignee must be an active member of this project",
             ));
         }
     }
@@ -1217,8 +1204,8 @@ async fn update_note(
             ));
         }
     }
-    sqlx::query("UPDATE notes SET title=$3,body=$4,color=$5,assignee_id=$6,due_date=$7,labels=$8,checklist=$9,version=version+1,updated_at=now() WHERE org_id=$1 AND id=$2")
-        .bind(p.org_id).bind(id).bind(title).bind(content).bind(color).bind(assignee).bind(due).bind(labels).bind(checklist).execute(&mut **tx).await?;
+    sqlx::query("UPDATE notes SET title=$3,body=$4,color=$5,assignee_id=$6,due_date=$7,labels=$8,checklist=$9,version=version+1,updated_at=now() WHERE project_id=$1 AND id=$2")
+        .bind(p.project_id).bind(id).bind(title).bind(content).bind(color).bind(assignee).bind(due).bind(labels).bind(checklist).execute(&mut **tx).await?;
     Ok(())
 }
 
@@ -1246,7 +1233,15 @@ async fn rank_for(
     };
     for pass in 0..2 {
         let (lower, upper) = rank_bounds(
-            tx, p.org_id, board, column, moving, before, after, columns, payload,
+            tx,
+            p.project_id,
+            board,
+            column,
+            moving,
+            before,
+            after,
+            columns,
+            payload,
         )
         .await?;
         let rank = match upper {
@@ -1263,10 +1258,10 @@ async fn rank_for(
             break;
         }
         let rebalance = format!(
-            "WITH ordered AS (SELECT id,row_number() OVER(ORDER BY rank,id)*$3::bigint AS new_rank FROM {table} WHERE org_id=$1 AND board_id=$2{predicate}) UPDATE {table} t SET rank=o.new_rank FROM ordered o WHERE t.org_id=$1 AND t.id=o.id"
+            "WITH ordered AS (SELECT id,row_number() OVER(ORDER BY rank,id)*$3::bigint AS new_rank FROM {table} WHERE project_id=$1 AND board_id=$2{predicate}) UPDATE {table} t SET rank=o.new_rank FROM ordered o WHERE t.project_id=$1 AND t.id=o.id"
         );
         sqlx::query(&rebalance)
-            .bind(p.org_id)
+            .bind(p.project_id)
             .bind(board)
             .bind(RANK_STEP)
             .bind(column)
@@ -1275,10 +1270,10 @@ async fn rank_for(
         let mut after_id: Option<Uuid> = None;
         loop {
             let sql = format!(
-                "SELECT id,rank FROM {table} WHERE org_id=$1 AND board_id=$2 AND ($3::uuid IS NULL OR id>$3){predicate} ORDER BY id LIMIT 200"
+                "SELECT id,rank FROM {table} WHERE project_id=$1 AND board_id=$2 AND ($3::uuid IS NULL OR id>$3){predicate} ORDER BY id LIMIT 200"
             );
             let rows = sqlx::query(&sql)
-                .bind(p.org_id)
+                .bind(p.project_id)
                 .bind(board)
                 .bind(after_id)
                 .bind(column)
@@ -1320,7 +1315,7 @@ async fn rank_for(
 
 async fn rank_bounds(
     tx: &mut Tx<'_>,
-    org: Uuid,
+    project: Uuid,
     board: Uuid,
     column: Option<Uuid>,
     moving: Uuid,
@@ -1336,13 +1331,13 @@ async fn rank_bounds(
         " AND column_id=$4"
     };
     let base = format!(
-        "SELECT id,rank FROM {table} WHERE org_id=$1 AND board_id=$2 AND id<>$3{predicate}"
+        "SELECT id,rank FROM {table} WHERE project_id=$1 AND board_id=$2 AND id<>$3{predicate}"
     );
     let anchor = after.or(before);
     let Some(anchor) = anchor else {
         let sql = format!("{base} ORDER BY rank DESC,id DESC LIMIT 1");
         let rank = sqlx::query(&sql)
-            .bind(org)
+            .bind(project)
             .bind(board)
             .bind(moving)
             .bind(column)
@@ -1355,7 +1350,7 @@ async fn rank_bounds(
     };
     let sql = format!("{base} AND id=$5");
     let row = sqlx::query(&sql)
-        .bind(org)
+        .bind(project)
         .bind(board)
         .bind(moving)
         .bind(column)
@@ -1370,7 +1365,7 @@ async fn rank_bounds(
         format!("{base} AND (rank,id)<($5,$6) ORDER BY rank DESC,id DESC LIMIT 1")
     };
     let neighbor = sqlx::query(&sql)
-        .bind(org)
+        .bind(project)
         .bind(board)
         .bind(moving)
         .bind(column)

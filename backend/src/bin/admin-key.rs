@@ -4,7 +4,7 @@ use std::io::Read;
 use uuid::Uuid;
 #[derive(Parser)]
 #[command(
-    about = "Privileged organization/key administration through MIGRATION_DATABASE_URL (never the web runtime role)"
+    about = "Privileged project/key administration through MIGRATION_DATABASE_URL (never the web runtime role)"
 )]
 struct Args {
     #[command(subcommand)]
@@ -29,7 +29,7 @@ impl Scope {
 enum Command {
     Create {
         #[arg(long)]
-        org_id: Uuid,
+        project_id: Uuid,
         #[arg(long)]
         user_id: Uuid,
         #[arg(long)]
@@ -39,17 +39,10 @@ enum Command {
     },
     List {
         #[arg(long)]
-        org_id: Uuid,
+        project_id: Uuid,
     },
     Revoke {
         id: Uuid,
-    },
-    /// Adopt an unclaimed migrated organization for an existing, enabled Google-linked user.
-    AdoptLegacy {
-        #[arg(long, default_value = "00000000-0000-0000-0000-000000000001")]
-        org_id: Uuid,
-        #[arg(long)]
-        user_id: Uuid,
     },
     /// Create/update a limited runtime login. Read its nonempty password from stdin, never argv.
     ProvisionRuntimeRole {
@@ -76,36 +69,20 @@ async fn main() -> anyhow::Result<()> {
         .connect_with(options)
         .await?;
     match args.command{
- Command::Create{org_id,user_id,name,scope}=>{
+ Command::Create{project_id,user_id,name,scope}=>{
   anyhow::ensure!(!name.trim().is_empty()&&name.len()<=100,"name must contain 1..100 bytes");
   let mut tx=pool.begin().await?;
-  let row=sqlx::query("SELECT m.id,m.version,m.role FROM memberships m JOIN users u ON u.id=m.user_id WHERE m.org_id=$1 AND m.user_id=$2 AND m.status='active' AND u.disabled_at IS NULL AND EXISTS(SELECT 1 FROM external_identities e WHERE e.user_id=u.id AND e.issuer='https://accounts.google.com') FOR SHARE OF m,u").bind(org_id).bind(user_id).fetch_optional(&mut *tx).await?.ok_or_else(||anyhow::anyhow!("active Google-linked organization member required"))?;
+  let row=sqlx::query("SELECT m.id,m.version,m.role FROM project_memberships m JOIN users u ON u.id=m.user_id WHERE m.project_id=$1 AND m.user_id=$2 AND m.status='active' AND u.disabled_at IS NULL AND EXISTS(SELECT 1 FROM external_identities e WHERE e.user_id=u.id AND e.issuer='https://accounts.google.com') FOR SHARE OF m,u").bind(project_id).bind(user_id).fetch_optional(&mut *tx).await?.ok_or_else(||anyhow::anyhow!("active Google-linked project member required"))?;
   let role:String=row.try_get("role")?;
-  let allowed=scope.value()=="read"||scope.value()=="control"&&matches!(role.as_str(),"owner"|"admin"|"member")||scope.value()=="admin"&&matches!(role.as_str(),"owner"|"admin");
+  let allowed=matches!(role.as_str(),"admin"|"member"|"viewer")&&(scope.value()=="read"||scope.value()=="control"&&matches!(role.as_str(),"admin"|"member")||scope.value()=="admin"&&role=="admin");
   anyhow::ensure!(allowed,"scope exceeds current membership role");
   let key=format!("sbe_{}{}",Uuid::new_v4().simple(),Uuid::new_v4().simple());
-  sqlx::query("INSERT INTO api_keys(id,name,key_hash,scope,org_id,user_id,membership_id,membership_version,expires_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,now()+interval '90 days')").bind(Uuid::new_v4()).bind(name).bind(starkbot_backend::auth::key_hash(&key)).bind(scope.value()).bind(org_id).bind(user_id).bind(row.try_get::<Uuid,_>("id")?).bind(row.try_get::<i64,_>("version")?).execute(&mut *tx).await?;
+  sqlx::query("INSERT INTO api_keys(id,name,key_hash,scope,project_id,user_id,membership_id,membership_version,expires_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,now()+interval '90 days')").bind(Uuid::new_v4()).bind(name).bind(starkbot_backend::auth::key_hash(&key)).bind(scope.value()).bind(project_id).bind(user_id).bind(row.try_get::<Uuid,_>("id")?).bind(row.try_get::<i64,_>("version")?).execute(&mut *tx).await?;
   tx.commit().await?;
   println!("{key}");
  },
- Command::List{org_id}=>{for row in sqlx::query("SELECT id,name,scope,user_id,expires_at,revoked_at FROM api_keys WHERE org_id=$1 ORDER BY created_at,id LIMIT 1000").bind(org_id).fetch_all(&pool).await?{println!("{}\t{}\t{}\t{}\t{}\t{}",row.try_get::<Uuid,_>("id")?,row.try_get::<String,_>("name")?,row.try_get::<String,_>("scope")?,row.try_get::<Option<Uuid>,_>("user_id")?.map(|v|v.to_string()).unwrap_or_else(||"unattributed".into()),row.try_get::<Option<chrono::DateTime<chrono::Utc>>,_>("expires_at")?.map(|v|v.to_rfc3339()).unwrap_or_else(||"none".into()),if row.try_get::<Option<chrono::DateTime<chrono::Utc>>,_>("revoked_at")?.is_some(){"revoked"}else{"active"});}},
+ Command::List{project_id}=>{for row in sqlx::query("SELECT id,name,scope,user_id,expires_at,revoked_at FROM api_keys WHERE project_id=$1 ORDER BY created_at,id LIMIT 1000").bind(project_id).fetch_all(&pool).await?{println!("{}\t{}\t{}\t{}\t{}\t{}",row.try_get::<Uuid,_>("id")?,row.try_get::<String,_>("name")?,row.try_get::<String,_>("scope")?,row.try_get::<Option<Uuid>,_>("user_id")?.map(|v|v.to_string()).unwrap_or_else(||"unattributed".into()),row.try_get::<Option<chrono::DateTime<chrono::Utc>>,_>("expires_at")?.map(|v|v.to_rfc3339()).unwrap_or_else(||"none".into()),if row.try_get::<Option<chrono::DateTime<chrono::Utc>>,_>("revoked_at")?.is_some(){"revoked"}else{"active"});}},
  Command::Revoke{id}=>{let result=sqlx::query("UPDATE api_keys SET revoked_at=COALESCE(revoked_at,clock_timestamp()) WHERE id=$1").bind(id).execute(&pool).await?;anyhow::ensure!(result.rows_affected()==1,"key not found");println!("Revoked {id}");},
- Command::AdoptLegacy{org_id,user_id}=>{
-  let mut tx=pool.begin().await?;
-  let exists:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users u JOIN external_identities e ON e.user_id=u.id WHERE u.id=$1 AND u.disabled_at IS NULL AND e.issuer='https://accounts.google.com')").bind(user_id).fetch_one(&mut *tx).await?;
-  anyhow::ensure!(exists,"adoption requires an existing enabled Google-linked user; sign in with Google first");
-  let org=sqlx::query("SELECT legacy,created_by FROM organizations WHERE id=$1 FOR UPDATE").bind(org_id).fetch_optional(&mut *tx).await?.ok_or_else(||anyhow::anyhow!("organization not found"))?;
-  anyhow::ensure!(org.try_get::<bool,_>("legacy")?&&org.try_get::<Option<Uuid>,_>("created_by")?.is_none(),"organization is not unclaimed legacy data");
-  let members:i64=sqlx::query_scalar("SELECT count(*) FROM memberships WHERE org_id=$1 AND status='active'").bind(org_id).fetch_one(&mut *tx).await?;
-  anyhow::ensure!(members==0,"legacy organization already has active members");
-  sqlx::query("INSERT INTO memberships(id,org_id,user_id,role) VALUES($1,$2,$3,'owner') ON CONFLICT(org_id,user_id) DO UPDATE SET role='owner',status='active',version=memberships.version+1").bind(Uuid::new_v4()).bind(org_id).bind(user_id).execute(&mut *tx).await?;
-  sqlx::query("UPDATE organizations SET created_by=$2,legacy=false WHERE id=$1").bind(org_id).bind(user_id).execute(&mut *tx).await?;
-  sqlx::query("UPDATE api_keys SET revoked_at=COALESCE(revoked_at,now()) WHERE org_id=$1 OR user_id IS NULL").bind(org_id).execute(&mut *tx).await?;
-  sqlx::query("INSERT INTO channels(id,org_id,name,created_by) VALUES($1,$2,'General',$3) ON CONFLICT(org_id,name) WHERE project_id IS NULL DO NOTHING").bind(Uuid::new_v4()).bind(org_id).bind(user_id).execute(&mut *tx).await?;
-  sqlx::query("INSERT INTO audit_log(action,resource_id,data,org_id,user_id) VALUES('legacy.adopted',$1,jsonb_build_object('user_id',$2::text),$1,$2)").bind(org_id).bind(user_id).execute(&mut *tx).await?;
-  tx.commit().await?;
-  println!("Adopted {org_id} for Google-linked user {user_id}; all legacy unattributed keys remain revoked");
- },
  Command::ProvisionRuntimeRole{role}=>{
   anyhow::ensure!(!role.is_empty()&&role.len()<=63&&role.as_bytes()[0].is_ascii_lowercase()&&role.bytes().all(|v|v.is_ascii_lowercase()||v.is_ascii_digit()||v==b'_'),"role must be a lowercase SQL identifier (max 63 bytes)");
   let current:String=sqlx::query_scalar("SELECT current_user::text").fetch_one(&pool).await?;
