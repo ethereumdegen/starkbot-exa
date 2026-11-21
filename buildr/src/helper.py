@@ -1,5 +1,6 @@
-# Executed only inside the bound Buildr checkout. Input is base64 JSON, never shell text.
-import base64, fcntl, fnmatch, hashlib, json, os, stat, sys, time
+# Executed only inside the bound Buildr project. Input is base64 JSON, never shell text.
+import base64, fcntl, fnmatch, hashlib, json, os, stat, subprocess, sys, time
+from urllib.parse import urlsplit
 
 MAX_FILE = 8 * 1024 * 1024
 MAX_TEXT = 24000
@@ -102,6 +103,66 @@ def walk(root, start, scan):
     finally:
         os.close(startfd)
 
+def git(*args):
+    # Hooks, fsmonitor, pagers, and repository Python modules must never execute
+    # while verifying a binding or servicing a read-only task.
+    env = {'PATH': '/usr/bin:/bin', 'GIT_CONFIG_NOSYSTEM': '1',
+           'GIT_CONFIG_GLOBAL': '/dev/null', 'GIT_OPTIONAL_LOCKS': '0',
+           'GIT_TERMINAL_PROMPT': '0'}
+    return subprocess.run(['/usr/bin/git', '--no-optional-locks', '--no-pager',
+                           '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null',
+                           *args], env=env, capture_output=True, text=True, timeout=10)
+
+def remote_repo(remote):
+    if remote.startswith('git@github.com:'):
+        name = remote[len('git@github.com:'):]
+    else:
+        parsed = urlsplit(remote)
+        if parsed.scheme not in ('https', 'ssh') or parsed.hostname != 'github.com':
+            return None
+        if parsed.password or parsed.port or parsed.query or parsed.fragment:
+            return None
+        if parsed.username not in (None, 'git'):
+            return None
+        name = parsed.path.lstrip('/')
+    if name.endswith('.git'):
+        name = name[:-4]
+    parts = name.split('/')
+    if len(parts) != 2 or any(not p or p in ('.', '..') for p in parts):
+        return None
+    return name
+
+def verify(root, a):
+    repo = a['repo']
+    if not repo:
+        if os.path.lexists('.git') or git('rev-parse', '--is-inside-work-tree').returncode == 0:
+            refuse('binding_mismatch', 'empty project must not contain a git checkout')
+        return {'root': os.getcwd(), 'repo': None, 'branch': None}
+    info = os.stat('.git', follow_symlinks=False)
+    if not stat.S_ISDIR(info.st_mode):
+        refuse('binding_mismatch', 'expected a dedicated git checkout, not a linked worktree')
+    config = os.open('.git/config', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        read_bytes(config)
+    finally:
+        os.close(config)
+    top = git('rev-parse', '--show-toplevel')
+    # Inspect effective URLs, including insteadOf rewrites and pushurl. Merely
+    # reading remote.origin.url could authorize publication to another remote.
+    origin = git('remote', 'get-url', '--all', 'origin')
+    push = git('remote', 'get-url', '--push', '--all', 'origin')
+    branch = git('symbolic-ref', '--quiet', '--short', 'HEAD')
+    remotes, pushes = origin.stdout.splitlines(), push.stdout.splitlines()
+    if top.returncode or top.stdout.strip() != os.getcwd() or origin.returncode or push.returncode or len(remotes) != 1 or len(pushes) != 1:
+        refuse('binding_mismatch', 'actual git checkout and origin could not be verified')
+    if any((remote_repo(remote) or '').lower() != repo.lower() for remote in remotes + pushes):
+        refuse('binding_mismatch', 'actual git fetch or push origin does not match the bound repository')
+    actual = branch.stdout.strip() if branch.returncode == 0 else None
+    expected = a.get('branch')
+    if expected is not None and actual != expected:
+        refuse('binding_mismatch', 'actual git branch does not match the session branch')
+    return {'root': os.getcwd(), 'repo': repo, 'branch': actual}
+
 def run(q):
     expected = q['root']
     if os.getcwd() != expected or not expected.startswith('/workspace/') or len(expected.split('/')) != 3:
@@ -109,6 +170,19 @@ def run(q):
     root = os.open('.', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     a, op = q['args'], q['op']
     try:
+        if op in ('verify', 'bind_branch'):
+            result = verify(root, a if op == 'verify' else {'repo': a['repo']})
+            if op == 'bind_branch':
+                branch = a['branch']
+                if not a['repo'] or not branch or git('check-ref-format', '--branch', branch).returncode:
+                    refuse('invalid_branch', 'a valid dedicated session branch is required')
+                # Only used immediately after a successful fresh clone. Never
+                # reset an existing branch or move an already-bound checkout.
+                switched = git('switch', '--no-guess', '-c', branch)
+                if switched.returncode:
+                    refuse('branch_failed', 'could not create the dedicated session branch')
+                result = verify(root, a)
+            return result
         if op == 'read':
             path = a['path']
             components(path)

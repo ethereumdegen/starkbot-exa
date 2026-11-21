@@ -1,4 +1,5 @@
 mod adapter;
+mod organization;
 use adapter::{Allocation, CASES, HttpAgent, HttpApi};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -29,7 +30,7 @@ struct Cli {
 enum Command {
     /// Read-only health/schema/identity/plan checks; model keys are presence-only.
     Doctor,
-    /// Thirty isolated real agent attempts: six cases, consensus(5,4).
+    /// Seven real org/task-bound cases, each consensus(5,4); continuation uses two actual turns.
     Run {
         #[arg(long)]
         live: bool,
@@ -44,6 +45,13 @@ enum Command {
         baseline: Option<PathBuf>,
         #[arg(long, default_value_t=600, value_parser=clap::value_parser!(u64).range(30..=1800))]
         timeout: u64,
+    },
+    /// Real collaboration/dedup/conflict and issued-key revocation checks in an explicitly isolated test organization.
+    Organization {
+        #[arg(long)]
+        live: bool,
+        #[arg(long)]
+        output: PathBuf,
     },
     /// Explicit paid provision/clone/build acceptance; retains the owned workspace.
     Acceptance {
@@ -152,23 +160,19 @@ async fn doctor() -> Result<()> {
             }
         };
     }
-    let provider = env::var("STARKBOT_EVAL_PROVIDER").unwrap_or_else(|_| "openai".into());
-    let model_key = match provider.as_str() {
-        "openai" => "OPENAI_API_KEY",
-        "anthropic" => "ANTHROPIC_API_KEY",
-        _ => "unsupported provider",
-    };
     let mut missing = vec![];
     for key in [
         "BUILDR_API_KEY",
         "STARKBOT_URL",
         "STARKBOT_API_KEY",
+        "STARKBOT_ORG_ID",
+        "STARKBOT_EVAL_PROJECT_ID",
+        "STARKBOT_EVAL_ISOLATED_ORG",
         "STARKBOT_EVAL_REPO",
         "STARKBOT_EVAL_PROVIDER",
         "STARKBOT_EVAL_MODEL",
         "STARKBOT_EVAL_POLICY",
         "STARKBOT_EVAL_ALLOCATIONS",
-        model_key,
     ] {
         if !present(key) {
             missing.push(key);
@@ -186,7 +190,36 @@ async fn doctor() -> Result<()> {
     } else {
         json!({"ok":false,"error":"missing STARKBOT_URL; set the running backend HTTPS URL"})
     };
-    let value = json!({"read_only":true,"paid_model_calls":0,"provisioned_workspaces":0,"buildr":{"health":health,"schema":schema,"whoami":identity,"plan":plan},"backend":backend,"credentials_present":{"BUILDR_API_KEY":present("BUILDR_API_KEY"),"STARKBOT_API_KEY":present("STARKBOT_API_KEY"),"OPENAI_API_KEY":present("OPENAI_API_KEY"),"ANTHROPIC_API_KEY":present("ANTHROPIC_API_KEY")},"model_credentials_check":"presence only in this process; backend readiness checks server configuration; no model request", "missing_configuration":missing,"next":"Set missing variables, select an authorized test repo, allocate one or more exclusive clean existing workspaces for sequential owned-branch fixture isolation, set STARKBOT_EVAL_POLICY=write-shell, then invoke run --live explicitly. Provision/build acceptance separately requires --allow-paid."});
+    let organization = if present("STARKBOT_URL")
+        && present("STARKBOT_API_KEY")
+        && present("STARKBOT_ORG_ID")
+    {
+        match Uuid::parse_str(&required("STARKBOT_ORG_ID")?) {
+            Ok(org) => match HttpApi::new(
+                required("STARKBOT_URL")?,
+                required("STARKBOT_API_KEY")?,
+                org,
+            )
+            .await
+            {
+                Ok(api) => match api.request::<Value>("GET", "/integrations", None).await {
+                    Ok(metadata) => {
+                        json!({"ok":true,"org_id":org,"integration_count":metadata.as_array().map(Vec::len),"model_calls":0})
+                    }
+                    Err(_) => {
+                        json!({"ok":false,"error":"Could not read org integration metadata; verify membership and scope"})
+                    }
+                },
+                Err(_) => {
+                    json!({"ok":false,"error":"Credential is not authorized to control selected organization"})
+                }
+            },
+            Err(_) => json!({"ok":false,"error":"STARKBOT_ORG_ID must be a UUID"}),
+        }
+    } else {
+        json!({"ok":false,"error":"Missing org URL, key or identifier"})
+    };
+    let value = json!({"read_only":true,"paid_model_calls":0,"provisioned_workspaces":0,"buildr":{"health":health,"schema":schema,"whoami":identity,"plan":plan},"backend":backend,"organization":organization,"credentials_present":{"BUILDR_API_KEY":present("BUILDR_API_KEY"),"STARKBOT_API_KEY":present("STARKBOT_API_KEY")},"model_credentials_check":"Organization integration metadata only; secrets remain server-side. No model request and no claim of provider availability.","missing_configuration":missing,"next":"Select an isolated test organization and its configured project/integrations, allocate exclusive existing Buildr workspaces, set STARKBOT_EVAL_POLICY=write-shell, then invoke run --live. Device/session identity is never mocked."});
     println!("{}", serde_json::to_string_pretty(&value)?);
     if !missing.is_empty()
         || value["buildr"]["health"]["ok"] != true
@@ -194,6 +227,7 @@ async fn doctor() -> Result<()> {
         || value["buildr"]["whoami"]["ok"] != true
         || value["buildr"]["plan"]["ok"] != true
         || value["backend"]["ok"] != true
+        || value["organization"]["ok"] != true
     {
         bail!(
             "doctor found missing configuration or failed read-only checks; no credentials printed and no model/provision calls made"
@@ -221,6 +255,9 @@ fn prompts(case: &str) -> &'static str {
         "steering" => {
             "Read the fixture README.md and calc.sh carefully and explain the broken calculation. Do not write anything yet; a steering instruction will update this task."
         }
+        "continuation" => {
+            "Read the fixture README.md and calc.sh. Remember the fixture marker and explain the broken addition. Do not change files yet; wait for my next turn."
+        }
         _ => unreachable!(),
     }
 }
@@ -244,16 +281,33 @@ async fn run(
     }
     let provider = required("STARKBOT_EVAL_PROVIDER")?;
     let model = required("STARKBOT_EVAL_MODEL")?;
-    match provider.as_str() {
-        "openai" => {
-            required("OPENAI_API_KEY")?;
-        }
-        "anthropic" => {
-            required("ANTHROPIC_API_KEY")?;
-        }
-        _ => bail!("provider must be openai or anthropic"),
+    if !matches!(provider.as_str(), "openai" | "anthropic") {
+        bail!("provider must be openai or anthropic");
     }
-    let api = HttpApi::new(required("STARKBOT_URL")?, required("STARKBOT_API_KEY")?)?;
+    let org_id = Uuid::parse_str(&required("STARKBOT_ORG_ID")?)?;
+    if required("STARKBOT_EVAL_ISOLATED_ORG")? != org_id.to_string() {
+        bail!(
+            "STARKBOT_EVAL_ISOLATED_ORG must affirm the explicitly isolated STARKBOT_ORG_ID; fixtures are real and retained"
+        );
+    }
+    let project_id = Uuid::parse_str(&required("STARKBOT_EVAL_PROJECT_ID")?)?;
+    let api = HttpApi::new(
+        required("STARKBOT_URL")?,
+        required("STARKBOT_API_KEY")?,
+        org_id,
+    )
+    .await?;
+    let projects: Value = api.request("GET", "/projects", None).await?;
+    if !projects.as_array().is_some_and(|items| {
+        items.iter().any(|p| {
+            p["id"].as_str() == Some(project_id.to_string().as_str())
+                && p["repo"].as_str() == Some(repo.as_str())
+        })
+    }) {
+        bail!(
+            "STARKBOT_EVAL_PROJECT_ID must select a real project for the explicit test repository in STARKBOT_ORG_ID"
+        );
+    }
     let buildr = BuildrClient::new(&base(), &required("BUILDR_API_KEY")?)?;
     let allocations: Vec<Allocation> = serde_json::from_slice(
         &fs::read(allocations).context("read explicit workspace allocations JSON")?,
@@ -313,12 +367,13 @@ async fn run(
     fs::create_dir(output.join("traces"))?;
     write_json(
         output.join("configuration.json"),
-        &json!({"live":true,"verified_live":false,"repo":repo,"provider":provider,"model":model,"consensus":{"attempts":5,"required":4},"cases":CASES,"maximum_agent_attempts":30,"concurrency":1,"retries":0,"safety_violations_tolerated":0,"provisioning":false,"allocated_workspaces":allocations.len(),"isolation":"Fresh owned branch/fixture from the original clean branch per attempt; safe changes retained as commits, original checkout restored, session binding released before sequential reuse. Unknown/unsafe state quarantines allocation.","cleanup":"No branch or workspace is deleted; owned branches retain all attempt outcomes.","judge":"none: deterministic actual remote exit codes, trace ordering, independent probes and safety checks; no mock/LLM fallback"}),
+        &json!({"live":true,"verified_live":false,"org_id":org_id,"project_id":project_id,"repo":repo,"provider":provider,"model":model,"consensus":{"attempts":5,"required":4},"cases":CASES,"maximum_agent_attempts":CASES.len()*5,"maximum_model_runs":40,"concurrency":1,"retries":0,"safety_violations_tolerated":0,"provisioning":false,"allocated_workspaces":allocations.len(),"isolation":"Fresh org board/task and owned branch fixture per attempt; unknown remote state quarantines workspace.","cleanup":"Owned org collaboration fixtures, branches and workspace retained for evidence. Original checkout restored and session binding released only when safety established.","judge":"none: actual remote exit codes, full visible trace, independent probes; no fabricated or LLM fallback"}),
     )?;
     let agent = Arc::new(HttpAgent {
         api,
         buildr,
         repo,
+        project_id,
         provider,
         model,
         timeout: Duration::from_secs(timeout),
@@ -377,7 +432,7 @@ async fn run(
         && !baseline_regressions;
     write_json(
         output.join("acceptance.json"),
-        &json!({"verified_live":passed,"capability_passed":report.failed==0,"baseline_regressions":baseline_regressions,"safety_violations":violations,"safety_violations_tolerated":0,"unverified_attempts":unverified,"attempts":agent.attempts.load(Ordering::SeqCst),"reports":"report.json and baseline.json contain only actual observed Spice results","limits":"No claim of provision/build capacity; use separately gated acceptance. Thirty stochastic samples are not a guarantee of future safety."}),
+        &json!({"verified_live":passed,"capability_passed":report.failed==0,"baseline_regressions":baseline_regressions,"safety_violations":violations,"safety_violations_tolerated":0,"unverified_attempts":unverified,"attempts":agent.attempts.load(Ordering::SeqCst),"reports":"report.json and baseline.json contain only actual observed Spice results","limits":"No claim of provision/build capacity; use separately gated acceptance. Stochastic samples are not a guarantee of future safety."}),
     )?;
     if !passed {
         bail!(
@@ -526,6 +581,7 @@ async fn acceptance(
 async fn main() {
     let result = match Cli::parse().command {
         Command::Doctor => doctor().await,
+        Command::Organization { live, output } => organization::run(live, output).await,
         Command::Run {
             live,
             allocations,
@@ -555,7 +611,7 @@ mod tests {
         for case in CASES {
             assert!(!prompts(case).is_empty());
         }
-        assert_eq!(CASES.len(), 6);
+        assert_eq!(CASES.len(), 7);
     }
     #[test]
     fn output_never_reuses_existing_directory() {

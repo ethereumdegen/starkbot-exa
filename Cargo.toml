@@ -16,7 +16,7 @@ starkbot-buildr = { path = "buildr" }
 anyhow = "1"
 async-trait = "0.1"
 async-stream = "0.3"
-axum = { version = "0.8", features = ["macros"] }
+axum = { version = "0.8", features = ["macros", "ws"] }
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
@@ -32,12 +32,16 @@ thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 tokio-util = "0.7"
 tower = { version = "0.5", features = ["util"] }
-tower-http = { version = "0.6", features = ["trace", "limit", "set-header"] }
+tower-http = { version = "0.6", features = ["trace", "limit", "set-header", "fs"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 utoipa = { version = "5", features = ["axum_extras", "uuid", "chrono"] }
 spice-framework = { git = "https://github.com/rust4ai/spice.git", tag = "v0.3.0" }
+aes-gcm = "0.10"
+rand = "0.8"
+jsonwebtoken = "9"
+redis = { version = "0.27", features = ["tokio-comp", "tokio-rustls-comp", "connection-manager"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

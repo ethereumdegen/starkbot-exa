@@ -1,0 +1,468 @@
+//! Test-only authenticated consumers on a fresh database and restricted runtime role.
+//! TEST_DATABASE_URL must point at a disposable cluster; no production env fallback.
+use crate::{AppState, config::Config};
+use axum::{
+    Router,
+    body::{Body, to_bytes},
+    http::{Request, StatusCode},
+};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use serde_json::{Value, json};
+use sqlx::{
+    PgPool,
+    postgres::{PgConnectOptions, PgPoolOptions},
+};
+use std::str::FromStr;
+use tower::ServiceExt;
+use uuid::Uuid;
+
+struct DatabaseGuard {
+    options: PgConnectOptions,
+    database: String,
+    role: String,
+    cleaned: bool,
+}
+impl DatabaseGuard {
+    async fn clean(&mut self) -> Result<(), sqlx::Error> {
+        let admin = PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(std::time::Duration::from_secs(5))
+            .connect_with(self.options.clone())
+            .await?;
+        sqlx::query(&format!(
+            "DROP DATABASE IF EXISTS {} WITH (FORCE)",
+            self.database
+        ))
+        .execute(&admin)
+        .await?;
+        sqlx::query(&format!("DROP ROLE IF EXISTS {}", self.role))
+            .execute(&admin)
+            .await?;
+        self.cleaned = true;
+        admin.close().await;
+        Ok(())
+    }
+}
+impl Drop for DatabaseGuard {
+    fn drop(&mut self) {
+        if self.cleaned {
+            return;
+        }
+        let mut guard = Self {
+            options: self.options.clone(),
+            database: self.database.clone(),
+            role: self.role.clone(),
+            cleaned: false,
+        };
+        // A fresh connection on a separate runtime avoids depending on the
+        // panicking test's reactor or waiting for its still-borrowed pool.
+        let cleanup = std::thread::spawn(move || {
+            let executor = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            executor.block_on(async {
+                let result =
+                    tokio::time::timeout(std::time::Duration::from_secs(10), guard.clean()).await;
+                if !matches!(result, Ok(Ok(()))) {
+                    eprintln!("fixture database cleanup failed: {result:?}");
+                }
+                guard.cleaned = true;
+            });
+        });
+        let _ = cleanup.join();
+        self.cleaned = true;
+    }
+}
+
+pub(super) fn config() -> Config {
+    Config {
+        database_url: None,
+        buildr_base_url: "http://127.0.0.1:9".into(),
+        buildr_api_key: Some("bsk_test_server_secret_1234567890".into()),
+        openai_key: Some("sk-test_server_secret_1234567890".into()),
+        openai_base_url: "http://127.0.0.1:9/v1".into(),
+        anthropic_key: None,
+        anthropic_base_url: "https://api.anthropic.com/v1".into(),
+        public_url: "http://localhost:5173".into(),
+        google_client_id: Some("fixture-client".into()),
+        google_client_secret: Some("fixture-secret".into()),
+        redis_url: None,
+        encryption_key: Some(STANDARD.encode([17u8; 32])),
+        secure_cookies: false,
+        max_turns: 4,
+        context_bytes: 16_384,
+        secrets: vec![
+            "bsk_test_server_secret_1234567890".into(),
+            "sk-test_server_secret_1234567890".into(),
+        ],
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct Actor {
+    pub user_id: Uuid,
+    pub membership_id: Uuid,
+    pub org_id: Uuid,
+    pub key_id: Uuid,
+    pub key: String,
+    pub cookie: String,
+    pub csrf: String,
+    pub email: String,
+}
+
+pub(super) struct Fixture {
+    pub state: AppState,
+    pub router: Router,
+    /// Migration-role connection, exclusively for fixture setup and assertions.
+    pub pool: PgPool,
+    pub runtime: PgPool,
+    pub org_id: Uuid,
+    pub actor: Actor,
+    pub key: String,
+    pub read_key: String,
+    pub project_id: Uuid,
+    pub buildr_id: Uuid,
+    pub provider_id: Uuid,
+    remote: tokio::task::JoinHandle<()>,
+    database_guard: DatabaseGuard,
+}
+
+impl Fixture {
+    pub async fn new() -> Self {
+        let url = std::env::var("TEST_DATABASE_URL").expect(
+            "TEST_DATABASE_URL is required: dedicated disposable PostgreSQL cluster with CREATEDB and CREATEROLE; DATABASE_URL is intentionally not used"
+        );
+        let options = PgConnectOptions::from_str(&url).expect("valid TEST_DATABASE_URL");
+        let admin = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(options.clone())
+            .await
+            .unwrap();
+        let suffix = Uuid::new_v4().simple().to_string();
+        let database = format!("sbe_test_{suffix}");
+        let role = format!("sbe_runtime_{suffix}");
+        let org_id = Uuid::new_v4();
+        let database_guard = DatabaseGuard {
+            options: options.clone(),
+            database: database.clone(),
+            role: role.clone(),
+            cleaned: false,
+        };
+        sqlx::query(&format!("CREATE DATABASE {database}"))
+            .execute(&admin)
+            .await
+            .unwrap();
+        let pool = PgPoolOptions::new()
+            .max_connections(6)
+            .after_connect(move |connection, _| {
+                Box::pin(async move {
+                    sqlx::query("SELECT set_config('starkbot.org_id',$1,false)")
+                        .bind(org_id.to_string())
+                        .execute(connection)
+                        .await?;
+                    Ok(())
+                })
+            })
+            .connect_with(options.clone().database(&database))
+            .await
+            .unwrap();
+        crate::MIGRATOR.run(&pool).await.unwrap();
+        sqlx::query(&format!(
+            "CREATE ROLE {role} NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS"
+        ))
+        .execute(&admin)
+        .await
+        .unwrap();
+        for command in [
+            format!("GRANT USAGE ON SCHEMA public TO {role}"),
+            format!("GRANT SELECT,INSERT,UPDATE,DELETE ON ALL TABLES IN SCHEMA public TO {role}"),
+            format!("GRANT USAGE,SELECT ON ALL SEQUENCES IN SCHEMA public TO {role}"),
+            format!("GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO {role}"),
+        ] {
+            sqlx::query(&command).execute(&pool).await.unwrap();
+        }
+        let selected_role = role.clone();
+        let runtime = PgPoolOptions::new()
+            .max_connections(4)
+            .after_connect(move |connection, _| {
+                let statement = format!("SET ROLE {selected_role}");
+                Box::pin(async move {
+                    sqlx::query(&statement).execute(connection).await?;
+                    Ok(())
+                })
+            })
+            .connect_with(options.database(&database))
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO organizations(id,name) VALUES($1,'Fixture organization')")
+            .bind(org_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let actor = Self::insert_actor(&pool, org_id, "owner", "admin").await;
+        let read_key = Self::insert_key(&pool, &actor, "read").await.1;
+        let remote_owner = Uuid::new_v4();
+        let controller = Router::new().route(
+            "/api/v1/whoami",
+            axum::routing::get(move || async move { axum::Json(json!({"sub":remote_owner})) }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let remote = tokio::spawn(async move {
+            axum::serve(listener, controller).await.unwrap();
+        });
+        let mut config = config();
+        config.buildr_base_url = format!("http://{address}");
+        let mut state = AppState::from_config(config);
+        state.db = Some(runtime.clone());
+        let buildr_id = Uuid::new_v4();
+        let provider_id = Uuid::new_v4();
+        let project_id = Uuid::new_v4();
+        for (id, kind, secret, metadata) in [
+            (
+                buildr_id,
+                "buildr",
+                "bsk_test_server_secret_1234567890",
+                json!({"origin":format!("http://{address}"),"owner_subject":remote_owner.to_string()}),
+            ),
+            (
+                provider_id,
+                "openai",
+                "sk-test_server_secret_1234567890",
+                json!({"origin":"https://api.openai.com"}),
+            ),
+        ] {
+            sqlx::query("INSERT INTO org_integrations(id,org_id,kind,name,secret_ciphertext,metadata,created_by) VALUES($1,$2,$3,'Fixture connection',$4,$5,$6)")
+                .bind(id).bind(org_id).bind(kind).bind(crate::integrations::encrypt_secret(&state,org_id,id,kind,secret).unwrap()).bind(metadata).bind(actor.user_id).execute(&pool).await.unwrap();
+        }
+        sqlx::query("INSERT INTO projects(id,org_id,name,repo,source_kind,integration_id,created_by) VALUES($1,$2,'Fixture project','test/app','repo',$3,$4)")
+            .bind(project_id).bind(org_id).bind(buildr_id).bind(actor.user_id).execute(&pool).await.unwrap();
+        admin.close().await;
+        Self {
+            router: crate::routes(state.clone()),
+            state,
+            pool,
+            runtime,
+            org_id,
+            key: actor.key.clone(),
+            read_key,
+            actor,
+            project_id,
+            buildr_id,
+            provider_id,
+            remote,
+            database_guard,
+        }
+    }
+
+    async fn insert_actor(pool: &PgPool, org_id: Uuid, role: &str, scope: &str) -> Actor {
+        let user_id = Uuid::new_v4();
+        let membership_id = Uuid::new_v4();
+        let email = format!("{user_id}@example.test");
+        sqlx::query("INSERT INTO users(id,email,display_name) VALUES($1,$2,'Fixture user')")
+            .bind(user_id)
+            .bind(&email)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO memberships(id,org_id,user_id,role) VALUES($1,$2,$3,$4)")
+            .bind(membership_id)
+            .bind(org_id)
+            .bind(user_id)
+            .bind(role)
+            .execute(pool)
+            .await
+            .unwrap();
+        let cookie = format!("test_session_{}", Uuid::new_v4().simple());
+        let csrf = crate::auth::key_hash(&format!("csrf:{cookie}"));
+        sqlx::query("INSERT INTO auth_sessions(id,user_id,token_hash,csrf_hash,expires_at) VALUES($1,$2,$3,$4,now()+interval '1 hour')").bind(Uuid::new_v4()).bind(user_id).bind(crate::auth::key_hash(&cookie)).bind(crate::auth::key_hash(&csrf)).execute(pool).await.unwrap();
+        let mut actor = Actor {
+            user_id,
+            membership_id,
+            org_id,
+            key_id: Uuid::nil(),
+            key: String::new(),
+            cookie,
+            csrf,
+            email,
+        };
+        let (id, key) = Self::insert_key(pool, &actor, scope).await;
+        actor.key_id = id;
+        actor.key = key;
+        actor
+    }
+
+    async fn insert_key(pool: &PgPool, actor: &Actor, scope: &str) -> (Uuid, String) {
+        let id = Uuid::new_v4();
+        let key = format!("sbe_test_{}", Uuid::new_v4().simple());
+        sqlx::query("INSERT INTO api_keys(id,name,key_hash,scope,org_id,user_id,membership_id,membership_version,expires_at) VALUES($1,'Fixture key',$2,$3,$4,$5,$6,1,now()+interval '1 hour')")
+            .bind(id).bind(crate::auth::key_hash(&key)).bind(scope).bind(actor.org_id).bind(actor.user_id).bind(actor.membership_id).execute(pool).await.unwrap();
+        (id, key)
+    }
+
+    pub async fn actor(&self, org_id: Uuid, role: &str, scope: &str) -> Actor {
+        Self::insert_actor(&self.pool, org_id, role, scope).await
+    }
+    pub async fn additional_key(&self, actor: &Actor, scope: &str) -> String {
+        Self::insert_key(&self.pool, actor, scope).await.1
+    }
+    pub async fn single_runtime(&self) -> PgPool {
+        let role = self.database_guard.role.clone();
+        PgPoolOptions::new()
+            .max_connections(1)
+            .after_connect(move |connection, _| {
+                let command = format!("SET ROLE {role}");
+                Box::pin(async move {
+                    sqlx::query(&command).execute(connection).await?;
+                    Ok(())
+                })
+            })
+            .connect_with((*self.runtime.connect_options()).clone())
+            .await
+            .unwrap()
+    }
+    pub async fn organization(&self) -> Uuid {
+        let id = Uuid::new_v4();
+        sqlx::query("INSERT INTO organizations(id,name) VALUES($1,'Other organization')")
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .unwrap();
+        id
+    }
+    pub fn path(&self, path: &str) -> String {
+        format!("/api/v2/orgs/{}{path}", self.org_id)
+    }
+    pub async fn request(
+        &self,
+        method: &str,
+        path: &str,
+        key: Option<&str>,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let path = if path.starts_with("/api/")
+            || path.starts_with("/auth/")
+            || path.starts_with("/health/")
+        {
+            path.to_owned()
+        } else {
+            self.path(path)
+        };
+        let mut headers = vec![];
+        if let Some(key) = key {
+            headers.push(("authorization", format!("Bearer {key}")));
+        }
+        self.request_headers(method, &path, &headers, body).await
+    }
+    pub async fn browser(
+        &self,
+        actor: &Actor,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let path = if path.starts_with("/api/") || path.starts_with("/auth/") {
+            path.to_owned()
+        } else {
+            format!("/api/v2/orgs/{}{path}", actor.org_id)
+        };
+        self.request_headers(
+            method,
+            &path,
+            &[
+                ("cookie", format!("starkbot_session={}", actor.cookie)),
+                ("x-csrf-token", actor.csrf.clone()),
+            ],
+            body,
+        )
+        .await
+    }
+    pub async fn request_headers(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &[(&str, String)],
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut request = Request::builder().method(method).uri(path);
+        for (name, value) in headers {
+            request = request.header(*name, value);
+        }
+        let body = match body {
+            Some(value) => {
+                request = request.header("content-type", "application/json");
+                Body::from(value.to_string())
+            }
+            None => Body::empty(),
+        };
+        let response = self
+            .router
+            .clone()
+            .oneshot(request.body(body).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 4 * 1024 * 1024)
+            .await
+            .unwrap();
+        let body = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| json!({"raw":String::from_utf8_lossy(&bytes)}));
+        (status, body)
+    }
+    pub async fn command_as(
+        &self,
+        actor: &Actor,
+        id: Uuid,
+        operation: &str,
+        resource: Uuid,
+        payload: Value,
+    ) -> (StatusCode, Value) {
+        self.request(
+            "POST",
+            &format!("/api/v2/orgs/{}/commands", actor.org_id),
+            Some(&actor.key),
+            Some(json!({"id":id,"operation":operation,"resource_id":resource,"payload":payload})),
+        )
+        .await
+    }
+    pub async fn command(&self, operation: &str, resource: Uuid, payload: Value) -> Value {
+        let (status, body) = self
+            .command_as(&self.actor, Uuid::new_v4(), operation, resource, payload)
+            .await;
+        assert!(status.is_success(), "{operation}: {status}: {body}");
+        body
+    }
+    pub async fn session(&self) -> Uuid {
+        let (status, body) = self.request("POST", "/sessions", Some(&self.key), Some(json!({"repo":"test/app","provider":"openai","model":"test-model","project_id":self.project_id}))).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        serde_json::from_value(body["id"].clone()).unwrap()
+    }
+    pub async fn running_run(&self, session: Uuid, run: Uuid, fence: i64) {
+        sqlx::query("INSERT INTO runs(id,session_id,org_id,user_id,membership_id,membership_version,credential_id,credential_kind,integration_id,integration_version,provider_integration_id,provider_integration_version,status,fence) VALUES($1,$2,$3,$4,$5,1,$6,'api_key',$7,1,$8,1,'running',$9)")
+            .bind(run).bind(session).bind(self.org_id).bind(self.actor.user_id).bind(self.actor.membership_id).bind(self.actor.key_id)
+            .bind(self.buildr_id).bind(self.provider_id).bind(fence).execute(&self.pool).await.unwrap();
+    }
+    pub async fn controller_origin(&mut self, origin: &str) {
+        let mut config = (*self.state.config).clone();
+        config.buildr_base_url = origin.to_owned();
+        self.state.config = std::sync::Arc::new(config);
+        sqlx::query("UPDATE org_integrations SET metadata=jsonb_set(metadata,'{origin}',to_jsonb($2::text)) WHERE id=$1")
+            .bind(self.buildr_id).bind(origin).execute(&self.pool).await.unwrap();
+        self.router = crate::routes(self.state.clone());
+    }
+    pub async fn cleanup(mut self) {
+        self.state.shutdown.cancel();
+        self.remote.abort();
+        self.runtime.close().await;
+        self.pool.close().await;
+        self.database_guard.clean().await.unwrap();
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        self.state.shutdown.cancel();
+        self.remote.abort();
+    }
+}

@@ -3,6 +3,13 @@
 # Render runs x86 Linux. Override only the build-stage platform on ARM workstations
 # to cross-compile natively instead of running the Rust compiler under emulation.
 ARG BUILDER_PLATFORM=linux/amd64
+FROM --platform=${BUILDER_PLATFORM} node:22-bookworm-slim AS frontend
+WORKDIR /web
+COPY web/package.json web/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+COPY web/ ./
+RUN npm run build
+
 FROM --platform=${BUILDER_PLATFORM} rust:1.91.0-slim-bookworm AS builder
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates git gcc-x86-64-linux-gnu libc6-dev-amd64-cross && rm -rf /var/lib/apt/lists/*
 RUN rustup target add x86_64-unknown-linux-gnu
@@ -22,8 +29,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     && groupadd --gid 10001 starkbot && useradd --uid 10001 --gid 10001 --create-home --home-dir /home/starkbot --shell /bin/sh starkbot \
     && install -d -o 10001 -g 10001 -m 0700 /home/starkbot/.ssh
 COPY --from=builder --chown=10001:10001 /src/target/x86_64-unknown-linux-gnu/release/web /src/target/x86_64-unknown-linux-gnu/release/migrate /src/target/x86_64-unknown-linux-gnu/release/admin-key /usr/local/bin/
+COPY --from=frontend --chown=10001:10001 /web/dist /opt/starkbot/web
 USER 10001:10001
 WORKDIR /tmp
-ENV HOME=/home/starkbot HOST=0.0.0.0 PORT=8080 RUST_LOG=info
+ENV HOME=/home/starkbot WEB_ASSETS_DIR=/opt/starkbot/web HOST=0.0.0.0 PORT=8080 RUST_LOG=info
 EXPOSE 8080
 CMD ["/usr/local/bin/web"]

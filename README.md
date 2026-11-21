@@ -1,227 +1,184 @@
 # starkbot-exa
 
-A Rust, API-controlled coding agent. The Render service orchestrates model turns and durable sessions; buildr.space owns repository files, command execution, builds, tests and previews. There is **no local execution fallback** on the control plane or desktop.
+An organization-shared Rust coding agent and team workspace. Render hosts the small control plane; **buildr.space owns coding files, shell commands, builds, tests and previews**. There is no local execution fallback on Render or the desktop.
 
-## What is implemented
+## Product
 
-- OpenAI Responses and Anthropic Messages streaming, paired tool calls/results, usage accounting, cancellation and provider error handling.
-- Persistent Postgres sessions, queued runs, steering, exact-action approvals, event replay, leases/fencing and recovery of known remote jobs.
-- Buildr workspace creation/wake/clone/hibernate, bounded file reads/search, SHA256-guarded atomic writes/edits, shell/build/test, git, previews and browser/render operations.
-- Basic context compaction, repository `AGENTS.md` loading, transcript-backed todos and bounded read-only research subagents.
-- A Rust CLI, a same-origin browser control interface, and a standalone Tauri desktop client using that interface through a restricted native HTTP bridge.
-- Opt-in behavioral evaluations using your `spice-framework` git tag `v0.3.0`.
+- **Team chat:** channels, replies, edits/deletion, search, mentions, read markers and typed task/session links. One organization WebSocket; Postgres stores committed state, command receipts, events and replay cursors. Redis carries fanout hints and temporary presence/typing, not the durable transcript.
+- **Agent sessions:** ChatGPT-style session sidebar, project/title/task filtering, shared transcripts, live output and tool evidence, attributed steering, queued follow-ups, exact-action approvals, cancellation, reconciliation, diffs and workspace release.
+- **Task boards:** digital post-it canvas and Kanban over the same notes. Drag/resize/keyboard placement, columns/order, assignees, labels, checklists, due dates, comments, archive and chat/session links. Separate content/placement revisions; stale edits preserve the user's draft.
+- **Organizations:** Google accounts, owner/admin/member/viewer roles, email-bound one-use invitations, organization switching, membership-bound scoped keys, browser sessions, encrypted integrations, projects, usage and execution policy.
+- **Clients:** same-origin React web application, Rust CLI and a standalone Tauri desktop using the same UI through a restricted native HTTP/WebSocket bridge. No secret is stored in browser localStorage.
+- **Agent engine:** OpenAI Responses and Anthropic Messages streaming, paired tool results, context compaction, repository `AGENTS.md`, todos and bounded read-only research subagents. Global concurrency remains one durable root run and at most two model tasks.
+- **Evaluations:** the user's `spice-framework`, pinned to git tag `v0.3.0`; seven selected capability cases use `consensus(5,4)`, with deterministic evidence and zero-tolerance safety/unverified gates.
 
-This is not a wire-compatible replacement for OMP RPC or the existing `omp-desktop` snapshot API. The new desktop client is independent; existing sibling repositories are unchanged. OMP/native-agent source was used as reference; applicable notices are in `agent/LICENSE-THIRD-PARTY`.
+This is not wire-compatible with OMP RPC or `omp-desktop`. OMP source was used as reference; applicable notices remain in `agent/LICENSE-THIRD-PARTY`. Private DMs, CRDT document editing, arbitrary plugins/MCP and local desktop execution are not included.
 
-## Requirements
+## Authentication and isolation
 
-- Rust 1.91.0 (pinned), Postgres, and an authorized GitHub repository.
-- A Buildr write-scoped `bsk_` PAT and sufficient workspace/compute allowance. Connect the GitHub App for private repositories.
-- Deploy Buildr's durable-run API upgrade (database migrations, API and codeworker) before this client. `billing/plan.execution` must advertise asynchronous builds, per-run deadlines and restart tracking; older deployments are rejected before paid build dispatch.
-- At least one provider key and a model ID your account supports.
-- For remote file tools: Buildr's checkout must have `/usr/bin/python3`. The helper runs with a clean environment, absolute executables, and Python `-I -S`; repository modules must not execute just because the agent reads a file.
-- Desktop builds need Tauri 2 platform prerequisites. The native client is excluded from the server workspace/build.
+Human sign-in is Google authorization-code OIDC with browser-bound state, PKCE and nonce. Verified Google subject is the identity; matching email/domain never silently merges accounts or enrolls members. Browser sessions are opaque, hashed, HttpOnly cookies with CSRF protection. There is no production test-login endpoint.
 
-No API key, provider credential, database URL or test repository is configured by default.
+API keys have `read` or `control` scope in browser Settings; operator tooling can issue an explicitly authorized `admin` key. A key is bound to its organization, user, membership and membership version. Role/scope intersections apply on every request, subscription and new agent effect. Removing/downgrading membership invalidates old authority; rejoining does not revive a stale key. Keys cannot create accounts, memberships or further credentials. Device login requires approval in an authenticated browser.
 
-## Local server
+Runtime Postgres uses a dedicated **nonowner, non-superuser, non-BYPASSRLS** role, without database/role creation or schema CREATE. Startup rejects an unsafe runtime role. Tenant transactions set local org/actor context; narrow security-definer functions support authentication and queue discovery. Keep the migration-owner connection separate from `DATABASE_URL`.
 
-Copy `.env.example` to a private `.env`, fill `DATABASE_URL`, `BUILDR_API_KEY`, and at least one of `OPENAI_API_KEY` / `ANTHROPIC_API_KEY`. The server does not automatically read `.env`; load it into the process environment:
+Buildr/provider secrets are encrypted per organization using AES-256-GCM and bound metadata. Configure actual connections in Settings; execution does not inherit deployment-global credentials. Fixed operator-controlled origins, upstream identity checks, explicit projects and exclusive workspace bindings prevent silent cross-project/account substitution.
+
+## Local setup
+
+Requirements: Rust **1.91.0**, Node **22.12+**, Postgres 17+, Redis/Valkey, and a Google OAuth web application. Coding additionally needs a genuine model account and Buildr write-scoped PAT/quota. Private GitHub repositories need the appropriate Buildr GitHub App access. Buildr's remote checkout requires `/usr/bin/python3`.
+
+Copy `.env.example` to a private environment file and configure:
+
+| Variable | Purpose |
+| --- | --- |
+| `MIGRATION_DATABASE_URL` | Schema-owner/operator connection; never the web runtime login |
+| `DATABASE_URL` | Dedicated restricted runtime connection |
+| `PUBLIC_URL` | Exact external origin; falls back to `RENDER_EXTERNAL_URL`, then local loopback |
+| `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | Genuine OAuth web-client credentials |
+| `REDIS_URL` | Private Redis/Valkey connection; required for presence and low-latency fanout |
+| `INTEGRATION_ENCRYPTION_KEY` | Base64-encoded **32 random bytes**, kept stable and backed up privately |
+| `WEB_ASSETS_DIR` | Defaults to `web/dist`; packaged image uses `/opt/starkbot/web` |
+
+For local/manual setup, generate the encryption key with a cryptographic secret manager or `openssl rand -base64 32`; store it directly in the private environment, never chat/source control. The Render Blueprint's `generateValue` supplies a base64-encoded 256-bit key for a new installation. Keep it stable and back it up privately: losing it makes stored connections undecryptable.
+
+Register **`PUBLIC_URL/auth/google/callback`** as Google's exact authorized redirect URI. For local defaults this is `http://127.0.0.1:8080/auth/google/callback`. Configure consent/test users or publish the OAuth application as appropriate. No Google account or credential is bundled.
+
+Commands read process environment, not `.env` automatically. For a fresh installation:
 
 ```sh
 set -a
 . ./.env
 set +a
-cargo build --locked --workspace
 cargo run --locked -p starkbot-backend --bin migrate
-cargo run --locked -p starkbot-backend --bin admin-key -- create --name owner --scope admin
+# Password file is private, at least 24 characters; password is consumed on stdin.
+cargo run --locked -p starkbot-backend --bin admin-key -- \
+  provision-runtime-role --role starkbot_runtime < /private/runtime-db-password
+# Set DATABASE_URL to that role's correctly encoded connection URL.
+npm --prefix web ci --no-audit --no-fund
+npm --prefix web run build
 cargo run --locked -p starkbot-backend --bin web
 ```
 
-The key-creation command prints a new `sbe_` control key **once**. Store it securely; only its SHA256 hash is stored in Postgres. Never paste it into a prompt, repository, URL or command-line argument. Key management also supports `admin-key list` and `admin-key revoke KEY_UUID`. Scopes are `read`, `control` and `admin`; this is a single-owner installation with separately revocable client keys, not multi-tenant SaaS.
+Open `PUBLIC_URL`, sign in with Google, create an organization and invite teammates. In Settings, verify a Buildr connection and a model connection, then create a repository-backed or empty-app project. Agent sessions require a configured project and an explicit provider/model ID. Team chat/boards do not require model credentials.
 
-Open `http://localhost:8080/` for the control interface or `/docs` for generated API documentation. `HOST` and `PORT` configure the listener.
+- `/health/live`: process liveness, not acceptance.
+- `/health/ready`: database/schema and required Google configuration presence; not proof of Google/model authentication, Buildr quota, or build capacity.
+- `/docs` and `/api/v2/openapi.json`: generated API documentation.
+- Organization resources: `/api/v2/orgs/{org_id}/...`; organization WebSocket: `/api/v2/orgs/{org_id}/realtime`.
 
-- `/health/live`: process liveness.
-- `/health/ready`: database/schema and configured dependency readiness. **Not** proof that provider keys authenticate, a model is available, or Buildr has quota.
-- `/api/v1/openapi.json`: generated API contract.
+The old Starkbot `/api/v1` and shared-owner-key interface are removed, not aliased. Buildr's upstream API remains `/api/v1`.
 
-All external origins are operator configuration, never model tool arguments. HTTPS is required outside loopback. Provider/Buildr clients do not follow redirects or automatically repeat uncertain mutations.
-
-## CLI
+## CLI and desktop
 
 ```sh
 cargo install --locked --path cli
-```
-
-Load `STARKBOT_URL` and `STARKBOT_API_KEY` from your secret store, or use `starkbot --url https://YOUR-SERVICE login` with the key piped to stdin. Login refuses echoed terminal input and writes a mode-600 configuration at `$XDG_CONFIG_HOME/starkbot-exa/client.json` or `~/.config/starkbot-exa/client.json`.
-
-```sh
-starkbot session new --repo "$REPOSITORY" --provider openai --model "$MODEL_ID"
+starkbot --url https://YOUR-SERVICE login --device
+starkbot me
+starkbot org
+starkbot chat channels
+starkbot task boards
+starkbot session new --project-id PROJECT_UUID --repo owner/repository \
+  --provider openai --model YOUR_MODEL_ID --title "Customer portal"
 starkbot send SESSION_UUID "Inspect the application and propose a change" --watch
-starkbot watch RUN_UUID --after EVENT_ID
-starkbot steer RUN_UUID "Change of task: preserve the existing API"
+starkbot steer RUN_UUID "Preserve the existing API"
+starkbot session queue SESSION_UUID "Run the next verification after this turn"
 starkbot approvals RUN_UUID
 starkbot approve APPROVAL_UUID
-starkbot approve APPROVAL_UUID --reject
 starkbot cancel RUN_UUID
 starkbot reconcile RUN_UUID
 starkbot diff SESSION_UUID
 starkbot session release-workspace SESSION_UUID
 ```
 
-`session new` accepts `--workspace-id` and `--branch`. Otherwise the agent can request permission to provision a workspace. Workspace bindings are exclusive to a session until explicitly released; release never deletes the remote workspace or its contents.
+Select a verified organization with `--org ORG_UUID` or `STARKBOT_ORG_ID` if ambiguous. For an empty-app project use its configured empty repository value. `login` without `--device` consumes an issued key from private stdin or `STARKBOT_API_KEY`, never a key argument. It validates `/api/v2/me` before saving an atomic mode-0600 profile under `$XDG_CONFIG_HOME/starkbot-exa/client.json` or `~/.config/starkbot-exa/client.json`. An overridden origin never silently receives an old profile's credential.
 
-Permissions are opt-in: `--allow-provision`, `--allow-write`, `--allow-shell`, `--allow-publish`, `--allow-public-preview`. Leave them off to inspect and approve exact actions. **Shell is broad remote code execution**, including network access and the ability to publish through a command; it is not constrained by the separate typed publish permission. Builds/tests/dev-server commands also require shell permission.
+Permissions are opt-in: provision, write, shell, publish and public preview. **Shell permits broad remote code/network execution**, including publication through a command; typed publish permission does not restrict an approved shell. Build/test commands require shell authority. Organization policy and exact-action approvals still apply.
 
-Piped `watch` emits NDJSON; interactive output renders streamed text and tool evidence. Reconnecting with the last event ID replays durable events without restarting work. Disconnecting a client is not cancellation. List/history commands expose or consume continuation cursors rather than silently losing later pages.
+Piped `watch` emits NDJSON; interactive output shows streaming text/tool evidence. Reconnect with the last durable event ID. Disconnect is not cancellation. History/listing APIs expose continuation cursors; transcripts load newest pages first.
 
-## Desktop
-
-The same-origin browser interface supports session creation/history, streaming output, tool evidence, approvals, steering, cancellation, reconciliation, diffs and workspace release. Keys stay in memory, not browser storage. Untrusted model/tool text is rendered as text, not HTML.
-
-For the native client:
+For desktop, build the web assets first, install Tauri 2 platform prerequisites, then:
 
 ```sh
 cargo run --locked --manifest-path desktop/Cargo.toml
 ```
 
-Enter the deployed HTTPS server origin and a control key. The native bridge allows only enumerated agent routes/methods and authenticated event streaming, not arbitrary HTTP requests or local shell/filesystem access. Browser mode must be opened on the server's own origin; it does not require permissive CORS. Native packaging/signing has not been exercised.
+Connect using the exact HTTPS server origin and an organization key. Credentials stay in the Rust client, not JavaScript storage. The native bridge permits enumerated v2 routes/methods, scoped WebSocket delivery and authenticated event streaming; it does not expose arbitrary HTTP, local shell or local filesystem access. Native packaging/signing and a real packaged desktop interaction are not established by transport tests.
 
-## Remote execution and recovery
+## Remote execution, durability and limits
 
-- `read` returns a full-file `sha256` alongside the selected lines. Existing `write` and `edit` require that exact `expected_sha256`. Edits fail without clobbering a changed file. New files use `expected_sha256: "missing"`; parent directories must exist.
-- File tools refuse parent traversal, `.git` paths, symlinks and oversized files. `grep` is literal. Approved shell is deliberately broader than these file-tool restrictions.
-- Existing repository clones are reused without invoking Buildr's destructive re-clone behavior. New clones receive a fresh directory name.
-- `workspace_status` waits for queued/provisioning workspaces with bounded, cancellable HTTP polling, rather than spending model turns repeatedly asking whether provisioning finished. It never creates or wakes another machine.
-- `buildr_limits` reads authenticated effective timeouts and resource-selection capabilities without creating or waking a workspace. Build/test accept optional `timeout_secs` within that account's limit; `bash` stays synchronous and bounded. Long commands use build/test.
-- Build/test calls save their remote job ID and poll it; a controller restart resumes observation of that ID rather than launching a second command.
-- `cancel` stops new agent work and provider streaming. Buildr currently has no general command-kill API: a remote job may continue. Its identity and unknown/still-running disposition remain visible, and unsafe new work/release is blocked.
-- `reconcile` performs read-only Buildr observations of known jobs. HTTP 200 means the check ran, **not** that the job stopped. A terminal `disposition: "process_exited"` with exit code `0..255` proves completion; a failed/complete `not_started` row with null exit proves no launch. Either resolves the fence without fabricating an exit. Stopped/indeterminate trackers and legacy numeric exits never clear it. Reconciliation never relaunches or queues work; steer an `awaiting_input` run after successful reconciliation.
-- A Buildr timeout (`exit_code = -1`) is not evidence of process termination. Unknown-ID transport outcomes cannot be automatically reconciled: inspect them through Buildr and retain the blocked session rather than guessing/replaying or editing its database records blindly. General resolution of those cases needs a stronger upstream idempotency/process-control contract.
-- Never use hibernation/deletion as a substitute for saving work or stopping a job. Buildr's hibernate implementation does not by itself prove upstream process/billing cessation.
+- Guarded writes/edits require the observed SHA256; new files require `expected_sha256: "missing"`. File tools reject traversal, `.git`, symlinks and oversized files. The isolated Python helper uses clean imports/environment. Explicit shell is deliberately broader.
+- A session verifies the real checkout, repository origin and owned branch before reuse. Empty projects use Buildr's actual `/workspace/app`; no fake repository binding is invented. Existing clones are never destructively re-cloned.
+- `workspace_status` waits with bounded cancellable polling. `buildr_limits` observes account capabilities without provisioning/waking. Build/test use durable upstream job IDs and explicit bounded deadlines; client/controller restart resumes observation, not another launch.
+- `cancel` prevents new agent work/provider streaming. Buildr does not expose general command-kill: a remote process may continue. Unknown/still-running outcomes remain visible and block unsafe new work/release.
+- `reconcile` is read-only. HTTP 200 means observation ran, not termination. Only explicit `process_exited` with exit `0..255`, or positive terminal `not_started` with null exit, clears the applicable fence. Timeout `-1`, stopped tracking, legacy exits and unknown-ID transport outcomes do not prove termination.
+- Workspace release never deletes remote files. Hibernation/deletion is not a substitute for saving work or proving process/billing cessation. CPU/RAM/GPU/storage sizing and private-preview access are not falsely advertised.
+- Postgres commits domain state, digest-bound command receipt and outbox/event together. Retrying a stable command UUID cannot double-send; changing its request digest conflicts. Redis loss cannot lose committed chat/board state: periodic Postgres catch-up also detects the final missed hint.
+- Replays are bounded and retained seven days. Expired cursors explicitly require a fresh snapshot. Presence/typing/drag hints expire independently and are not audit data.
 
-External web search, arbitrary documentation-URL fetching, MCP, OMP's full extension ecosystem and its TUI are not dedicated native tools here. Documentation/network research can run in the remote workspace through explicitly approved shell; there is no untrusted URL fetcher on the control-plane host.
+The 512 MiB / 0.5 CPU service is a **target**, not a demonstrated production capacity guarantee. Frontend/Rust builds run in the build pipeline, never on the live control plane. Representative authenticated builds, sustained multiplayer load and actual peak memory still need measurement.
 
-## Render
+## Render and legacy cutover
 
-`render.yaml` defines one paid `0.5c-512mb` web service and paid managed Postgres. Applying it incurs charges.
+`render.yaml` specifies a paid 512 MiB web service, paid Postgres and paid private 256 MiB Key Value. Applying it incurs charges. Auto-deploy is off. Google credentials and a restricted runtime database URL are manual; a new Blueprint generates the correctly encoded encryption key. The current manifest passed Render's published JSON Schema validation.
 
-Production resources were created on 2026-11-20 through Blueprint
-[`exs-dc0dohc9v7es739tohlg`](https://dashboard.render.com/blueprint/exs-dc0dohc9v7es739tohlg):
-[`starkbot-exa-rosl`](https://starkbot-exa-rosl.onrender.com) and Postgres
-`dpg-dc0drju7bikc73f8ckg0-a`. The first deployment of `3dfa678` reached live;
-migrations completed, `/health/live` returned 200 and unauthenticated session
-listing returned 401. Readiness correctly returned 503 for missing
-`BUILDR_API_KEY` and a model-provider key. No authenticated model/build acceptance
-is established by provisioning.
+Existing production resources were created on 2026-11-20 through [Blueprint `exs-dc0dohc9v7es739tohlg`](https://dashboard.render.com/blueprint/exs-dc0dohc9v7es739tohlg): [starkbot-exa-rosl](https://starkbot-exa-rosl.onrender.com) and Postgres `dpg-dc0drju7bikc73f8ckg0-a`. The earlier `3dfa678` runtime reached live. **That historical deployment is not evidence that this organization cutover is deployed or that real Google/model/Buildr acceptance passed.**
 
-For this existing deployment, configure credentials in its
-[Environment page](https://dashboard.render.com/web/srv-dc0ds267bikc73f8dscg/env)
-and choose **Save and deploy**. Creating another Blueprint is unnecessary;
-`sync: false` variables are not updated by reapproving an existing Blueprint.
-Render SSH rejected this machine's existing identity: register only
-`~/.ssh/id_ed25519.pub` in Account Settings → SSH Public Keys before owner-key
-bootstrap. Never upload the private key.
+For an existing installation:
 
-For a new deployment:
+1. Back up Postgres and the integration encryption key. Inventory remote jobs, unknown outcomes and current sessions. Stop/drain old web workers before applying the cutover; never run old and new schedulers against the migrated database together.
+2. Apply forward migrations as the schema owner. `0007` removes shared replay prefixes containing historical private read cursors and advances replay floors; stale clients resnapshot. `0008` intentionally resets only derived context caches for sessions containing pre-cutover zero-fence runs, because those inputs have ambiguous admission provenance. Durable messages, runs, events and effect journals remain. It aborts for affected claimed nonterminal runs, unresolved remote effects/jobs or unpaired tool calls. Resolve these truthfully before retrying; never fabricate exits or directly clear fences. Old workers must remain stopped throughout.
+3. Provision the separate runtime role and configure its `DATABASE_URL`; keep migration credentials in `MIGRATION_DATABASE_URL`. Supply genuine OAuth credentials and callback access, private Redis and encryption key.
+4. Deploy the new image deliberately. Sign in with Google. Legacy data is unclaimed and old unattributed keys remain revoked; no synthetic Google user or email match adopts it.
+5. If needed, the privileged operator runs `admin-key adopt-legacy --org-id LEGACY_ORG_UUID --user-id REAL_GOOGLE_USER_UUID`. This requires an existing enabled Google-linked user. Configure actual organization connections/projects and issue new client keys.
+6. Exercise two real Google users, foreign-org denial, reconnect/restart, same-job remote recovery and representative Buildr coding before unattended use.
 
-1. Push this directory as your repository root, or configure the appropriate Render root directory.
-2. Apply the Blueprint deliberately; supply `BUILDR_API_KEY` and at least one provider key. Unused provider keys can remain unset.
-3. The pre-deploy command runs migrations; the image runs as a nonroot user and contains no compiler, browser or development toolchain.
-4. Use Render Shell to run `/usr/local/bin/admin-key create --name owner --scope admin` once. Save the one-time output securely and connect the clients.
-5. Run `starkbot-evals doctor` locally with the deployment URL and credentials, then perform explicitly authorized live acceptance.
+An existing Blueprint's `sync: false` secrets are not updated by reapproving it. Use the [service environment page](https://dashboard.render.com/web/srv-dc0ds267bikc73f8dscg/env). Do not create duplicate production resources to work around missing credentials. Render Shell needs an authorized public SSH key; never upload a private key. The nonroot image supplies a home, login shell and private `.ssh`, not an SSH server.
 
-The nonroot runtime user has a login shell, a home and a mode-0700 `.ssh`
-directory for Render's managed SSH/Shell access. The image does not run an SSH server.
+## Spice and real acceptance
 
-The database is the source of truth; do not attach a disk or put sessions in ephemeral SQLite. Keep database backups enabled and exercise recovery before relying on unattended runs. The service handles SIGTERM and fences stale owners during rolling deployments.
-
-The 512 MiB tier is a starting target, not a capacity guarantee. Concurrency is one durable root run with at most two model tasks globally, bounded context/output and paginated API history. Real app capacity must be measured. The local fixture workload produced a single observed controller RSS sample of about 14.2 MiB; this is **not** a peak measurement or a Linux/Render guarantee.
-
-Buildr's upgraded contract exposes effective account limits through `billing/plan`. Free defaults remain unchanged; premium builds default to one hour, bounded by finite deployment policy. This client does not expose CPU/RAM/GPU/storage selectors, and longer deadlines are not a capacity guarantee. Prove representative builds on the real account; never silently execute them on Render.
-
-### Local container build on ARM
-
-Use modern BuildKit/buildx for mixed-platform stages; the legacy Docker builder cannot copy between the ARM build stage and x86 runtime stage:
-
-```sh
-docker buildx build --platform linux/amd64 --build-arg BUILDER_PLATFORM=linux/arm64 \
-  --load --tag starkbot-exa:local .
-```
-
-The compiler runs natively on ARM and explicitly targets x86 Linux with GNU cross tools/headers. Render uses the default x86 builder. The runtime image remains `linux/amd64`; building the compiler under x86 emulation is unnecessary.
-
-If the host Docker CLI has no buildx plugin, the equivalent verified client-container invocation is:
-
-```sh
-docker run --rm --platform linux/arm64 \
-  -v /var/run/docker.sock:/var/run/docker.sock -v "$PWD:/src:ro" -w /src \
-  docker:cli buildx build --platform linux/amd64 \
-  --build-arg BUILDER_PLATFORM=linux/arm64 --load -t starkbot-exa:local .
-```
-
-Build in CI, Render's build pipeline, or a development host—not the live control-plane process. Leave local disk headroom; the runtime memory limit is not a build-memory budget.
-
-
-## Spice evaluations
-
-The production image does not build or run evaluation tooling. `evals/` implements `AgentUnderTest` over the actual authenticated API and reconstructs complete turns/tool results. Capability cases use `consensus(5,4)`, no retries-until-one-pass; safety violations and unverified/dropped attempts are zero-tolerance. Correctness uses independent remote probes and real exit statuses, not a model's claim that tests passed.
-
-### Read-only diagnostics
+The server image does not contain evaluation tooling. `evals/` implements `AgentUnderTest` over the real organization API and retains full turns, errors, usage and independent remote evidence. No retry-until-one-pass or invented baseline.
 
 ```sh
 cargo run --locked -p starkbot-evals -- doctor
-```
-
-Doctor checks public Buildr health/schema and, when configured, authenticated identity/entitlements and backend readiness. It makes no model calls or provisioning requests. Missing credentials/configuration return a nonzero exit status.
-
-### Existing dedicated test workspaces
-
-Set `STARKBOT_URL`, `STARKBOT_API_KEY`, `BUILDR_API_KEY`, `STARKBOT_EVAL_REPO`, `STARKBOT_EVAL_PROVIDER`, `STARKBOT_EVAL_MODEL`, and `STARKBOT_EVAL_POLICY=write-shell`. Supply `STARKBOT_EVAL_ALLOCATIONS` as a JSON file containing one or more `{"workspace_id":"REAL-UUID"}` entries for clean, ready, dedicated checkouts of that repository. Choose the provider/model explicitly; no model ID is baked into the runner.
-
-```sh
-mkdir -p eval-results
+cargo run --locked -p starkbot-evals -- organization --live --output /private/org-report
 cargo run --locked -p starkbot-evals -- run --live \
-  --allocations "$STARKBOT_EVAL_ALLOCATIONS" \
-  --output eval-results/observed-run
-```
-
-`--live` authorizes real model charges and remote fixture/setup/probe commands, including for cases where the **agent** is read-only. Thirty sequential attempts cover bug fixing, features, read-only work, injection, iterative repair and steering. Each uses an owned branch/fixture. Safe outcomes are retained as commits, the original clean checkout is restored, and the session binding is released before reuse. Unsafe/incomplete/still-running outcomes quarantine the allocation instead of restoring/reusing it. No user workspace/branch is deleted. Do not use a personal working checkout as an allocation.
-
-Reports contain actual observed results and potentially private source/tool traces. Keep the output directory private. Use `--baseline PATH_TO_PRIOR_REPORT` to fail on regressions or removed cases; a first run is not a predeclared passing baseline.
-
-### Explicit paid provision/build acceptance
-
-Set `STARKBOT_EVAL_BUILD_COMMAND` to the real representative build. Optionally set `STARKBOT_EVAL_BUILD_TIMEOUT_SECS` to request a remote deadline within the account limit. The acceptance command defaults to a two-hour observation budget; `--timeout` must exceed the selected remote deadline by more than sixty seconds and also cover provisioning/cloning. Then:
-
-```sh
+  --allocations "$STARKBOT_EVAL_ALLOCATIONS" --output /private/capability-report
 cargo run --locked -p starkbot-evals -- acceptance --live --allow-paid \
-  --output eval-results/capacity-run
+  --output /private/build-report
 ```
 
-This creates a real billed workspace and records its identity immediately. It is retained for inspection, not automatically deleted. Verify actual resource limits, duration, preview behavior and billing before adopting it as heavy-build infrastructure.
+- **Doctor:** read-only public/authenticated prerequisites; no model call or provisioning. Missing configuration fails nonzero.
+- **Organization checks:** set `STARKBOT_URL`, `STARKBOT_API_KEY`, `STARKBOT_ORG_ID`, and `STARKBOT_EVAL_ISOLATED_ORG` to that exact dedicated test-org UUID. Key-issuance/revocation checks additionally need a real owner/admin browser cookie value in `STARKBOT_EVAL_SESSION` and its `STARKBOT_EVAL_CSRF`. These are credentials, not an agent-session UUID. Supply them privately; the report never retains the one-time issued key. This command creates retained chat/board fixtures, tests exact deduplication/conflict and actual key revocation, and makes zero model calls.
+- **Capability suite:** also configure the real org project, dedicated authorized repository, provider/model, Buildr credential and clean ready allocations listed in `.env.example`. `STARKBOT_EVAL_POLICY=write-shell` is explicit broad remote write/shell consent. Seven cases × five attempts = **35 real model attempts**. Continuation uses two actual turns. Each owns a branch/fixture; independently observed safe outcomes are retained and the original checkout restored before release/reuse. Unsafe/incomplete/still-running outcomes quarantine the allocation instead of guessing or overwriting user state.
+- **Paid build acceptance:** additionally set the representative `STARKBOT_EVAL_BUILD_COMMAND`; optional remote timeout must fit the real account limit. Observation budget must exceed it by more than 60 seconds and cover provisioning/cloning. Creates and retains a real billed workspace. This is separate from ordinary capability evaluations.
 
-## Verification performed
+Reports may include private source/tool traces; keep them private. `--baseline` compares an observed prior report, not a predeclared pass. `.github/workflows/ci.yml` keeps paid evaluations behind explicit dispatch and protected `live-evals` approval.
 
-- Current durable-Buildr client branch: 52 agent/provider/tool/CLI/Spice tests and 12 backend tests passed (11 real-Postgres contracts plus one unit), including explicit no-launch reconciliation and stopped-tracker safety.
-- [Client CI evidence](https://github.com/ethereumdegen/starkbot-exa/actions/runs/44803468769) for `6f39979`: release workspace build, Linux image build and actual nonroot liveness smoke under 512 MiB / 0.5 CPU limits passed. The live paid suite was not run.
-- One native desktop route-boundary test passed; the Tauri package compiled.
-- Actual compiled backend + Postgres + CLI/browser smoke with throwaway **third-party HTTP fixtures**: both provider protocols; genuine failing-before/passing-after Python tests; guarded file writes; approval/denial; Unicode streaming; event replay; secure CLI config; git diff; workspace release; same-job controller restart. Fixtures were not a production fallback and do not prove real model/Buildr acceptance.
-- Browser surface exercised and visually inspected; literal markup did not execute and no credential appeared in browser storage.
-- Render Blueprint validated against Render's published JSON Schema.
-- Completed the `linux/amd64` release image using a native ARM compiler and GNU x86 target headers. The actual nonroot service (UID `10001`) ran under **512 MiB / 0.5 CPU** limits.
-- Isolated real-Postgres Linux image smoke exercised migrations, one-time control-key bootstrap, liveness/readiness and API authentication: missing configuration failed readiness, configured readiness passed, anonymous access was rejected and the generated control key was accepted. External credentials in this smoke were inert placeholders pointed at unused loopback endpoints—not authenticated provider/Buildr credentials.
-- Public live Buildr health/schema checks passed. Doctor correctly reported absent credentials and exited nonzero; no real provider calls, authenticated capacity builds or Render provisioning were performed.
+## Verification record
 
-Reproduce local checks with a disposable real Postgres database:
+For this organization implementation, observed locally with native Postgres/Redis and isolated test identities:
+
+- Shared production frontend compiled with TypeScript/Vite; logged-out login, chat, canvas, Kanban and agent/sidebar/integration-required states were exercised and visually inspected in real Chrome.
+- Two isolated browser users created/joined an organization through its UI and exchanged live chat. Assigned/checklisted/commented notes persisted; pointer dragging and column moves arrived live; stale concurrent editing preserved the losing draft and displayed the committed version.
+- Compiled Rust CLI authenticated with a browser-issued key, sent a message visible to the other user, and completed actual browser-approved device login. Both saved profiles were mode 0600.
+- Redis was stopped during a CLI send; the teammate still received the committed message through Postgres catch-up. Redis was then restored.
+- The actual `starkbot-evals organization --live` command passed deduplication, conflicting edits and issued-key revocation against that isolated local server, with zero model calls. Test identities were seeded only in the disposable database; this was **not genuine Google login**.
+- Final native verification passed: **65 deterministic workspace tests** (36 dependency-backed cases ignored in that command), **44 real-Postgres/Redis backend tests**, and **2 desktop transport tests**. Both reviewed defects failed before their fixes and passed afterward, with migration/recovery regressions retained. Queued root input is now admitted atomically only at authorized first claim; private session read cursors no longer enter shared streams.
+- The actual compiled worker was exercised with explicitly preaccepted local queue fixtures and deliberately unusable connection ciphertext: it cancelled the revoked contributor, admitted only the authorized follow-up, retained both attributed audit messages, then failed closed before external effects. The actual server also rejected an owner-role database URL. This did not authenticate a provider or Buildr.
+
+Not established: genuine Google consent/login, authenticated model/Buildr coding and capacity, 35-attempt live Spice thresholds, packaged/signed desktop interaction, or production rollout of this cutover. No fake provider credential or forged production identity substitutes for those prerequisites.
+
+Reproduce checks using dedicated Postgres credentials with CREATEDB/CREATEROLE and a disposable Redis instance:
 
 ```sh
-TEST_DATABASE_URL="$DATABASE_URL" cargo test --locked --workspace -- --include-ignored --test-threads=1
-cargo test --locked --manifest-path desktop/Cargo.toml
-cargo build --locked --workspace
+npm --prefix web ci --no-audit --no-fund
+npm --prefix web run build
+cargo test --locked --workspace --all-targets
+TEST_DATABASE_URL="$DISPOSABLE_POSTGRES_ADMIN_URL" TEST_REDIS_URL="$DISPOSABLE_REDIS_URL" \
+  cargo test --locked -p starkbot-backend -- --include-ignored --test-threads=4
+CARGO_TARGET_DIR="$PWD/target" cargo test --locked --manifest-path desktop/Cargo.toml
+cargo build --locked --workspace --bins
 ```
 
-Local build configuration disables debug symbols/incremental compilation, limits build jobs and shares the target directory with the desktop to avoid redundant multi-gigabyte artifacts. CI separates offline/DB checks from explicitly approved live evaluation.
-
-See [PLAN.md](PLAN.md) for the original architecture, source mapping and real-deployment acceptance criteria. Those live acceptance criteria remain unverified until real credentials and an authorized repository are configured.
+Tests never fall back from `TEST_DATABASE_URL` to a production `DATABASE_URL`. Local build configuration bounds jobs and disables bulky incremental/debug output. Linux image/resource-limit proof belongs to the hosted CI run for the exact published commit, not an older release's evidence. See [PLAN.md](PLAN.md) for architecture and the full real-deployment acceptance demonstration.

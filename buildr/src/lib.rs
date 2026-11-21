@@ -235,9 +235,50 @@ impl BuildrClient {
             });
         Ok(plan)
     }
-    /// Check credential ownership and the requested repository before durable binding.
-    /// An un-cloned workspace is acceptable only when its recorded intent matches.
+    /// Check actual credential ownership and checkout origin before durable binding.
+    /// `repo == ""` means an explicitly selected empty project, never a fallback.
+    /// Create-time repository intent alone is not evidence of a cloned repository.
     pub async fn verify_workspace(&self, id: Uuid, repo: &str) -> Result<Value> {
+        let (workspace, _) = self.workspace_binding(id, repo, None).await?;
+        Ok(workspace)
+    }
+    /// Read-only verification of the dedicated session branch as well as origin.
+    pub async fn verify_workspace_branch(
+        &self,
+        id: Uuid,
+        repo: &str,
+        branch: &str,
+    ) -> Result<Value> {
+        if repo.is_empty() || branch.is_empty() {
+            bail!("a repository and dedicated session branch are required");
+        }
+        let (workspace, _) = self.workspace_binding(id, repo, Some(branch)).await?;
+        Ok(workspace)
+    }
+    /// Verify a provisioning reservation, not a usable checkout. The freshly
+    /// created workspace may still be queued and have no filesystem yet.
+    /// Call strict workspace/branch verification before project file effects.
+    pub async fn verify_workspace_reservation(&self, id: Uuid, repo: &str) -> Result<Value> {
+        let workspace = self.owned_workspace(id).await?;
+        Self::check_reservation_intent(&workspace, repo)?;
+        let repos = self
+            .request("GET", &format!("/api/v1/workspaces/{id}/repos"), None)
+            .await?;
+        let entries = repos.as_array().context("invalid Buildr repos response")?;
+        if !entries.is_empty() {
+            // Existing records are not enough to bless a contradictory checkout.
+            self.workspace_binding(id, repo, None).await?;
+        }
+        Ok(workspace)
+    }
+    pub(crate) fn check_reservation_intent(workspace: &Value, repo: &str) -> Result<()> {
+        let intent = workspace["repo_full_name"].as_str().unwrap_or("");
+        if !intent.eq_ignore_ascii_case(repo) {
+            bail!("workspace reservation does not match the bound project intent");
+        }
+        Ok(())
+    }
+    pub(crate) async fn owned_workspace(&self, id: Uuid) -> Result<Value> {
         let identity = self.whoami().await?;
         let ws = self
             .request("GET", &format!("/api/v1/workspaces/{id}"), None)
@@ -251,24 +292,89 @@ impl BuildrClient {
         if ws["status"] == "deleted" {
             bail!("Buildr workspace is deleted");
         }
+        Ok(ws)
+    }
+    pub(crate) async fn workspace_binding(
+        &self,
+        id: Uuid,
+        repo: &str,
+        branch: Option<&str>,
+    ) -> Result<(Value, String)> {
+        let ws = self.owned_workspace(id).await?;
         let repos = self
             .request("GET", &format!("/api/v1/workspaces/{id}/repos"), None)
             .await?;
         let entries = repos.as_array().context("invalid Buildr repos response")?;
-        let matched = entries.iter().any(|r| {
-            r["repo_full_name"]
-                .as_str()
-                .is_some_and(|r| r.eq_ignore_ascii_case(repo))
-        });
-        if !matched
-            && !(entries.is_empty()
-                && ws["repo_full_name"]
+        let dir = if repo.is_empty() {
+            if !entries.is_empty()
+                || ws["repo_full_name"].as_str().is_some_and(|r| !r.is_empty())
+                || branch.is_some()
+            {
+                bail!("empty project requires a workspace without a repository binding");
+            }
+            // This is the real empty directory provisioned by Buildr's worker,
+            // not a fabricated workspace_repos row or git origin.
+            "app"
+        } else {
+            if entries.len() != 1
+                || !entries[0]["repo_full_name"]
                     .as_str()
-                    .is_some_and(|r| r.eq_ignore_ascii_case(repo)))
-        {
-            bail!("Buildr workspace does not contain the session repository");
+                    .is_some_and(|name| name.eq_ignore_ascii_case(repo))
+            {
+                bail!("session repository must be uniquely cloned in a dedicated workspace");
+            }
+            entries[0]["dir"].as_str().context("repo dir missing")?
+        };
+        self.inspect_project(id, dir, repo, branch, false).await?;
+        Ok((ws, dir.to_owned()))
+    }
+    pub(crate) async fn inspect_project(
+        &self,
+        id: Uuid,
+        dir: &str,
+        repo: &str,
+        branch: Option<&str>,
+        create_branch: bool,
+    ) -> Result<Value> {
+        let command = tools::helper_command(
+            dir,
+            if create_branch {
+                "bind_branch"
+            } else {
+                "verify"
+            },
+            &serde_json::json!({"repo":repo,"branch":branch}),
+        )?;
+        let response = self
+            .request_with_effect(
+                "POST",
+                &format!("/api/v1/workspaces/{id}/exec"),
+                Some(&serde_json::json!({"cmd":command,"repo":dir})),
+                create_branch,
+            )
+            .await?;
+        let result: Value = serde_json::from_str(
+            response["output"]
+                .as_str()
+                .context("workspace verification output missing")?
+                .trim(),
+        )
+        .context("invalid workspace verification output")?;
+        if response["exit_code"] != 0 || result["ok"] != true {
+            // Do not return arbitrary remote output from this trust-boundary check.
+            bail!(
+                "actual remote project verification failed ({})",
+                result["code"].as_str().unwrap_or("remote_error")
+            );
         }
-        Ok(ws)
+        if result["data"]["root"] != format!("/workspace/{dir}")
+            || (repo.is_empty() && !result["data"]["repo"].is_null())
+            || (!repo.is_empty() && result["data"]["repo"] != repo)
+            || branch.is_some_and(|expected| result["data"]["branch"] != expected)
+        {
+            bail!("remote project verification binding mismatch");
+        }
+        Ok(result["data"].clone())
     }
 }
 

@@ -7,6 +7,7 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
     let state = AppState::from_config(Config::from_env());
+    state.validate_runtime_database().await?;
     let shutdown = state.shutdown.clone();
     let drained = state.scheduler_done.clone();
     let host = std::env::var("HOST").unwrap_or_else(|_| "0.0.0.0".into());

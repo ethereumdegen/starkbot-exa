@@ -72,12 +72,12 @@ impl RunRuntime {
         Ok(())
     }
     async fn binding(&self) -> Result<ToolContext> {
-        self.fence.check().await?;
+        let mut tx = self.fence.transaction().await?;
         let workspace_id =
-            sqlx::query_scalar("SELECT workspace_id FROM sessions WHERE id=$1 AND owner=$2")
+            sqlx::query_scalar("SELECT workspace_id FROM sessions WHERE id=$1 AND org_id=$2")
                 .bind(self.session.id)
-                .bind(&self.state.config.owner)
-                .fetch_one(&self.fence.pool)
+                .bind(self.session.org_id)
+                .fetch_one(&mut *tx)
                 .await?;
         Ok(ToolContext {
             session_id: self.session.id,
@@ -150,6 +150,9 @@ impl RunRuntime {
 }
 #[async_trait]
 impl Runtime for RunRuntime {
+    async fn authorize_effect(&self) -> Result<()> {
+        self.fence.effect_check().await
+    }
     async fn emit(&self, kind: &str, data: Value) -> Result<()> {
         if kind == "text_delta" {
             let Some(text) = data["text"].as_str() else {
@@ -193,15 +196,15 @@ impl Runtime for RunRuntime {
         self.persist_event(kind, data).await
     }
     async fn load_messages(&self) -> Result<Vec<Message>> {
-        self.fence.check().await?;
+        let mut tx = self.fence.transaction().await?;
         let context: Option<Value> = sqlx::query_scalar("SELECT context FROM sessions WHERE id=$1")
             .bind(self.session.id)
-            .fetch_one(&self.fence.pool)
+            .fetch_one(&mut *tx)
             .await?;
         if let Some(context) = context {
             return Ok(serde_json::from_value(context)?);
         }
-        let values:Vec<Value>=sqlx::query_scalar("SELECT message FROM (SELECT id,message FROM messages WHERE session_id=$1 ORDER BY id DESC LIMIT 200) m ORDER BY id").bind(self.session.id).fetch_all(&self.fence.pool).await?;
+        let values:Vec<Value>=sqlx::query_scalar("SELECT message FROM (SELECT id,message FROM messages WHERE session_id=$1 ORDER BY id DESC LIMIT 200) m ORDER BY id").bind(self.session.id).fetch_all(&mut *tx).await?;
         values
             .into_iter()
             .map(|v| Ok(serde_json::from_value(v)?))
@@ -249,40 +252,74 @@ impl Runtime for RunRuntime {
         Ok(())
     }
     async fn cancelled(&self) -> Result<bool> {
-        self.fence.check().await?;
+        let mut tx = self.fence.transaction().await?;
+        if !store::run_authorized(&mut tx, self.fence.run_id).await? {
+            return Ok(true);
+        }
         Ok(
             sqlx::query_scalar("SELECT cancel_requested FROM runs WHERE id=$1")
                 .bind(self.fence.run_id)
-                .fetch_one(&self.fence.pool)
+                .fetch_one(&mut *tx)
                 .await?,
         )
     }
-    async fn steering(&self) -> Result<Vec<String>> {
+    async fn steering(&self) -> Result<Vec<Message>> {
         let mut tx = self.fence.transaction().await?;
-        let rows=sqlx::query("SELECT id,message FROM steering WHERE run_id=$1 AND NOT consumed ORDER BY id LIMIT 32 FOR UPDATE").bind(self.fence.run_id).fetch_all(&mut *tx).await?;
+        let rows=sqlx::query("SELECT * FROM steering WHERE run_id=$1 AND NOT consumed ORDER BY id LIMIT 32 FOR UPDATE").bind(self.fence.run_id).fetch_all(&mut *tx).await?;
         let mut messages = Vec::with_capacity(rows.len());
         for row in rows {
+            let authorized = store::actor_authorized(
+                &mut tx,
+                self.session.org_id,
+                row.try_get("user_id")?,
+                row.try_get("membership_id")?,
+                row.try_get("membership_version")?,
+                row.try_get("credential_id")?,
+                row.try_get::<Option<String>, _>("credential_kind")?
+                    .as_deref(),
+            )
+            .await?;
+            if !authorized {
+                sqlx::query("UPDATE steering SET consumed=true WHERE id=$1")
+                    .bind(row.try_get::<i64, _>("id")?)
+                    .execute(&mut *tx)
+                    .await?;
+                store::append_event(&mut tx,self.fence.run_id,"steering_rejected",json!({"user_id":row.try_get::<Option<Uuid>,_>("user_id")?,"reason":"contributor authority revoked"})).await?;
+                continue;
+            }
             let text: String = row.try_get("message")?;
             let mut message = Message::text("user", &text);
-            message.provider_data = Some(json!({"steering":true}));
-            let value = serde_json::to_value(message)?;
-            sqlx::query("UPDATE steering SET consumed=true WHERE id=$1")
+            message.user_id = row.try_get("user_id")?;
+            message.provider_data =
+                Some(json!({"steering":true,"user_id":row.try_get::<Option<Uuid>,_>("user_id")?}));
+            let value = serde_json::to_value(&message)?;
+            sqlx::query("UPDATE steering SET consumed=true,accepted=true WHERE id=$1")
                 .bind(row.try_get::<i64, _>("id")?)
                 .execute(&mut *tx)
                 .await?;
-            messages.push(text);
-            sqlx::query("INSERT INTO messages(session_id,run_id,message) VALUES($1,$2,$3)")
-                .bind(self.session.id)
-                .bind(self.fence.run_id)
-                .bind(&value)
-                .execute(&mut *tx)
-                .await?;
+            messages.push(message);
+            sqlx::query(
+                "INSERT INTO messages(session_id,run_id,user_id,message) VALUES($1,$2,$3,$4)",
+            )
+            .bind(self.session.id)
+            .bind(self.fence.run_id)
+            .bind(row.try_get::<Option<Uuid>, _>("user_id")?)
+            .bind(&value)
+            .execute(&mut *tx)
+            .await?;
             sqlx::query(
                 "UPDATE sessions SET context=COALESCE(context,'[]'::jsonb)||$2::jsonb WHERE id=$1",
             )
             .bind(self.session.id)
             .bind(json!([value]))
             .execute(&mut *tx)
+            .await?;
+            store::append_event(
+                &mut tx,
+                self.fence.run_id,
+                "message",
+                json!({"message":value}),
+            )
             .await?;
         }
         tx.commit().await?;
@@ -355,15 +392,44 @@ impl Runtime for RunRuntime {
         } else {
             sqlx::query("INSERT INTO tool_invocations(run_id,call_id,call,digest,permission,state,fence) VALUES($1,$2,$3,$4,$5,'prepared',$6)").bind(self.fence.run_id).bind(&call.id).bind(serde_json::to_value(call)?).bind(&digest).bind(format!("{permission:?}").to_lowercase()).bind(self.fence.token).execute(&mut *tx).await?;
         }
-        if !self.session.policy.allows(&permission) && !recovering {
-            let binding = json!({"session_id":context.session_id,"repo":context.repo,"workspace_id":context.workspace_id,"branch":context.branch});
+        if !recovering && !store::run_authorized(&mut tx, self.fence.run_id).await? {
+            bail!("initiating authority or integration was revoked before tool dispatch");
+        }
+        if !recovering {
+            crate::integrations::execution_allowed(&mut tx, self.session.org_id)
+                .await
+                .map_err(|e| anyhow::anyhow!("{}", e.2))?;
+        }
+        let org_policy = crate::integrations::policy_in_tx(&mut tx, self.session.org_id)
+            .await
+            .map_err(|e| anyhow::anyhow!("{}", e.2))?;
+        let policy = store::intersect_policy(&self.session.policy, &org_policy);
+        if !policy.allows(&permission) && !recovering {
+            let binding = store::approval_binding(&mut tx, self.fence.run_id, &context).await?;
             let approval_digest = store::digest(&json!({"call":call,"binding":binding}))?;
-            let approval=sqlx::query("SELECT id,status,digest,expires_at FROM approvals WHERE run_id=$1 AND call_id=$2 FOR UPDATE").bind(self.fence.run_id).bind(&call.id).fetch_optional(&mut *tx).await?;
+            let approval =
+                sqlx::query("SELECT * FROM approvals WHERE run_id=$1 AND call_id=$2 FOR UPDATE")
+                    .bind(self.fence.run_id)
+                    .bind(&call.id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
             if let Some(row) = approval {
                 let status: String = row.try_get("status")?;
                 let expires: chrono::DateTime<chrono::Utc> = row.try_get("expires_at")?;
+                let approver = store::actor_authorized(
+                    &mut tx,
+                    self.session.org_id,
+                    row.try_get("resolved_by")?,
+                    row.try_get("approver_membership_id")?,
+                    row.try_get("approver_membership_version")?,
+                    row.try_get("approver_credential_id")?,
+                    row.try_get::<Option<String>, _>("approver_credential_kind")?
+                        .as_deref(),
+                )
+                .await?;
                 let valid = row.try_get::<String, _>("digest")? == approval_digest
-                    && expires > chrono::Utc::now();
+                    && expires > chrono::Utc::now()
+                    && (status != "approved" || approver);
                 if status == "denied" || status == "expired" || !valid {
                     if status != "denied" {
                         sqlx::query("UPDATE approvals SET status='expired' WHERE id=$1")
@@ -431,7 +497,11 @@ impl Runtime for RunRuntime {
         )
         .await?;
         tx.commit().await?;
-        self.fence.check().await?; // The last operation before any new external effect is a live durable fence check.
+        if recovering {
+            self.fence.check().await?;
+        } else {
+            self.fence.effect_check().await?;
+        }
         let executor = self
             .state
             .executor
@@ -496,7 +566,7 @@ impl RemoteEvents for ToolSink<'_> {
             .buildr
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("Buildr is not configured"))?
-            .verify_workspace(id, &runtime.session.repo)
+            .verify_workspace_reservation(id, &runtime.session.repo)
             .await?;
         let mut tx = runtime.fence.transaction().await?;
         let changed=sqlx::query("UPDATE sessions SET workspace_id=$2 WHERE id=$1 AND (workspace_id IS NULL OR workspace_id=$2)").bind(runtime.session.id).bind(id).execute(&mut *tx).await?.rows_affected();
@@ -507,7 +577,7 @@ impl RemoteEvents for ToolSink<'_> {
             &mut tx,
             runtime.fence.run_id,
             "workspace_bound",
-            json!({"workspace_id":id}),
+            json!({"workspace_id":id,"binding":"reserved","repository_verified":false}),
         )
         .await?;
         tx.commit().await?;
@@ -516,6 +586,59 @@ impl RemoteEvents for ToolSink<'_> {
     async fn checkpoint(&self, state: Value) -> Result<()> {
         let mut tx = self.runtime.fence.transaction().await?;
         if state["phase"] == "dispatching" {
+            if !store::run_authorized(&mut tx, self.runtime.fence.run_id).await? {
+                bail!("initiating authority or connection revoked before remote effect");
+            }
+            crate::integrations::execution_allowed(&mut tx, self.runtime.session.org_id)
+                .await
+                .map_err(|e| anyhow::anyhow!("{}", e.2))?;
+            let call: Value = sqlx::query_scalar(
+                "SELECT call FROM tool_invocations WHERE run_id=$1 AND call_id=$2",
+            )
+            .bind(self.runtime.fence.run_id)
+            .bind(&self.call_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            let call: ToolCall = serde_json::from_value(call)?;
+            let permission = ToolExecutor::permission(&call)?;
+            let allowed = crate::integrations::policy_in_tx(&mut tx, self.runtime.session.org_id)
+                .await
+                .map_err(|e| anyhow::anyhow!("{}", e.2))?;
+            if !store::intersect_policy(&self.runtime.session.policy, &allowed).allows(&permission)
+            {
+                let approval = sqlx::query(
+                    "SELECT digest,status,expires_at FROM approvals WHERE run_id=$1 AND call_id=$2",
+                )
+                .bind(self.runtime.fence.run_id)
+                .bind(&self.call_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+                let Some(approval) = approval else {
+                    bail!("organization policy changed; exact-action approval is now required");
+                };
+                let workspace_id =
+                    sqlx::query_scalar("SELECT workspace_id FROM sessions WHERE id=$1")
+                        .bind(self.runtime.session.id)
+                        .fetch_one(&mut *tx)
+                        .await?;
+                let context = ToolContext {
+                    session_id: self.runtime.session.id,
+                    run_id: self.runtime.fence.run_id,
+                    repo: self.runtime.session.repo.clone(),
+                    workspace_id,
+                    branch: self.runtime.session.branch.clone(),
+                };
+                let binding =
+                    store::approval_binding(&mut tx, self.runtime.fence.run_id, &context).await?;
+                let digest = store::digest(&json!({"call":call,"binding":binding}))?;
+                if approval.try_get::<String, _>("status")? != "consumed"
+                    || approval.try_get::<chrono::DateTime<chrono::Utc>, _>("expires_at")?
+                        <= chrono::Utc::now()
+                    || approval.try_get::<String, _>("digest")? != digest
+                {
+                    bail!("exact-action approval expired or binding changed before dispatch");
+                }
+            }
             let requested: bool =
                 sqlx::query_scalar("SELECT cancel_requested FROM runs WHERE id=$1")
                     .bind(self.runtime.fence.run_id)
@@ -549,13 +672,13 @@ impl RemoteEvents for ToolSink<'_> {
         Ok(())
     }
     async fn checkpoint_state(&self) -> Result<Option<Value>> {
-        self.runtime.fence.check().await?;
+        let mut tx = self.runtime.fence.transaction().await?;
         Ok(sqlx::query_scalar(
             "SELECT checkpoint FROM tool_invocations WHERE run_id=$1 AND call_id=$2",
         )
         .bind(self.runtime.fence.run_id)
         .bind(&self.call_id)
-        .fetch_one(&self.runtime.fence.pool)
+        .fetch_one(&mut *tx)
         .await?)
     }
 }

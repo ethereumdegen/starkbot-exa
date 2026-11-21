@@ -66,6 +66,12 @@ impl Policy {
 #[serde(deny_unknown_fields)]
 pub struct CreateSession {
     pub repo: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub project_id: Option<Uuid>,
+    #[serde(default)]
+    pub task_id: Option<Uuid>,
     pub provider: String,
     pub model: String,
     #[serde(default)]
@@ -78,6 +84,15 @@ pub struct CreateSession {
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct Session {
     pub id: Uuid,
+    pub org_id: Uuid,
+    pub user_id: Option<Uuid>,
+    pub title: String,
+    pub project_id: Option<Uuid>,
+    pub task_id: Option<Uuid>,
+    pub archived: bool,
+    #[serde(default)]
+    pub run_status: Option<RunStatus>,
+    pub updated_at: DateTime<Utc>,
     pub repo: String,
     pub provider: String,
     pub model: String,
@@ -90,11 +105,29 @@ pub struct Session {
 #[serde(deny_unknown_fields)]
 pub struct Input {
     pub message: String,
+    #[serde(default)]
+    pub command_id: Option<Uuid>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct Accepted {
     pub session_id: Uuid,
     pub run_id: Uuid,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct PendingInput {
+    pub id: Uuid,
+    pub session_id: Uuid,
+    pub user_id: Uuid,
+    pub message: String,
+    pub created_at: DateTime<Utc>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct SessionReadState {
+    pub session_id: Uuid,
+    pub position: String,
+    pub head: String,
+    /// Unread session-stream activity events, not a count of user messages.
+    pub unread: String,
 }
 #[derive(Debug, Clone, Default, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct Usage {
@@ -109,6 +142,10 @@ pub struct Usage {
 pub struct Run {
     pub id: Uuid,
     pub session_id: Uuid,
+    #[serde(default)]
+    pub user_id: Option<Uuid>,
+    #[serde(default)]
+    pub cancelled_by: Option<Uuid>,
     pub status: RunStatus,
     pub final_text: String,
     pub error: Option<String>,
@@ -133,6 +170,8 @@ pub struct ToolCall {
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct Message {
     pub role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<Uuid>,
     #[serde(default)]
     pub text: String,
     #[serde(default)]
@@ -149,6 +188,7 @@ impl Message {
     pub fn text(role: &str, text: impl Into<String>) -> Self {
         Self {
             role: role.into(),
+            user_id: None,
             text: text.into(),
             tool_calls: vec![],
             tool_call_id: None,
@@ -194,6 +234,8 @@ impl ToolResult {
 pub struct Approval {
     pub id: Uuid,
     pub run_id: Uuid,
+    #[serde(default)]
+    pub resolved_by: Option<Uuid>,
     pub tool_call: ToolCall,
     pub status: String,
     pub expires_at: DateTime<Utc>,

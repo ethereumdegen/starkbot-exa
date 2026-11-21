@@ -1,3 +1,10 @@
+//! Organization-bound v2 client. `login --device` uses real browser approval;
+//! `login` otherwise consumes an issued key from STARKBOT_API_KEY or piped
+//! stdin. STARKBOT_ORG_ID/--org selects a verified membership. Keys and the
+//! selected organization profile are saved atomically in a private 0600 file;
+//! credentials are never sent to an overridden origin without a new key.
+//! Sessions require an explicit configured --project-id. Watch reconnects from
+//! durable event IDs; queued inputs are separate from the active transcript.
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use futures_util::StreamExt;
@@ -22,13 +29,31 @@ use uuid::Uuid;
 struct Cli {
     #[arg(long, env = "STARKBOT_URL", global = true)]
     url: Option<String>,
+    /// Organization selected from your verified memberships (required if ambiguous).
+    #[arg(long, env = "STARKBOT_ORG_ID", global = true)]
+    org: Option<Uuid>,
     #[command(subcommand)]
     command: Command,
 }
 #[derive(Subcommand)]
 enum Command {
     /// Read an API key from STARKBOT_API_KEY or piped stdin, never a command argument.
-    Login,
+    Login {
+        /// Authorize this device in the browser instead of supplying an issued key.
+        #[arg(long)]
+        device: bool,
+    },
+    /// Print your current verified user and organization memberships.
+    Me,
+    Org,
+    Chat {
+        #[command(subcommand)]
+        command: ChatCommand,
+    },
+    Task {
+        #[command(subcommand)]
+        command: TaskCommand,
+    },
     Session {
         #[command(subcommand)]
         command: SessionCommand,
@@ -95,9 +120,80 @@ enum SessionCommand {
     Messages {
         session: Uuid,
     },
+    Rename {
+        session: Uuid,
+        title: String,
+    },
+    Archive {
+        session: Uuid,
+        #[arg(long)]
+        restore: bool,
+    },
+    /// Queue a future turn without injecting it into the active transcript.
+    Queue {
+        session: Uuid,
+        message: String,
+    },
+    Inputs {
+        session: Uuid,
+    },
+    RemoveInput {
+        session: Uuid,
+        input: Uuid,
+    },
     /// Release this terminal session's workspace binding; does not delete the remote workspace.
     ReleaseWorkspace {
         session: Uuid,
+    },
+}
+#[derive(Subcommand)]
+enum ChatCommand {
+    Channels {
+        #[arg(long)]
+        after: Option<Uuid>,
+        #[arg(long, default_value_t=50, value_parser=clap::value_parser!(u32).range(1..=100))]
+        limit: u32,
+    },
+    Show {
+        channel: Uuid,
+    },
+    Send {
+        channel: Uuid,
+        message: String,
+        #[arg(long)]
+        reply_to: Option<Uuid>,
+    },
+    Search {
+        query: String,
+    },
+}
+#[derive(Subcommand)]
+enum TaskCommand {
+    Boards {
+        #[arg(long)]
+        after: Option<Uuid>,
+        #[arg(long, default_value_t=50, value_parser=clap::value_parser!(u32).range(1..=100))]
+        limit: u32,
+    },
+    Board {
+        board: Uuid,
+        #[arg(long)]
+        before: Option<Uuid>,
+        #[arg(long, default_value_t=100, value_parser=clap::value_parser!(u32).range(1..=200))]
+        limit: u32,
+    },
+    Show {
+        note: Uuid,
+    },
+    Create {
+        board: Uuid,
+        title: String,
+        #[arg(long)]
+        body: Option<String>,
+    },
+    Comment {
+        note: Uuid,
+        message: String,
     },
 }
 #[derive(Args)]
@@ -112,6 +208,12 @@ struct NewSession {
     workspace_id: Option<Uuid>,
     #[arg(long)]
     branch: Option<String>,
+    #[arg(long)]
+    title: Option<String>,
+    #[arg(long)]
+    project_id: Uuid,
+    #[arg(long)]
+    task_id: Option<Uuid>,
     #[arg(long)]
     allow_provision: bool,
     #[arg(long)]
@@ -129,12 +231,15 @@ struct NewSession {
 struct Config {
     url: String,
     api_key: String,
+    org_id: Uuid,
+    profile: Value,
 }
 
 struct Api {
     http: reqwest::Client,
     url: String,
     key: String,
+    org_id: Option<Uuid>,
 }
 impl Api {
     fn new(url: &str, key: String) -> Result<Self> {
@@ -145,7 +250,56 @@ impl Api {
                 .build()?,
             url: validate_url(url)?,
             key,
+            org_id: None,
         })
+    }
+    fn org_path(&self, path: &str) -> Result<String> {
+        let org = self.org_id.context("Select an organization with --org")?;
+        Ok(format!("/api/v2/orgs/{org}{path}"))
+    }
+    async fn global(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<Value> {
+        Ok(self.response(method, path, body).await?.0)
+    }
+    async fn verify(&mut self, selected: Option<Uuid>) -> Result<Value> {
+        let profile = self
+            .global(reqwest::Method::GET, "/api/v2/me", None)
+            .await?;
+        let organizations = profile["organizations"]
+            .as_array()
+            .context("Invalid membership profile")?;
+        let bound = profile
+            .get("org_id")
+            .and_then(Value::as_str)
+            .map(Uuid::parse_str)
+            .transpose()?;
+        let org = selected.or(bound).or_else(|| {
+            (organizations.len() == 1)
+                .then(|| {
+                    organizations[0]["id"]
+                        .as_str()
+                        .and_then(|id| Uuid::parse_str(id).ok())
+                })
+                .flatten()
+        });
+        if let Some(org) = org {
+            if bound.is_some_and(|id| id != org)
+                || !organizations
+                    .iter()
+                    .any(|item| item["id"].as_str() == Some(org.to_string().as_str()))
+            {
+                bail!("Credential is not authorized for the selected organization");
+            }
+            self.org_id = Some(org);
+        }
+        Ok(profile)
+    }
+    async fn command(&self, operation: &str, resource_id: Uuid, payload: Value) -> Result<Value> {
+        self.post("/commands", json!({"id":Uuid::new_v4(),"operation":operation,"resource_id":resource_id,"payload":payload})).await
     }
     async fn response(
         &self,
@@ -155,9 +309,11 @@ impl Api {
     ) -> Result<(Value, Option<String>)> {
         let mut request = self
             .http
-            .request(method, format!("{}/api/v1{}", self.url, path))
-            .bearer_auth(&self.key)
+            .request(method, format!("{}{}", self.url, path))
             .timeout(Duration::from_secs(60));
+        if !self.key.is_empty() {
+            request = request.bearer_auth(&self.key);
+        }
         if let Some(body) = body {
             request = request.json(&body);
         }
@@ -183,16 +339,21 @@ impl Api {
         Ok((value, next_cursor))
     }
     async fn get(&self, path: &str) -> Result<Value> {
-        Ok(self.response(reqwest::Method::GET, path, None).await?.0)
+        Ok(self
+            .response(reqwest::Method::GET, &self.org_path(path)?, None)
+            .await?
+            .0)
     }
     async fn post(&self, path: &str, body: Value) -> Result<Value> {
         Ok(self
-            .response(reqwest::Method::POST, path, Some(body))
+            .response(reqwest::Method::POST, &self.org_path(path)?, Some(body))
             .await?
             .0)
     }
     async fn page(&self, path: &str) -> Result<Value> {
-        let (value, cursor) = self.response(reqwest::Method::GET, path, None).await?;
+        let (value, cursor) = self
+            .response(reqwest::Method::GET, &self.org_path(path)?, None)
+            .await?;
         if let Some(cursor) = cursor {
             eprintln!("Next cursor: {cursor} (use --after)");
         }
@@ -208,7 +369,7 @@ impl Api {
                 page_path.push_str(&format!("&after={cursor}"));
             }
             let (value, next) = self
-                .response(reqwest::Method::GET, &page_path, None)
+                .response(reqwest::Method::GET, &self.org_path(&page_path)?, None)
                 .await?;
             let Value::Array(page) = value else {
                 bail!("Expected paginated array");
@@ -240,8 +401,9 @@ impl Api {
             let request = self
                 .http
                 .get(format!(
-                    "{}/api/v1/runs/{id}/events?after={cursor}",
-                    self.url
+                    "{}{}",
+                    self.url,
+                    self.org_path(&format!("/runs/{id}/events?after={cursor}"))?
                 ))
                 .bearer_auth(&self.key)
                 .header("Accept", "text/event-stream")
@@ -392,6 +554,7 @@ fn config_path() -> Result<PathBuf> {
     };
     Ok(root.join("starkbot-exa/client.json"))
 }
+#[cfg(unix)]
 fn load_config() -> Result<Option<Config>> {
     let path = config_path()?;
     let metadata = match fs::symlink_metadata(&path) {
@@ -415,6 +578,7 @@ fn load_config() -> Result<Option<Config>> {
     let config = serde_json::from_slice(&fs::read(path)?).context("Invalid client config")?;
     Ok(Some(config))
 }
+#[cfg(unix)]
 fn save_config(config: &Config) -> Result<()> {
     let path = config_path()?;
     let directory = path.parent().context("Config path has no parent")?;
@@ -444,9 +608,83 @@ fn save_config(config: &Config) -> Result<()> {
     }
     result
 }
+// Never silently write a reusable bearer into a platform file without an
+// implemented private-permissions contract. Environment credentials still work.
+#[cfg(not(unix))]
+fn load_config() -> Result<Option<Config>> {
+    Ok(None)
+}
+#[cfg(not(unix))]
+fn save_config(_: &Config) -> Result<()> {
+    bail!(
+        "Secure persisted login requires Unix permissions; use STARKBOT_API_KEY, STARKBOT_ORG_ID and STARKBOT_URL on this platform"
+    )
+}
 fn print_json(value: &Value) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(value)?);
     Ok(())
+}
+
+/// Device credentials are obtained only from the real server approval flow;
+/// neither the browser URL nor polling output contains a bearer credential.
+async fn device_key(url: &str) -> Result<String> {
+    let api = Api::new(url, String::new())?;
+    let start = api
+        .global(
+            reqwest::Method::POST,
+            "/api/v2/device/start",
+            Some(json!({})),
+        )
+        .await?;
+    let code = start["device_code"]
+        .as_str()
+        .context("Missing device code")?;
+    let verification = start["verification_uri"]
+        .as_str()
+        .context("Missing verification URI")?;
+    let verification_url = reqwest::Url::parse(verification)?;
+    if verification_url.origin() != reqwest::Url::parse(url)?.origin() {
+        bail!("Device approval URI is not on the configured server");
+    }
+    eprintln!(
+        "Open {verification} and approve code {}",
+        start["user_code"].as_str().context("Missing user code")?
+    );
+    let expires = start["expires_in"]
+        .as_u64()
+        .context("Missing device expiry")?
+        .min(1800);
+    let interval = start["interval"]
+        .as_u64()
+        .context("Missing polling interval")?
+        .clamp(1, 30);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(expires);
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => bail!("Device login cancelled"),
+            _ = tokio::time::sleep(Duration::from_secs(interval)) => {}
+        }
+        if tokio::time::Instant::now() >= deadline {
+            bail!("Device authorization expired; start login again");
+        }
+        let poll = api
+            .global(
+                reqwest::Method::POST,
+                "/api/v2/device/poll",
+                Some(json!({"device_code":code})),
+            )
+            .await?;
+        match poll["status"].as_str() {
+            Some("pending") => {}
+            Some("approved") => {
+                return Ok(poll["key"]
+                    .as_str()
+                    .context("Approved device did not return a key")?
+                    .to_owned());
+            }
+            _ => bail!("Device authorization was not approved"),
+        }
+    }
 }
 
 #[tokio::main]
@@ -455,33 +693,46 @@ async fn main() -> Result<()> {
     let environment_key = std::env::var("STARKBOT_API_KEY")
         .ok()
         .filter(|key| !key.trim().is_empty());
-    if matches!(&cli.command, Command::Login) {
-        let key = match environment_key {
-            Some(key) => key,
-            None => {
-                if io::stdin().is_terminal() {
-                    bail!(
-                        "Pipe the API key to stdin or set STARKBOT_API_KEY. Interactive echo is disabled by refusing terminal input."
-                    );
+    if let Command::Login { device } = &cli.command {
+        let url = validate_url(cli.url.as_deref().unwrap_or("http://127.0.0.1:8080"))?;
+        let key = if *device {
+            device_key(&url).await?
+        } else {
+            match environment_key {
+                Some(key) => key,
+                None => {
+                    if io::stdin().is_terminal() {
+                        bail!(
+                            "Pipe the API key to stdin or set STARKBOT_API_KEY. Interactive echo is disabled by refusing terminal input."
+                        );
+                    }
+                    let mut input = String::new();
+                    io::stdin().take(8193).read_to_string(&mut input)?;
+                    if input.len() > 8192 {
+                        bail!("API key input is too long");
+                    }
+                    input.trim().to_owned()
                 }
-                let mut input = String::new();
-                io::stdin().take(8193).read_to_string(&mut input)?;
-                if input.len() > 8192 {
-                    bail!("API key input is too long");
-                }
-                input.trim().to_owned()
             }
         };
         if key.is_empty() || key.chars().any(char::is_whitespace) {
             bail!("Expected one nonempty API key");
         }
-        let url = validate_url(cli.url.as_deref().unwrap_or("http://127.0.0.1:8080"))?;
-        Api::new(&url, key.clone())?
-            .get("/sessions?limit=1")
+        let mut api = Api::new(&url, key.clone())?;
+        let profile = api
+            .verify(cli.org)
             .await
             .context("Login authentication failed; config was not changed")?;
-        save_config(&Config { url, api_key: key })?;
-        eprintln!("Authenticated. Saved permission-restricted client config.");
+        let org_id = api.org_id.context("No selected organization")?;
+        save_config(&Config {
+            url,
+            api_key: key,
+            org_id,
+            profile,
+        })?;
+        eprintln!(
+            "Authenticated for organization {org_id}. Saved permission-restricted client config."
+        );
         return Ok(());
     }
     // A fully environment-configured client does not read credentials from disk.
@@ -494,12 +745,92 @@ async fn main() -> Result<()> {
         .url
         .or_else(|| config.as_ref().map(|c| c.url.clone()))
         .unwrap_or_else(|| "http://127.0.0.1:8080".into());
+    let selected = cli
+        .org
+        .or_else(|| config.as_ref().filter(|c| c.url == url).map(|c| c.org_id));
     let key = environment_key
-        .or_else(|| config.map(|c| c.api_key))
+        .or_else(|| config.filter(|c| c.url == url).map(|c| c.api_key))
         .context("Not logged in: use starkbot login --url URL, or STARKBOT_API_KEY")?;
-    let api = Api::new(&url, key)?;
+    let mut api = Api::new(&url, key)?;
+    let profile = api.verify(selected).await?;
     let value = match cli.command {
-        Command::Login => unreachable!(),
+        Command::Login { .. } => unreachable!(),
+        Command::Me => profile,
+        Command::Org => {
+            api.global(reqwest::Method::GET, "/api/v2/orgs", None)
+                .await?
+        }
+        Command::Chat { command } => match command {
+            ChatCommand::Channels { after, limit } => {
+                let mut path = format!("/channels?limit={limit}");
+                if let Some(after) = after {
+                    path.push_str(&format!("&after={after}"));
+                }
+                api.get(&path).await?
+            }
+            ChatCommand::Show { channel } => api.get(&format!("/channels/{channel}")).await?,
+            ChatCommand::Send {
+                channel,
+                message,
+                reply_to,
+            } => {
+                api.command(
+                    "chat.send",
+                    channel,
+                    json!({"body":message,"reply_to":reply_to}),
+                )
+                .await?
+            }
+            ChatCommand::Search { query } => {
+                let query: String =
+                    reqwest::Url::parse_with_params("https://query.invalid/", &[("q", query)])?
+                        .query()
+                        .context("Missing encoded query")?
+                        .to_owned();
+                api.get(&format!("/chat/search?{query}")).await?
+            }
+        },
+        Command::Task { command } => match command {
+            TaskCommand::Boards { after, limit } => {
+                let mut path = format!("/boards?limit={limit}");
+                if let Some(after) = after {
+                    path.push_str(&format!("&after={after}"));
+                }
+                api.get(&path).await?
+            }
+            TaskCommand::Board {
+                board,
+                before,
+                limit,
+            } => {
+                let mut path = format!("/boards/{board}?limit={limit}");
+                if let Some(before) = before {
+                    path.push_str(&format!("&before={before}"));
+                }
+                api.get(&path).await?
+            }
+            TaskCommand::Show { note } => api.get(&format!("/notes/{note}")).await?,
+            TaskCommand::Create { board, title, body } => {
+                api.command(
+                    "note.create",
+                    board,
+                    json!({"title":title,"body":body.unwrap_or_default()}),
+                )
+                .await?
+            }
+            TaskCommand::Comment { note, message } => {
+                let task = api.get(&format!("/notes/{note}")).await?;
+                let board = task["note"]["board_id"]
+                    .as_str()
+                    .context("Task has no board")?;
+                api.command(
+                    "note.comment",
+                    Uuid::parse_str(board)?,
+                    json!({"note_id":note,"body":message}),
+                )
+                .await?
+            }
+        },
         Command::Session { command } => match command {
             SessionCommand::New(args) => {
                 let body = CreateSession {
@@ -508,6 +839,9 @@ async fn main() -> Result<()> {
                     model: args.model,
                     workspace_id: args.workspace_id,
                     branch: args.branch,
+                    title: args.title,
+                    project_id: Some(args.project_id),
+                    task_id: args.task_id,
                     policy: Policy {
                         allow_provision: args.allow_provision,
                         allow_write: args.allow_write,
@@ -532,6 +866,43 @@ async fn main() -> Result<()> {
             SessionCommand::Messages { session } => {
                 api.all(&format!("/sessions/{session}/messages")).await?
             }
+            SessionCommand::Rename { session, title } => {
+                api.response(
+                    reqwest::Method::PATCH,
+                    &api.org_path(&format!("/sessions/{session}"))?,
+                    Some(json!({"title":title})),
+                )
+                .await?
+                .0
+            }
+            SessionCommand::Archive { session, restore } => {
+                api.response(
+                    reqwest::Method::PATCH,
+                    &api.org_path(&format!("/sessions/{session}"))?,
+                    Some(json!({"archived":!restore})),
+                )
+                .await?
+                .0
+            }
+            SessionCommand::Queue { session, message } => {
+                api.post(
+                    &format!("/sessions/{session}/inputs"),
+                    json!({"message":message}),
+                )
+                .await?
+            }
+            SessionCommand::Inputs { session } => {
+                api.get(&format!("/sessions/{session}/inputs")).await?
+            }
+            SessionCommand::RemoveInput { session, input } => {
+                api.response(
+                    reqwest::Method::DELETE,
+                    &api.org_path(&format!("/sessions/{session}/inputs/{input}"))?,
+                    None,
+                )
+                .await?
+                .0
+            }
             SessionCommand::ReleaseWorkspace { session } => {
                 api.post(&format!("/sessions/{session}/release-workspace"), json!({}))
                     .await?
@@ -545,7 +916,7 @@ async fn main() -> Result<()> {
             let value = api
                 .post(
                     &format!("/sessions/{session}/messages"),
-                    json!({"message": message}),
+                    json!({"message": message,"command_id":Uuid::new_v4()}),
                 )
                 .await?;
             if watch {
@@ -558,8 +929,11 @@ async fn main() -> Result<()> {
         Command::Watch { run, after, json } => return api.watch(run, after, json).await,
         Command::Status { run } => api.get(&format!("/runs/{run}")).await?,
         Command::Steer { run, message } => {
-            api.post(&format!("/runs/{run}/steer"), json!({"message": message}))
-                .await?
+            api.post(
+                &format!("/runs/{run}/steer"),
+                json!({"message": message,"command_id":Uuid::new_v4()}),
+            )
+            .await?
         }
         Command::Cancel { run } => api.post(&format!("/runs/{run}/cancel"), json!({})).await?,
         Command::Reconcile { run } => {

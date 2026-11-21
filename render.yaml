@@ -1,7 +1,6 @@
-# Applying this blueprint provisions paid infrastructure; never applied by CI.
-# Create the first admin key once via Render Shell:
-#   /usr/local/bin/admin-key create --name owner --scope admin
-# Save its one-time output securely; no API key is baked into this blueprint.
+# Paid organization control plane. Apply only after backing up and draining legacy
+# work. Provision the restricted runtime DB role with admin-key first; DATABASE_URL
+# must NOT be the database owner. Configure genuine Google OAuth callback access.
 services:
   - type: web
     name: starkbot-exa
@@ -17,25 +16,40 @@ services:
     autoDeployTrigger: "off"
     envVars:
       - key: DATABASE_URL
+        sync: false
+      - key: MIGRATION_DATABASE_URL
         fromDatabase:
           name: starkbot-exa-db
           property: connectionString
+      - key: REDIS_URL
+        fromService:
+          type: keyvalue
+          name: starkbot-exa-realtime
+          property: connectionString
+      - key: GOOGLE_CLIENT_ID
+        sync: false
+      - key: GOOGLE_CLIENT_SECRET
+        sync: false
+      - key: INTEGRATION_ENCRYPTION_KEY
+        generateValue: true
       - key: HOST
         value: 0.0.0.0
       - key: RUST_LOG
         value: info
       - key: BUILDR_BASE_URL
         value: https://buildr.space
-      - key: BUILDR_API_KEY
-        sync: false
-      - key: OPENAI_API_KEY
-        sync: false
-      - key: ANTHROPIC_API_KEY
-        sync: false
+      # Model/Buildr credentials are configured per organization in Settings.
       - key: OPENAI_BASE_URL
         value: https://api.openai.com/v1
       - key: ANTHROPIC_BASE_URL
         value: https://api.anthropic.com/v1
+  - type: keyvalue
+    name: starkbot-exa-realtime
+    region: oregon
+    plan: 256mb
+    ipAllowList: []
+    maxmemoryPolicy: allkeys-lru
+    persistenceMode: "off"
 
 databases:
   - name: starkbot-exa-db

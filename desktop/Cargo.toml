@@ -23,6 +23,7 @@ serde_json = "1"
 starkbot-cli = { path = "../cli" }
 starkbot-core = { path = "../core" }
 tokio = { version = "1", features = ["sync", "time"] }
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 tokio-util = "0.7"
 uuid = { version = "1", features = ["serde"] }
 

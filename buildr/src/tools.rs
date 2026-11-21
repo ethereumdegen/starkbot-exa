@@ -322,7 +322,13 @@ impl ToolExecutor {
     /// Read-only owner diff, disabling configured command-execution hooks.
     pub async fn diff(&self, context: &ToolContext) -> Result<ToolResult> {
         let id = context.workspace_id.context("no workspace bound")?;
-        let dir = self.repo_dir(id, &context.repo).await?;
+        let dir = self.repo_dir(id, context).await?;
+        if context.repo.is_empty() {
+            return Ok(ToolResult::success(json!({
+                "repo":null,"diff":null,
+                "message":"This empty project has no git repository; no git diff is available."
+            })));
+        }
         let value = self
             .client
             .request(
@@ -638,9 +644,24 @@ impl ToolExecutor {
             if context.workspace_id.is_some() {
                 bail!("session already has a workspace");
             }
+            if context.repo.is_empty() && context.branch.is_some() {
+                bail!("empty projects do not have a git branch");
+            }
+            if !context.repo.is_empty() && context.branch.is_none() {
+                bail!("repository projects require a dedicated session branch");
+            }
             self.dispatching(call, None, cancel, sink).await?;
             let a: Create = parse(call)?;
-            let ws = self.client.request("POST", "/api/v1/workspaces", Some(&json!({"name":a.name,"repo_full_name":context.repo,"branch":context.branch}))).await?;
+            let mut request = json!({"name":a.name});
+            if !context.repo.is_empty() {
+                request["repo_full_name"] = context.repo.clone().into();
+            }
+            // Buildr's branch field is clone-time intent for an existing remote
+            // branch. A new dedicated session branch is created after cloning.
+            let ws = self
+                .client
+                .request("POST", "/api/v1/workspaces", Some(&request))
+                .await?;
             let id: Uuid = serde_json::from_value(ws["id"].clone())
                 .map_err(|_| IndeterminateError("workspace created but id was invalid".into()))?;
             sink.checkpoint(
@@ -705,27 +726,80 @@ impl ToolExecutor {
                     .await?
             }
             "workspace_clone" => {
+                if context.repo.is_empty() {
+                    let dir = self.repo_dir(id, context).await?;
+                    return self.finish(call, Some(id), ToolResult::success(json!({
+                        "empty_project":true,"dir":dir,
+                        "message":"Empty project is ready; no repository was cloned or invented."
+                    })), sink).await;
+                }
+                let workspace = self.client.owned_workspace(id).await?;
+                BuildrClient::check_reservation_intent(&workspace, &context.repo)?;
                 let repos = self
                     .client
                     .request("GET", &format!("{base}/repos"), None)
                     .await?;
                 let entries = repos.as_array().context("invalid Buildr repos response")?;
-                if let Some(existing) = entries.iter().find(|r| {
+                if entries.iter().any(|r| {
                     r["repo_full_name"]
                         .as_str()
                         .is_some_and(|r| r.eq_ignore_ascii_case(&context.repo))
                 }) {
-                    return self.finish(call, Some(id), ToolResult::success(json!({"already_cloned":true,"repo":context.repo,"dir":existing["dir"],"message":"Repository is already cloned; preserved the existing checkout and all uncommitted changes."})), sink).await;
+                    let dir = self.repo_dir(id, context).await?;
+                    return self.finish(call, Some(id), ToolResult::success(json!({"already_cloned":true,"repo":context.repo,"dir":dir,"message":"Repository origin and session branch verified; preserved the existing checkout and all uncommitted changes."})), sink).await;
+                }
+                if !entries.is_empty() {
+                    bail!("session requires a dedicated workspace without other repositories");
+                }
+                if context.branch.is_none() {
+                    bail!("repository projects require a dedicated session branch");
                 }
                 // Upstream silently replaces the old checkout when dir matches an
                 // existing repo, even with replace=false. Use a fresh directory as
                 // well as the records check, so a concurrent clone cannot select it.
                 let dir = format!("starkbot-{}", Uuid::new_v4().simple());
                 self.dispatching(call, Some(id), cancel, sink).await?;
-                self.client.request("POST", &format!("{base}/clone"), Some(&json!({"repo_full_name":context.repo,"branch":context.branch,"dir":dir,"replace":false}))).await?
+                let cloned = self
+                    .client
+                    .request(
+                        "POST",
+                        &format!("{base}/clone"),
+                        Some(&json!({"repo_full_name":context.repo,"dir":dir,"replace":false})),
+                    )
+                    .await?;
+                if cloned["exit_code"] != 0 {
+                    return self
+                        .finish(
+                            call,
+                            Some(id),
+                            ToolResult {
+                                content: bounded_value(cloned),
+                                is_error: true,
+                                remote_job_id: None,
+                                disposition: None,
+                            },
+                            sink,
+                        )
+                        .await;
+                }
+                // A fresh clone and its branch initialization are one journaled
+                // effect. Any interruption remains fenced; never reclone on retry.
+                let prepared = async {
+                    self.dispatching(call, Some(id), cancel, sink).await?;
+                    self.client
+                        .inspect_project(id, &dir, &context.repo, context.branch.as_deref(), true)
+                        .await?;
+                    self.repo_dir(id, context).await?;
+                    Ok::<(), anyhow::Error>(())
+                }
+                .await;
+                prepared.map_err(|error| IndeterminateError(format!(
+                    "workspace {id} cloned into {dir}, but branch preparation was not durably completed: {error}; inspect this checkout, do not clone again"
+                )))?;
+                cloned
             }
             "read" | "glob" | "grep" | "write" | "edit" => {
-                let dir = self.repo_dir(id, &context.repo).await?;
+                let dir = self.repo_dir(id, context).await?;
                 let cmd = helper_command(&dir, &call.name, &call.arguments)?;
                 if mutating {
                     self.dispatching(call, Some(id), cancel, sink).await?;
@@ -767,7 +841,7 @@ impl ToolExecutor {
             }
             "bash" => {
                 let a: Command = parse(call)?;
-                let dir = self.repo_dir(id, &context.repo).await?;
+                let dir = self.repo_dir(id, context).await?;
                 self.dispatching(call, Some(id), cancel, sink).await?;
                 self.client
                     .request(
@@ -779,7 +853,7 @@ impl ToolExecutor {
             }
             "build" | "test" => {
                 let a: BuildCommand = parse(call)?;
-                let dir = self.repo_dir(id, &context.repo).await?;
+                let dir = self.repo_dir(id, context).await?;
                 self.dispatching(call, Some(id), cancel, sink).await?;
                 let mut request = json!({"cmd":a.cmd,"repo":dir,"wait_secs":0});
                 if let Some(seconds) = a.timeout_secs {
@@ -802,7 +876,19 @@ impl ToolExecutor {
             }
             "git" => {
                 let a: Git = parse(call)?;
-                let dir = self.repo_dir(id, &context.repo).await?;
+                let dir = self.repo_dir(id, context).await?;
+                if context.repo.is_empty() {
+                    return self
+                        .finish(
+                            call,
+                            Some(id),
+                            ToolResult::error(
+                                "This empty project has no git repository; use file tools instead.",
+                            ),
+                            sink,
+                        )
+                        .await;
+                }
                 if matches!(a.op.as_str(), "status" | "diff") {
                     let cmd = safe_git_read(&a.op);
                     self.client
@@ -813,13 +899,19 @@ impl ToolExecutor {
                         )
                         .await?
                 } else {
+                    if a.branch
+                        .as_deref()
+                        .is_some_and(|branch| Some(branch) != context.branch.as_deref())
+                    {
+                        bail!("git operation must use the dedicated session branch");
+                    }
                     self.dispatching(call, Some(id), cancel, sink).await?;
-                    self.client.request("POST", &format!("{base}/git"), Some(&json!({"op":a.op,"message":a.message,"branch":a.branch,"repo":dir}))).await?
+                    self.client.request("POST", &format!("{base}/git"), Some(&json!({"op":a.op,"message":a.message,"branch":context.branch,"repo":dir}))).await?
                 }
             }
             "serve" => {
                 let a: Serve = parse(call)?;
-                let dir = self.repo_dir(id, &context.repo).await?;
+                let dir = self.repo_dir(id, context).await?;
                 self.dispatching(call, Some(id), cancel, sink).await?;
                 self.client.request("POST", &format!("{base}/serve"), Some(&json!({"cmd":a.cmd,"port":a.port,"ready_timeout_secs":a.ready_timeout_secs,"repo":dir}))).await?
             }
@@ -925,29 +1017,12 @@ impl ToolExecutor {
         .await
     }
 
-    async fn repo_dir(&self, id: Uuid, repo: &str) -> Result<String> {
-        let repos = self
+    async fn repo_dir(&self, id: Uuid, context: &ToolContext) -> Result<String> {
+        let (_, dir) = self
             .client
-            .request("GET", &format!("/api/v1/workspaces/{id}/repos"), None)
+            .workspace_binding(id, &context.repo, context.branch.as_deref())
             .await?;
-        let entries = repos.as_array().context("invalid Buildr repos response")?;
-        let mut matching = entries.iter().filter(|r| {
-            r["repo_full_name"]
-                .as_str()
-                .is_some_and(|r| r.eq_ignore_ascii_case(repo))
-        });
-        let selected = matching
-            .next()
-            .context("session repository is not cloned; use workspace_clone first")?;
-        if matching.next().is_some() {
-            bail!("session repository is not uniquely cloned");
-        }
-        let dir = selected["dir"].as_str().context("repo dir missing")?;
-        path(dir, false)?;
-        if dir.contains('/') {
-            bail!("Buildr repository directory must be one segment");
-        }
-        Ok(dir.into())
+        Ok(dir)
     }
     async fn dispatching(
         &self,
@@ -1168,7 +1243,7 @@ impl ToolExecutor {
             ),
             definition(
                 "workspace_create",
-                "Provision a remote Buildr workspace for this session repository. Costs compute; binds it durably. Poll workspace_status until ready, then workspace_clone.",
+                "Provision a dedicated remote Buildr workspace for this session's bound project. Empty projects get a real empty directory, not a fake repository. Costs compute; binds it durably. Poll workspace_status until ready, then workspace_clone.",
                 json!({"name":string}),
                 &[],
             ),
@@ -1192,7 +1267,7 @@ impl ToolExecutor {
             ),
             definition(
                 "workspace_clone",
-                "Clone the session's configured repository and branch into a fresh directory in the bound ready workspace. An existing repository is a safe no-op preserving all local changes; never replaces a checkout.",
+                "Prepare the bound project: clone a real repository into a fresh directory and create its dedicated session branch, or verify the empty project's real directory without cloning. Existing checkouts must match the actual origin and session branch; never replaces or resets them.",
                 json!({}),
                 &[],
             ),

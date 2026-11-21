@@ -2,13 +2,28 @@
 
 ## Unreleased
 
+### Organization collaboration
+
+- Replace the single-owner v1 control surface with organization-scoped v2 APIs, Google OIDC accounts, roles, email-bound invitations, revocable browser sessions and membership-version-bound API keys/device approval.
+- Add durable Postgres commands/events/outbox and Redis-assisted WebSockets, replay/resnapshot, bounded subscriptions and temporary multiplayer presence.
+- Add shared channels/replies/search and one sticky-note task model with Canvas/Kanban, assignments, checklists, comments, links and draft-preserving concurrent edits.
+- Add the shared React web/Tauri interface, organization settings, session sidebar and attributed agent controls; migrate CLI, native bridge and Spice clients without v1 aliases.
+- Scope execution to encrypted organization integrations and explicit projects, including empty apps; preserve workspace/branch checks, approval authority, effect journals and unknown-outcome fences.
+- Admit initial instructions only at authorized first claim, retaining rejected submissions as audit rather than executable context. Keep read cursors private; forward migrations safely invalidate old leaked replay prefixes and guard/reset ambiguous derived context caches.
+
+Verification: 65 deterministic workspace tests, 44 real-Postgres/Redis backend tests and 2 native transport tests passed. Actual two-user Chrome/CLI smoke exercised invitation, live chat, canvas drag, Kanban movement, conflict-draft preservation, issued/device keys, Redis-loss catch-up, restart durability and blocked-credential claim isolation. The real organization-evaluation command passed with zero model calls. Local identities/connections were explicit disposable fixtures, not genuine Google/model/Buildr acceptance.
+
+Deployment: private feature cutover, not silently applied to production. Requires genuine Google credentials/callback access, restricted runtime role, private Redis and valid encryption key; live remote coding/Spice capacity and packaged desktop acceptance remain unverified.
+
+### Prior Buildr/runtime changes
+
 - Require Buildr's durable execution contract before paid build/test dispatch; expose effective account limits through the read-only `buildr_limits` tool.
 - Add optional per-run build/test deadlines and deadline-aware observation beyond the former fixed half-hour window.
 - Require explicit process-exit evidence for completion, reconciliation and evaluation-workspace reuse; separately accept positive no-launch evidence without inventing an exit. Stopped trackers and legacy numeric exits remain uncertain.
 - Extend opt-in live acceptance with a selected remote deadline and an independent observation budget. Live provider/capacity acceptance remains unverified.
 - Provide the nonroot runtime user with a shell, home and private `.ssh` directory required by Render Shell; exercise the configured user shell and directory permissions in the small-instance image smoke.
 
-Verification: [CI on `3dfa678`](https://github.com/ethereumdegen/starkbot-exa/actions/runs/44839421413) passed deterministic offline tests, real-Postgres consumer contracts, release builds and the nonroot Linux image smoke under 512 MiB / 0.5 CPU limits, including the configured user's shell and private SSH directory. The first Render deployment reached live; credential configuration, owner-key bootstrap and live provider/Buildr acceptance remain incomplete. See README's deployment record.
+Earlier pre-organization verification: [CI on `3dfa678`](https://github.com/ethereumdegen/starkbot-exa/actions/runs/44839421413) passed deterministic tests, real-Postgres contracts, release builds and nonroot Linux image smoke under 512 MiB / 0.5 CPU limits, including the configured user's shell and private SSH directory. That first Render deployment reached live; it is not verification of this organization cutover.
 
 ## 0.1.0
 

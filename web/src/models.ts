@@ -1,0 +1,32 @@
+import { z } from 'zod';
+export const organization = z.object({id:z.string().uuid(),name:z.string(),role:z.string()});
+export const meSchema = z.object({user:z.object({id:z.string(),email:z.string(),display_name:z.string(),picture:z.string().nullish()}),organizations:z.array(organization),org_id:z.string().optional(),csrf_token:z.string().optional()});
+export type Me = z.infer<typeof meSchema>;
+export const memberSchema = z.object({id:z.string(),user_id:z.string(),role:z.string(),display_name:z.string().optional(),email:z.string().optional(),version:z.number().optional()}).passthrough();
+export const channelSchema = z.object({id:z.string().uuid(),name:z.string(),read_position:z.string().regex(/^\d+$/).optional(),last_position:z.string().regex(/^\d+$/).optional(),unread_count:z.string().or(z.number()).optional()});
+export const messageSchema = z.object({id:z.string().uuid(),channel_id:z.string().uuid(),author_id:z.string().uuid(),author_name:z.string(),body:z.string(),reply_to:z.string().uuid().nullish(),version:z.number().int().positive(),position:z.string().regex(/^\d+$/),created_at:z.string(),edited_at:z.string().nullish(),deleted_at:z.string().nullish()});
+export type ChatMessage = z.infer<typeof messageSchema>;
+export const channelSnapshot = z.object({channel:channelSchema,messages:z.array(messageSchema),cursor:z.string()});
+export const channelListSchema=z.object({channels:z.array(channelSchema),has_more:z.boolean(),next_after:z.string().nullish()});
+export const boardSchema = z.object({id:z.string(),name:z.string()});
+export const boardListSchema=z.object({boards:z.array(boardSchema),has_more:z.boolean(),next_after:z.string().nullish()});
+export const columnSchema = z.object({id:z.string().uuid(),name:z.string(),version:z.number().int().positive(),rank:z.string().regex(/^-?\d+$/).optional()});
+export const checklistSchema = z.object({id:z.string(),text:z.string(),checked:z.boolean()});
+export const noteSchema = z.object({id:z.string().uuid(),board_id:z.string().uuid(),column_id:z.string().uuid().nullish(),title:z.string(),body:z.string(),color:z.string(),x:z.number().finite(),y:z.number().finite(),width:z.number().finite().positive(),height:z.number().finite().positive(),rank:z.string().regex(/^-?\d+$/),version:z.number().int().positive(),placement_version:z.number().int().positive(),assignee_id:z.string().uuid().nullish(),due_date:z.string().nullish(),labels:z.array(z.string()),checklist:z.array(checklistSchema),archived:z.boolean()});
+export type Note = z.infer<typeof noteSchema>;
+export const boardSnapshot = z.object({board:boardSchema,columns:z.array(columnSchema),notes:z.array(noteSchema),cursor:z.string(),has_more:z.boolean(),next_before:z.string().nullish()});
+export const noteDetail = z.object({note:noteSchema,cursor:z.string().regex(/^\d+$/).optional(),comments:z.array(z.object({id:z.string(),author_name:z.string(),body:z.string(),created_at:z.string()})),links:z.object({messages:z.array(messageSchema),sessions:z.array(z.object({id:z.string(),title:z.string()}))})});
+export const policySchema = z.object({allow_provision:z.boolean(),allow_write:z.boolean(),allow_shell:z.boolean(),allow_publish:z.boolean(),allow_public_preview:z.boolean()});
+export const sessionSchema = z.object({id:z.string().uuid(),org_id:z.string().uuid(),user_id:z.string().uuid().nullish(),title:z.string(),repo:z.string(),provider:z.string(),model:z.string(),workspace_id:z.string().uuid().nullish(),branch:z.string().nullish(),project_id:z.string().uuid().nullish(),task_id:z.string().uuid().nullish(),archived:z.boolean(),policy:policySchema,created_at:z.string(),updated_at:z.string().optional(),run_status:z.string().nullish()});
+export type Session = z.infer<typeof sessionSchema>;
+export const projectSchema = z.object({id:z.string(),name:z.string(),repo:z.string().nullish(),source_kind:z.enum(['repo','empty']),integration_id:z.string().nullish()});
+export const integrationSchema = z.object({id:z.string(),kind:z.string(),name:z.string(),version:z.number(),created_at:z.string()});
+export const toolSchema = z.object({id:z.string(),name:z.string(),arguments:z.unknown()});
+export const transcriptSchema = z.array(z.object({role:z.string(),text:z.string(),tool_calls:z.array(toolSchema).default([]),tool_call_id:z.string().nullish(),is_error:z.boolean().default(false),user_id:z.string().nullish(),author_name:z.string().nullish()}));
+export const runSchema = z.object({id:z.string().uuid(),session_id:z.string().uuid(),user_id:z.string().uuid().nullish(),cancelled_by:z.string().uuid().nullish(),status:z.string(),final_text:z.string(),error:z.string().nullish(),usage:z.object({input_tokens:z.number(),output_tokens:z.number(),cache_read_tokens:z.number().optional(),cache_write_tokens:z.number().optional()}),remote_job:z.unknown().optional(),created_at:z.string()});
+export const pendingSchema = z.object({id:z.string(),session_id:z.string(),user_id:z.string(),message:z.string(),created_at:z.string()});
+export const approvalSchema = z.object({id:z.string().uuid(),run_id:z.string().uuid(),tool_call:toolSchema,status:z.string(),expires_at:z.string(),resolved_by:z.string().uuid().nullish()});
+export const sessionReadSchema=z.object({session_id:z.string().uuid(),position:z.string().regex(/^\d+$/),head:z.string().regex(/^\d+$/),unread:z.string().regex(/^\d+$/)});
+export const commandResult = z.object({events:z.array(z.unknown()).optional(),note:noteSchema.optional(),channel:channelSchema.optional(),board:boardSchema.optional(),message:messageSchema.optional()}).passthrough();
+export function pretty(value: unknown) { return JSON.stringify(value, (key, v: unknown) => key === 'provider_data' ? undefined : v, 2); }
+export function date(value?: string | null) { return value ? new Date(value).toLocaleString() : ''; }

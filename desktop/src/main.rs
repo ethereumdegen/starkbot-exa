@@ -1,10 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 use anyhow::{Context, Result, bail};
-use futures_util::StreamExt;
+use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
 use serde_json::{Value, json};
 use starkbot_cli::SseDecoder;
-use starkbot_core::{ErrorBody, Event};
+use starkbot_core::Event;
 use std::{
     sync::{Arc, Mutex},
     time::Duration,
@@ -18,11 +18,13 @@ struct Connection {
     http: reqwest::Client,
     base: String,
     key: String,
+    organizations: Vec<Uuid>,
 }
 #[derive(Default)]
 struct Inner {
     connection: Option<Arc<Connection>>,
     stream: Option<(String, CancellationToken)>,
+    socket: Option<(Uuid, CancellationToken, tokio::sync::mpsc::Sender<String>)>,
 }
 #[derive(Default)]
 struct NativeState {
@@ -32,6 +34,7 @@ struct NativeState {
 struct ApiResponse {
     data: Value,
     next_cursor: Option<String>,
+    prev_cursor: Option<String>,
 }
 
 fn origin(value: &str) -> Result<String> {
@@ -71,63 +74,113 @@ fn is_uuid(value: &str) -> bool {
     Uuid::parse_str(value).is_ok()
 }
 
-/// The native bridge is not an arbitrary HTTP proxy. Only the durable agent API
-/// is exposed, with enumerated methods, path shapes and cursor query parameters.
-fn allow_request(method: &str, path: &str) -> Result<()> {
+/// Only enumerated v2 routes on the verified server are exposed. No shell,
+/// filesystem, arbitrary URL, URL credentials or bearer query transport exists.
+fn allow_request(method: &str, path: &str) -> Result<Option<Uuid>> {
     let (route, query) = path.split_once('?').unwrap_or((path, ""));
     let parts: Vec<_> = route.split('/').collect();
-    let allowed = match (method, parts.as_slice()) {
-        ("GET" | "POST", ["", "sessions"]) => true,
-        ("GET", ["", "sessions", id]) => is_uuid(id),
-        ("GET", ["", "sessions", id, "messages" | "runs" | "diff"]) => is_uuid(id),
-        ("POST", ["", "sessions", id, "messages" | "release-workspace"]) => is_uuid(id),
-        ("GET", ["", "runs", id]) => is_uuid(id),
-        ("GET", ["", "runs", id, "trace" | "approvals"]) => is_uuid(id),
-        ("POST", ["", "runs", id, "steer" | "cancel" | "reconcile"]) => is_uuid(id),
-        ("POST", ["", "approvals", id, "resolve"]) => is_uuid(id),
+    if method == "GET" && route == "/api/v2/me" && query.is_empty() {
+        return Ok(None);
+    }
+    let ["", "api", "v2", "orgs", org, rest @ ..] = parts.as_slice() else {
+        bail!("Unsupported native API path");
+    };
+    let org = Uuid::parse_str(org)?;
+    let allowed = match (method, rest) {
+        ("GET" | "POST", ["sessions" | "projects" | "integrations"]) => true,
+        ("GET", ["sessions", "read-state"]) => true,
+        ("GET" | "POST", ["sessions", id, "read"]) => is_uuid(id),
+        ("GET" | "PATCH", ["sessions", id]) => is_uuid(id),
+        ("GET", ["sessions", id, "messages" | "runs" | "diff" | "inputs"]) => is_uuid(id),
+        ("POST", ["sessions", id, "messages" | "release-workspace" | "inputs"]) => is_uuid(id),
+        ("DELETE", ["sessions", id, "inputs", input]) => is_uuid(id) && is_uuid(input),
+        ("GET", ["runs", id]) => is_uuid(id),
+        ("GET", ["runs", id, "trace" | "approvals"]) => is_uuid(id),
+        ("POST", ["runs", id, "steer" | "cancel" | "reconcile"]) => is_uuid(id),
+        ("POST", ["approvals", id, "resolve"]) => is_uuid(id),
+        ("GET", ["channels" | "boards" | "members" | "keys"]) => true,
+        ("GET", ["usage" | "settings" | "budget" | "policy"]) => true,
+        ("PUT", ["budget" | "policy"]) => true,
+        ("GET", ["channels" | "boards" | "notes", id]) => is_uuid(id),
+        ("GET", ["channels", id, "messages"]) => is_uuid(id),
+        ("GET", ["notes", id, "revisions"]) => is_uuid(id),
+        ("GET", ["chat", "search"]) => true,
+        ("POST", ["commands" | "invitations" | "keys"]) => true,
+        ("PATCH" | "DELETE", ["members", id]) => is_uuid(id),
+        ("DELETE", ["keys" | "integrations", id]) => is_uuid(id),
         _ => false,
     };
     if !allowed {
         bail!("Unsupported native API method or path");
     }
-    if !query.is_empty() {
-        let paginated = matches!(
-            parts.as_slice(),
-            ["", "sessions"] | ["", "sessions", _, "runs" | "messages"] | ["", "runs", _, "trace"]
-        );
-        if method != "GET" || !paginated {
-            bail!("Query is not allowed for this route");
+    let mut seen = std::collections::HashSet::new();
+    for (key, value) in reqwest::Url::parse(&format!("https://native.invalid{path}"))?.query_pairs()
+    {
+        if !seen.insert(key.to_string()) {
+            bail!("Duplicate query parameter");
         }
-        let mut seen_limit = false;
-        let mut seen_after = false;
-        for field in query.split('&') {
-            let (key, value) = field.split_once('=').context("Invalid query parameter")?;
-            match key {
-                "limit" if !seen_limit => {
-                    let number: u32 = value.parse()?;
-                    if number == 0 || number > 1000 {
-                        bail!("Invalid page size");
-                    }
-                    seen_limit = true;
-                }
-                "after" if !seen_after => {
-                    let numeric =
-                        parts.get(1) == Some(&"runs") || parts.get(3) == Some(&"messages");
-                    let valid = if numeric {
-                        value.parse::<i64>().is_ok_and(|n| n >= 0)
-                    } else {
-                        is_uuid(value)
-                    };
-                    if !valid {
-                        bail!("Invalid cursor");
-                    }
-                    seen_after = true;
-                }
-                _ => bail!("Unsupported query parameter"),
+        let valid = match (method, rest, key.as_ref()) {
+            ("GET", ["chat", "search"], "q") => !value.trim().is_empty() && value.len() <= 500,
+            ("GET", ["chat", "search"], "channel_id" | "before") => is_uuid(&value),
+            ("GET", ["chat", "search"], "limit") => {
+                value.parse::<u32>().is_ok_and(|v| (1..=100).contains(&v))
             }
+            (
+                "GET",
+                ["channels" | "boards" | "members" | "keys" | "projects" | "integrations"],
+                "after",
+            ) => is_uuid(&value),
+            (
+                "GET",
+                ["channels" | "boards" | "members" | "keys" | "projects" | "integrations"],
+                "limit",
+            ) => value.parse::<u32>().is_ok_and(|v| (1..=100).contains(&v)),
+            ("GET", ["runs", _, "approvals"], "after") => is_uuid(&value),
+            ("GET", ["runs", _, "approvals"], "limit") => {
+                value.parse::<u32>().is_ok_and(|v| (1..=100).contains(&v))
+            }
+            ("GET", ["sessions", "read-state"], "after") => is_uuid(&value),
+            ("GET", ["sessions", "read-state"], "limit") => {
+                value.parse::<u32>().is_ok_and(|v| (1..=100).contains(&v))
+            }
+            ("GET", ["boards", _], "before") => is_uuid(&value),
+            ("GET", ["boards", _], "limit") => {
+                value.parse::<u32>().is_ok_and(|v| (1..=200).contains(&v))
+            }
+            ("GET", ["channels", _, "messages"], "before") => {
+                value.parse::<i64>().is_ok_and(|v| v >= 0)
+            }
+            ("GET", ["channels", _, "messages"], "reply_to") => is_uuid(&value),
+            ("GET", ["channels", _, "messages"], "limit") => {
+                value.parse::<u32>().is_ok_and(|v| (1..=100).contains(&v))
+            }
+            ("GET", ["sessions"], "after") | ("GET", ["sessions", _, "runs"], "after") => {
+                is_uuid(&value)
+            }
+            ("GET", ["sessions", _, "messages"], "after")
+            | ("GET", ["runs", _, "trace"], "after") => value.parse::<i64>().is_ok_and(|v| v >= 0),
+            ("GET", ["sessions", _, "messages"], "before") => {
+                value.parse::<i64>().is_ok_and(|v| v >= 0)
+            }
+            ("GET", ["sessions", _, "messages"], "tail") => value == "true",
+            ("GET", ["sessions"], "limit")
+            | ("GET", ["sessions", _, "runs" | "messages"], "limit")
+            | ("GET", ["runs", _, "trace"], "limit") => {
+                value.parse::<u32>().is_ok_and(|v| (1..=1000).contains(&v))
+            }
+            _ => false,
+        };
+        if !valid {
+            bail!("Unsupported query parameter");
         }
     }
-    Ok(())
+    if route.contains(['%', '#', '\\'])
+        || path.contains('#')
+        || (!query.is_empty() && method != "GET")
+    {
+        bail!("Invalid native API path");
+    }
+    Ok(Some(org))
 }
 async fn request(
     connection: &Connection,
@@ -135,12 +188,16 @@ async fn request(
     path: &str,
     body: Option<Value>,
 ) -> Result<ApiResponse> {
-    allow_request(method, path)?;
+    if let Some(org) = allow_request(method, path)? {
+        if !connection.organizations.contains(&org) {
+            bail!("Organization not authorized by verified profile");
+        }
+    }
     let mut request = connection
         .http
         .request(
             method.parse::<reqwest::Method>()?,
-            format!("{}/api/v1{path}", connection.base),
+            format!("{}{path}", connection.base),
         )
         .bearer_auth(&connection.key)
         .timeout(Duration::from_secs(60));
@@ -154,6 +211,11 @@ async fn request(
         .get("x-next-cursor")
         .map(|value| value.to_str().map(str::to_owned))
         .transpose()?;
+    let prev_cursor = response
+        .headers()
+        .get("x-prev-cursor")
+        .map(|value| value.to_str().map(str::to_owned))
+        .transpose()?;
     let mut bytes = Vec::new();
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
@@ -164,26 +226,49 @@ async fn request(
         bytes.extend_from_slice(&chunk);
     }
     if !status.is_success() {
-        if let Ok(error) = serde_json::from_slice::<ErrorBody>(&bytes) {
-            bail!("{}: {} ({status})", error.error.code, error.error.message);
-        }
-        bail!("API returned {status}");
+        bail!("{}", encode_http_error(status.as_u16(), &bytes));
     }
     let data = if bytes.is_empty() {
         Value::Null
     } else {
         serde_json::from_slice(&bytes).context("Invalid API JSON")?
     };
-    Ok(ApiResponse { data, next_cursor })
+    Ok(ApiResponse {
+        data,
+        next_cursor,
+        prev_cursor,
+    })
+}
+/// Invoke rejection is a string, so HTTP errors use an explicitly versionless
+/// JSON envelope understood by the shared adapter. Transport/allowlist failures
+/// remain ordinary errors; never reinterpret arbitrary server text as a draft.
+fn encode_http_error(status: u16, bytes: &[u8]) -> String {
+    let mut error = json!({"code":"http_error","message":format!("API returned HTTP {status}")});
+    if let Ok(value) = serde_json::from_slice::<Value>(bytes) {
+        if let Some(source) = value.get("error").filter(|value| {
+            value.get("code").is_some_and(Value::is_string)
+                && value.get("message").is_some_and(Value::is_string)
+        }) {
+            error["code"] = source["code"].clone();
+            error["message"] = source["message"].clone();
+            for field in ["current", "draft"] {
+                if let Some(value) = source.get(field) {
+                    error[field] = value.clone();
+                }
+            }
+        }
+    }
+    json!({"status":status,"error":error}).to_string()
 }
 #[tauri::command]
-async fn connect_server(
+async fn starkbot_connect(
     state: State<'_, NativeState>,
-    base: String,
-    key: String,
-) -> Result<(), String> {
+    base_url: String,
+    api_key: String,
+) -> Result<Value, String> {
     let result = async {
-        let base = origin(&base)?;
+        let base = origin(&base_url)?;
+        let key = api_key;
         if key.is_empty() || key.len() > 8192 || key.chars().any(char::is_whitespace) {
             bail!("Expected one API key");
         }
@@ -191,8 +276,23 @@ async fn connect_server(
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
             .build()?;
-        let connection = Arc::new(Connection { http, base, key });
-        request(&connection, "GET", "/sessions?limit=1", None).await?;
+        let mut connection = Connection {
+            http,
+            base,
+            key,
+            organizations: Vec::new(),
+        };
+        let profile = request(&connection, "GET", "/api/v2/me", None).await?.data;
+        let bound = profile.get("org_id").and_then(Value::as_str);
+        connection.organizations = profile["organizations"]
+            .as_array()
+            .context("Invalid membership profile")?
+            .iter()
+            .filter_map(|item| item["id"].as_str())
+            .filter(|id| bound.is_none_or(|bound| bound == *id))
+            .map(Uuid::parse_str)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let connection = Arc::new(connection);
         let mut inner = state
             .inner
             .lock()
@@ -200,14 +300,17 @@ async fn connect_server(
         if let Some((_, cancel)) = inner.stream.take() {
             cancel.cancel();
         }
+        if let Some((_, cancel, _)) = inner.socket.take() {
+            cancel.cancel();
+        }
         inner.connection = Some(connection);
-        Ok::<_, anyhow::Error>(())
+        Ok::<_, anyhow::Error>(profile)
     }
     .await;
     result.map_err(|error| error.to_string())
 }
 #[tauri::command]
-fn disconnect_server(state: State<'_, NativeState>) -> Result<(), String> {
+fn starkbot_disconnect(state: State<'_, NativeState>) -> Result<(), String> {
     let mut inner = state
         .inner
         .lock()
@@ -215,11 +318,14 @@ fn disconnect_server(state: State<'_, NativeState>) -> Result<(), String> {
     if let Some((_, cancel)) = inner.stream.take() {
         cancel.cancel();
     }
+    if let Some((_, cancel, _)) = inner.socket.take() {
+        cancel.cancel();
+    }
     inner.connection = None;
     Ok(())
 }
 #[tauri::command]
-async fn api_request(
+async fn starkbot_api(
     state: State<'_, NativeState>,
     method: String,
     path: String,
@@ -234,7 +340,7 @@ async fn api_request(
         .map_err(|error| error.to_string())
 }
 #[tauri::command]
-fn stop_stream(state: State<'_, NativeState>, stream_id: String) -> Result<(), String> {
+fn starkbot_stop_stream(state: State<'_, NativeState>, stream_id: String) -> Result<(), String> {
     let mut inner = state
         .inner
         .lock()
@@ -251,7 +357,7 @@ fn stop_stream(state: State<'_, NativeState>, stream_id: String) -> Result<(), S
     Ok(())
 }
 #[tauri::command]
-fn stream_run(
+fn starkbot_stream(
     app: tauri::AppHandle,
     state: State<'_, NativeState>,
     run_id: Uuid,
@@ -266,6 +372,14 @@ fn stream_run(
         return Err("Invalid stream cursor or subscription ID".into());
     }
     let connection = connection(&state)?;
+    let org = state
+        .inner
+        .lock()
+        .map_err(|_| "Native connection lock failed".to_owned())?
+        .socket
+        .as_ref()
+        .map(|socket| socket.0)
+        .ok_or_else(|| "Select an organization first".to_owned())?;
     let cancel = CancellationToken::new();
     {
         let mut inner = state
@@ -277,7 +391,8 @@ fn stream_run(
         }
     }
     tauri::async_runtime::spawn(async move {
-        let result = stream_events(&app, &connection, run_id, after, &stream_id, &cancel).await;
+        let result =
+            stream_events(&app, &connection, org, run_id, after, &stream_id, &cancel).await;
         let error = if cancel.is_cancelled() {
             None
         } else {
@@ -285,7 +400,7 @@ fn stream_run(
         };
         let _ = app.emit_to(
             "main",
-            "starkbot-stream",
+            "starkbot-stream-state",
             json!({"stream_id":stream_id,"closed":true,"error":error}),
         );
     });
@@ -294,6 +409,7 @@ fn stream_run(
 async fn stream_events(
     app: &tauri::AppHandle,
     connection: &Connection,
+    org: Uuid,
     run_id: Uuid,
     mut cursor: i64,
     stream_id: &str,
@@ -302,7 +418,7 @@ async fn stream_events(
     let request = connection
         .http
         .get(format!(
-            "{}/api/v1/runs/{run_id}/events?after={cursor}",
+            "{}/api/v2/orgs/{org}/runs/{run_id}/events?after={cursor}",
             connection.base
         ))
         .bearer_auth(&connection.key)
@@ -336,11 +452,140 @@ async fn stream_events(
             cursor = event.id;
             app.emit_to(
                 "main",
-                "starkbot-stream",
+                "starkbot-event",
                 json!({"stream_id":stream_id,"event":event}),
             )?;
         }
     }
+}
+#[tauri::command]
+async fn starkbot_realtime_connect(
+    app: tauri::AppHandle,
+    state: State<'_, NativeState>,
+    org_id: Uuid,
+) -> Result<(), String> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let connection = connection(&state)?;
+    if !connection.organizations.contains(&org_id) {
+        return Err("Organization is not authorized".into());
+    }
+    let cancel = CancellationToken::new();
+    let (sender, mut receiver) = tokio::sync::mpsc::channel::<String>(64);
+    {
+        let mut inner = state
+            .inner
+            .lock()
+            .map_err(|_| "Native connection lock failed".to_owned())?;
+        if let Some((_, old, _)) = inner.socket.take() {
+            old.cancel();
+        }
+        if let Some((_, old)) = inner.stream.take() {
+            old.cancel();
+        }
+        inner.socket = Some((org_id, cancel.clone(), sender));
+    }
+    let result = async {
+        let scheme = if connection.base.starts_with("https:") { "wss" } else { "ws" };
+        let authority = connection.base.split_once("://").context("Invalid origin")?.1;
+        let mut request = format!("{scheme}://{authority}/api/v2/orgs/{org_id}/realtime").into_client_request()?;
+        request.headers_mut().insert("authorization", format!("Bearer {}", connection.key).parse()?);
+        let mut config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
+        config.max_message_size = Some(1024 * 1024);
+        config.max_frame_size = Some(1024 * 1024);
+        let (socket, _) = tokio::select! {
+            _ = cancel.cancelled() => bail!("Connection replaced"),
+            result = tokio::time::timeout(Duration::from_secs(15), tokio_tungstenite::connect_async_with_config(request, Some(config), false)) => result.context("Realtime connection timed out")??,
+        };
+        Ok::<_, anyhow::Error>(socket)
+    }.await;
+    let socket = match result {
+        Ok(socket) => socket,
+        Err(error) => {
+            cancel.cancel();
+            return Err(error.to_string());
+        }
+    };
+    tauri::async_runtime::spawn(async move {
+        use tokio_tungstenite::tungstenite::Message;
+        let (mut sink, mut source) = socket.split();
+        let result = async {
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => { let _ = sink.close().await; return Ok::<_, anyhow::Error>(()); }
+                    frame = receiver.recv() => {
+                        let Some(frame) = frame else { return Ok(()); };
+                        sink.send(Message::Text(frame.into())).await?;
+                    }
+                    frame = source.next() => {
+                        match frame.context("Realtime connection closed")?? {
+                            Message::Text(text) => {
+                                if text.len() > 1024 * 1024 { bail!("Realtime frame exceeds 1 MiB"); }
+                                let frame: Value = serde_json::from_str(&text)?;
+                                if !cancel.is_cancelled() { app.emit_to("main", "starkbot-realtime", frame)?; }
+                            }
+                            Message::Ping(payload) => sink.send(Message::Pong(payload)).await?,
+                            Message::Close(_) => return Ok(()),
+                            Message::Binary(_) => bail!("Binary realtime frames are not supported"),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }.await;
+        if !cancel.is_cancelled() {
+            let mut frame = json!({"type":"disconnected","org_id":org_id});
+            if let Err(error) = result {
+                frame["error"] = json!({"message":error.to_string()});
+            }
+            let _ = app.emit_to("main", "starkbot-realtime", frame);
+        }
+        cancel.cancel();
+    });
+    Ok(())
+}
+#[tauri::command]
+fn starkbot_realtime_send(state: State<'_, NativeState>, frame: Value) -> Result<(), String> {
+    let kind = frame["type"]
+        .as_str()
+        .ok_or_else(|| "Missing realtime frame type".to_owned())?;
+    if !matches!(
+        kind,
+        "subscribe" | "unsubscribe" | "presence" | "typing" | "drag" | "command"
+    ) {
+        return Err("Unsupported realtime frame type".into());
+    }
+    let bytes = serde_json::to_string(&frame).map_err(|error| error.to_string())?;
+    if bytes.len() > 64 * 1024 {
+        return Err("Realtime frame exceeds 64 KiB".into());
+    }
+    let inner = state
+        .inner
+        .lock()
+        .map_err(|_| "Native connection lock failed".to_owned())?;
+    let (_, cancel, sender) = inner
+        .socket
+        .as_ref()
+        .ok_or_else(|| "Connect realtime first".to_owned())?;
+    if cancel.is_cancelled() {
+        return Err("Realtime is disconnected".into());
+    }
+    sender
+        .try_send(bytes)
+        .map_err(|_| "Realtime output is full or disconnected".to_owned())
+}
+#[tauri::command]
+fn starkbot_realtime_disconnect(state: State<'_, NativeState>) -> Result<(), String> {
+    let mut inner = state
+        .inner
+        .lock()
+        .map_err(|_| "Native connection lock failed".to_owned())?;
+    if let Some((_, cancel, _)) = inner.socket.take() {
+        cancel.cancel();
+    }
+    if let Some((_, cancel)) = inner.stream.take() {
+        cancel.cancel();
+    }
+    Ok(())
 }
 #[tauri::command]
 fn open_preview(app: tauri::AppHandle, url: String) -> Result<(), String> {
@@ -358,11 +603,14 @@ fn main() {
         .manage(NativeState::default())
         .plugin(tauri_plugin_opener::init())
         .invoke_handler(tauri::generate_handler![
-            connect_server,
-            disconnect_server,
-            api_request,
-            stream_run,
-            stop_stream,
+            starkbot_connect,
+            starkbot_disconnect,
+            starkbot_api,
+            starkbot_stream,
+            starkbot_stop_stream,
+            starkbot_realtime_connect,
+            starkbot_realtime_send,
+            starkbot_realtime_disconnect,
             open_preview
         ])
         .build(tauri::generate_context!())
@@ -375,6 +623,9 @@ fn main() {
                     if let Some((_, cancel)) = inner.stream.take() {
                         cancel.cancel();
                     }
+                    if let Some((_, cancel, _)) = inner.socket.take() {
+                        cancel.cancel();
+                    }
                     inner.connection = None;
                 }
             }
@@ -385,40 +636,88 @@ fn main() {
 mod tests {
     use super::*;
     #[test]
-    fn bridge_restricts_origins_and_routes() {
+    fn http_boundary_preserves_conflict_context_without_forwarding_unknown_fields() {
+        let rejected = encode_http_error(409, br#"{"error":{"code":"conflict","message":"Task changed","current":{"id":"note","version":7,"body":"committed"},"draft":{"body":"local draft"},"provider_data":{"private":"not a supported error field"}}}"#);
+        let envelope: Value = serde_json::from_str(&rejected).unwrap();
+        assert_eq!(envelope["status"], 409);
+        assert_eq!(envelope["error"]["code"], "conflict");
+        assert_eq!(envelope["error"]["current"]["version"], 7);
+        assert_eq!(envelope["error"]["draft"]["body"], "local draft");
+        assert!(envelope["error"].get("provider_data").is_none());
+        for body in [
+            b"<html>upstream failure</html>".as_slice(),
+            br#"{"error":{"message":42,"current":{"secret":"not a valid error"}}}"#.as_slice(),
+        ] {
+            let envelope: Value = serde_json::from_str(&encode_http_error(502, body)).unwrap();
+            assert_eq!(envelope["status"], 502);
+            assert_eq!(envelope["error"]["code"], "http_error");
+            assert!(envelope["error"].get("current").is_none());
+        }
+    }
+    #[test]
+    fn bridge_restricts_origins_and_org_routes() {
         assert!(origin("https://agent.example").is_ok());
         assert!(origin("http://127.0.0.1:8080").is_ok());
-        for url in [
+        for value in [
             "http://agent.example",
             "file:///etc/passwd",
             "https://key@agent.example",
-            "https://agent.example/?token=key",
+            "https://agent.example/?key=x",
         ] {
-            assert!(origin(url).is_err());
+            assert!(origin(value).is_err());
         }
         let id = "11111111-1111-4111-8111-111111111111";
-        assert!(allow_request("GET", &format!("/runs/{id}/trace?after=2&limit=1000")).is_ok());
-        assert!(
-            allow_request(
-                "GET",
-                &format!("/sessions/{id}/messages?after=123&limit=100")
-            )
-            .is_ok()
-        );
-        assert!(allow_request("GET", &format!("/sessions/{id}/messages?after={id}")).is_err());
-        assert!(allow_request("GET", &format!("/sessions/{id}/runs?after={id}&limit=100")).is_ok());
-        assert!(allow_request("GET", &format!("/sessions/{id}/runs?after=123")).is_err());
-        assert!(allow_request("POST", &format!("/sessions/{id}/release-workspace")).is_ok());
-        assert!(allow_request("GET", &format!("/sessions/{id}/release-workspace")).is_err());
+        let base = format!("/api/v2/orgs/{id}");
         for path in [
-            "https://evil.example",
-            "/../health/live",
-            "/sessions?token=secret",
-            "/sessions?limit=2&limit=3",
-            "/sessions#secret",
+            format!("{base}/runs/{id}/trace?after=2&limit=1000"),
+            format!("{base}/sessions/{id}/runs?after={id}"),
+            format!("{base}/channels/{id}/messages?before=2"),
+            format!("{base}/chat/search?q=hello%20world"),
         ] {
-            assert!(allow_request("GET", path).is_err());
+            assert!(allow_request("GET", &path).is_ok(), "{path}");
         }
-        assert!(allow_request("DELETE", &format!("/runs/{id}")).is_err());
+        for path in [
+            format!("{base}/channels/{id}/messages?reply_to={id}&limit=100"),
+            format!("{base}/runs/{id}/approvals?after={id}&limit=100"),
+            format!("{base}/members?after={id}&limit=100"),
+            format!("{base}/boards/{id}?before={id}&limit=200"),
+            format!("{base}/chat/search?q=hello&channel_id={id}&before={id}&limit=100"),
+            format!("{base}/notes/{id}/revisions"),
+            format!("{base}/sessions/read-state?after={id}&limit=100"),
+            format!("{base}/sessions/{id}/read"),
+            format!("{base}/sessions/{id}/messages?tail=true&limit=100"),
+            format!("{base}/sessions/{id}/messages?before=123&limit=100"),
+        ] {
+            assert!(allow_request("GET", &path).is_ok(), "{path}");
+        }
+        for path in [
+            format!("{base}/channels/{id}/messages?reply_to=123"),
+            format!("{base}/runs/{id}/approvals?after=123"),
+            format!("{base}/runs/{id}/approvals?limit=101"),
+            format!("{base}/members?limit=101"),
+            format!("{base}/boards/{id}?before=123"),
+            format!("{base}/chat/search?q=hello&before=123"),
+            format!("{base}/notes/{id}/revisions?token=secret"),
+            format!("{base}/sessions/read-state?after=123"),
+            format!("{base}/sessions/read-state?limit=101"),
+            format!("{base}/sessions/{id}/messages?tail=arbitrary"),
+            format!("{base}/sessions/{id}/messages?before=-1"),
+        ] {
+            assert!(allow_request("GET", &path).is_err(), "{path}");
+        }
+        for path in [
+            "/api/v1/sessions".to_owned(),
+            format!("{base}/sessions?token=secret"),
+            format!("{base}/sessions?limit=2&limit=3"),
+            format!("{base}/sessions/{id}/messages?after={id}"),
+            format!("{base}/sessions/../keys"),
+            format!("{base}/sessions#x"),
+            "https://evil.example".to_owned(),
+        ] {
+            assert!(allow_request("GET", &path).is_err(), "{path}");
+        }
+        assert!(allow_request("POST", &format!("{base}/sessions/{id}/release-workspace")).is_ok());
+        assert!(allow_request("POST", &format!("{base}/sessions/{id}/read")).is_ok());
+        assert!(allow_request("DELETE", &format!("{base}/runs/{id}")).is_err());
     }
 }
