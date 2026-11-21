@@ -3,7 +3,7 @@
 //! STARKBOT_EVAL_ISOLATED_ORG equal to that organization UUID. The revocation
 //! check additionally requires an actual owner/admin browser session supplied
 //! through STARKBOT_EVAL_SESSION and STARKBOT_EVAL_CSRF; no identity is forged.
-//! All created channels/boards/tasks are retained as evidence. No model judge,
+//! All created projects/channels/boards/tasks are retained as evidence. No model judge,
 //! production fixture, local execution or invented passing baseline is used.
 use crate::{adapter::HttpApi, private_directory, required, write_json};
 use anyhow::{Context, Result, bail};
@@ -59,10 +59,25 @@ pub async fn run(live: bool, output: PathBuf) -> Result<()> {
     .await?;
     private_directory(&output)?;
     let marker = format!("evaluation-{}", Uuid::new_v4());
-    let channel = api
-        .command("channel.create", org, json!({"name":marker}))
+    let project: Value = api
+        .request("POST", "/projects", Some(json!({"name":marker})))
         .await?;
-    let channel_id = id(&channel, "channel")?;
+    let project_id = id(&project, "project")?;
+    let project_value = project.get("project").unwrap_or(&project);
+    let channel_id = Uuid::parse_str(
+        project_value["channel_id"]
+            .as_str()
+            .context("Project has no generated channel")?,
+    )?;
+    let channel: Value = api
+        .request("GET", &format!("/channels/{channel_id}"), None)
+        .await?;
+    let channel_value = channel.get("channel").unwrap_or(&channel);
+    if channel_value["name"] != marker
+        || channel_value["project_id"].as_str() != Some(project_id.to_string().as_str())
+    {
+        bail!("Project creation did not produce its exact-name, project-bound channel");
+    }
     let send = json!({"id":Uuid::new_v4(),"operation":"chat.send","resource_id":channel_id,"payload":{"body":marker}});
     let first = command(&api, &send, 200).await?;
     let replay = command(&api, &send, 200).await?;
@@ -82,7 +97,11 @@ pub async fn run(live: bool, output: PathBuf) -> Result<()> {
         bail!("Retry created a duplicate or changed the committed message");
     }
     let board = api
-        .command("board.create", org, json!({"name":marker}))
+        .command(
+            "board.create",
+            org,
+            json!({"name":marker,"project_id":project_id}),
+        )
         .await?;
     let board_id = id(&board, "board")?;
     let note = api
@@ -109,7 +128,7 @@ pub async fn run(live: bool, output: PathBuf) -> Result<()> {
     }
     write_json(
         output.join("collaboration.json"),
-        &json!({"org_id":org,"channel":channel,"command":send,"result":first,"replay":replay,"collision":collision_result,"snapshot":snapshot,"board":board,"note":note,"edited":edited,"conflict":conflict_result,"task":task,"judge":"none: actual API status, durable identity, snapshot and conflict assertions"}),
+        &json!({"org_id":org,"project":project,"channel":channel,"command":send,"result":first,"replay":replay,"collision":collision_result,"snapshot":snapshot,"board":board,"note":note,"edited":edited,"conflict":conflict_result,"task":task,"judge":"none: actual API status, durable identity, snapshot and conflict assertions"}),
     )?;
 
     // Only a real admin cookie can issue/revoke a key. Revoke before reporting
@@ -191,7 +210,7 @@ pub async fn run(live: bool, output: PathBuf) -> Result<()> {
     )?;
     write_json(
         output.join("report.json"),
-        &json!({"passed":true,"org_id":org,"collaboration":true,"command_deduplication":true,"conflict_preserves_committed_edit":true,"real_key_revocation":true,"model_calls":0,"judge":"none","fixtures_retained":true}),
+        &json!({"passed":true,"org_id":org,"project_id":project_id,"collaboration":true,"command_deduplication":true,"conflict_preserves_committed_edit":true,"real_key_revocation":true,"model_calls":0,"judge":"none","fixtures_retained":true}),
     )?;
     Ok(())
 }

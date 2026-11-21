@@ -395,6 +395,10 @@ impl Runtime for RunRuntime {
         if !recovering && !store::run_authorized(&mut tx, self.fence.run_id).await? {
             bail!("initiating authority or integration was revoked before tool dispatch");
         }
+        if self.state.executor.is_none() {
+            tx.commit().await?;
+            return self.pause(call, "Remote coding tools require an active organization Buildr connection. Connect Buildr in organization settings, then start a new run; this run has no remote funding and no host command was executed.", false).await;
+        }
         if !recovering {
             crate::integrations::execution_allowed(&mut tx, self.session.org_id)
                 .await

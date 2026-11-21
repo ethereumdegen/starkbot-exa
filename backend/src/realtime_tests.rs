@@ -594,7 +594,7 @@ async fn websocket_small_move_of_large_multibyte_note_acknowledges_and_retries_o
         .command(
             "board.create",
             f.org_id,
-            json!({"name":"Large note acknowledgement"}),
+            json!({"name":"Large note acknowledgement","project_id":f.project_id}),
         )
         .await;
     let board: Uuid = serde_json::from_value(created["board"]["id"].clone()).unwrap();

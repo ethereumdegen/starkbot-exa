@@ -101,7 +101,7 @@ async fn main() -> anyhow::Result<()> {
   sqlx::query("INSERT INTO memberships(id,org_id,user_id,role) VALUES($1,$2,$3,'owner') ON CONFLICT(org_id,user_id) DO UPDATE SET role='owner',status='active',version=memberships.version+1").bind(Uuid::new_v4()).bind(org_id).bind(user_id).execute(&mut *tx).await?;
   sqlx::query("UPDATE organizations SET created_by=$2,legacy=false WHERE id=$1").bind(org_id).bind(user_id).execute(&mut *tx).await?;
   sqlx::query("UPDATE api_keys SET revoked_at=COALESCE(revoked_at,now()) WHERE org_id=$1 OR user_id IS NULL").bind(org_id).execute(&mut *tx).await?;
-  sqlx::query("INSERT INTO channels(id,org_id,name,created_by) VALUES($1,$2,'General',$3) ON CONFLICT(org_id,name) DO NOTHING").bind(Uuid::new_v4()).bind(org_id).bind(user_id).execute(&mut *tx).await?;
+  sqlx::query("INSERT INTO channels(id,org_id,name,created_by) VALUES($1,$2,'General',$3) ON CONFLICT(org_id,name) WHERE project_id IS NULL DO NOTHING").bind(Uuid::new_v4()).bind(org_id).bind(user_id).execute(&mut *tx).await?;
   sqlx::query("INSERT INTO audit_log(action,resource_id,data,org_id,user_id) VALUES('legacy.adopted',$1,jsonb_build_object('user_id',$2::text),$1,$2)").bind(org_id).bind(user_id).execute(&mut *tx).await?;
   tx.commit().await?;
   println!("Adopted {org_id} for Google-linked user {user_id}; all legacy unattributed keys remain revoked");

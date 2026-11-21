@@ -655,7 +655,12 @@ async fn session_read_positions_are_monotonic_private_and_do_not_create_self_unr
     assert_eq!(final_state["unread"], "0");
     for (key, expected_position) in [(&f.read_key, new_head), (&viewer.key, 0)] {
         let (status, states) = f
-            .request("GET", "/sessions/read-state?limit=100", Some(key), None)
+            .request(
+                "GET",
+                &format!("/sessions/read-state?project_id={}&limit=100", f.project_id),
+                Some(key),
+                None,
+            )
             .await;
         assert_eq!(status, StatusCode::OK, "{states}");
         let state = states
@@ -720,6 +725,576 @@ async fn session_read_positions_are_monotonic_private_and_do_not_create_self_unr
         )
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+    f.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL TEST_DATABASE_URL with CREATEDB/CREATEROLE"]
+async fn project_drafts_need_no_connections_and_directories_isolate_many_sessions() {
+    let f = Fixture::new().await;
+    sqlx::query("UPDATE org_integrations SET revoked_at=now() WHERE org_id=$1")
+        .bind(f.org_id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let mut projects = Vec::new();
+    for name in ["Draft workspace A", "Draft workspace B"] {
+        let (status, project) = f
+            .request(
+                "POST",
+                "/projects",
+                Some(&f.key),
+                Some(json!({"name":name})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{project}");
+        projects.push(serde_json::from_value::<Uuid>(project["id"].clone()).unwrap());
+    }
+    let requested = json!({"allow_provision":true,"allow_write":true,"allow_shell":true,"allow_publish":true,"allow_public_preview":true});
+    let mut ids = Vec::new();
+    for project in [projects[0], projects[0], projects[1]] {
+        let (status, draft) = f
+            .request(
+                "POST",
+                "/sessions",
+                Some(&f.key),
+                Some(json!({"project_id":project})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{draft}");
+        assert!(draft["provider"].is_null() && draft["model"].is_null());
+        assert!(draft["workspace_id"].is_null());
+        assert_eq!(draft["repo"], "");
+        assert_eq!(
+            draft["policy"], requested,
+            "store requested permissions, not the restrictive organization intersection"
+        );
+        ids.push(serde_json::from_value::<Uuid>(draft["id"].clone()).unwrap());
+    }
+    let (status, missing_config) = f
+        .request(
+            "POST",
+            &format!("/sessions/{}/messages", ids[0]),
+            Some(&f.key),
+            Some(json!({"message":"hello"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{missing_config}");
+    assert!(missing_config.to_string().contains("provider and model"));
+    let runs: i64 = sqlx::query_scalar("SELECT count(*) FROM runs")
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(runs, 0);
+    for endpoint in ["/sessions", "/sessions/read-state"] {
+        assert_eq!(
+            f.request("GET", endpoint, Some(&f.read_key), None).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        for (project, expected) in [(projects[0], &ids[..2]), (projects[1], &ids[2..])] {
+            let (status, rows) = f
+                .request(
+                    "GET",
+                    &format!("{endpoint}?project_id={project}"),
+                    Some(&f.read_key),
+                    None,
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{rows}");
+            assert_eq!(rows.as_array().unwrap().len(), expected.len());
+            for row in rows.as_array().unwrap() {
+                let id = if endpoint == "/sessions" {
+                    &row["id"]
+                } else {
+                    &row["session_id"]
+                };
+                assert!(expected.contains(&serde_json::from_value::<Uuid>(id.clone()).unwrap()));
+            }
+        }
+        let (status, page) = f
+            .request(
+                "GET",
+                &format!("{endpoint}?project_id={}&limit=1", projects[0]),
+                Some(&f.read_key),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        let first = &page[0][if endpoint == "/sessions" {
+            "id"
+        } else {
+            "session_id"
+        }];
+        let (status, next) = f
+            .request(
+                "GET",
+                &format!(
+                    "{endpoint}?project_id={}&limit=1&after={}",
+                    projects[0],
+                    first.as_str().unwrap()
+                ),
+                Some(&f.read_key),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{next}");
+        assert_eq!(next.as_array().unwrap().len(), 1);
+        let foreign = f.organization().await;
+        let outsider = f.actor(foreign, "owner", "read").await;
+        assert_eq!(
+            f.request(
+                "GET",
+                &format!(
+                    "/api/v2/orgs/{foreign}{endpoint}?project_id={}",
+                    projects[0]
+                ),
+                Some(&outsider.key),
+                None
+            )
+            .await
+            .0,
+            StatusCode::NOT_FOUND
+        );
+    }
+    assert_eq!(
+        f.request(
+            "POST",
+            "/sessions",
+            Some(&f.key),
+            Some(json!({"provider":"openai","model":"test"}))
+        )
+        .await
+        .0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        f.request(
+            "POST",
+            "/sessions",
+            Some(&f.key),
+            Some(json!({"project_id":projects[0],"repo":"different/repo"}))
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    let (status, inferred) = f
+        .request(
+            "POST",
+            "/sessions",
+            Some(&f.key),
+            Some(json!({"project_id":f.project_id})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{inferred}");
+    assert_eq!(inferred["repo"], "test/app");
+    f.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL TEST_DATABASE_URL with CREATEDB/CREATEROLE"]
+async fn draft_initial_model_configuration_is_validated_and_never_rewrites_provider_context() {
+    let f = Fixture::new().await;
+    let (status, draft) = f
+        .request(
+            "POST",
+            "/sessions",
+            Some(&f.key),
+            Some(json!({"project_id":f.project_id})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{draft}");
+    let path = format!("/sessions/{}", draft["id"].as_str().unwrap());
+    for input in [
+        json!({"provider":"openai"}),
+        json!({"model":"test"}),
+        json!({"provider":"other","model":"test"}),
+        json!({"provider":"openai","model":"bad model"}),
+    ] {
+        assert_eq!(
+            f.request("PATCH", &path, Some(&f.key), Some(input)).await.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let (status, configured) = f
+        .request(
+            "PATCH",
+            &path,
+            Some(&f.key),
+            Some(json!({"provider":"openai","model":"test-model"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{configured}");
+    assert_eq!(configured["provider"], "openai");
+    assert_eq!(configured["model"], "test-model");
+    assert_eq!(
+        f.request(
+            "PATCH",
+            &path,
+            Some(&f.key),
+            Some(json!({"provider":"anthropic","model":"other-model"}))
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    let (status, accepted) = f
+        .request(
+            "POST",
+            &format!("{path}/messages"),
+            Some(&f.key),
+            Some(json!({"message":"configure then send"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+    assert_eq!(
+        f.request(
+            "PATCH",
+            &path,
+            Some(&f.key),
+            Some(json!({"provider":"openai","model":"new-model"}))
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    let (status, second) = f
+        .request(
+            "POST",
+            "/sessions",
+            Some(&f.key),
+            Some(json!({"project_id":f.project_id})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{second}");
+    let second_id: Uuid = serde_json::from_value(second["id"].clone()).unwrap();
+    sqlx::query("UPDATE sessions SET context=$2 WHERE id=$1")
+        .bind(second_id)
+        .bind(json!([{"role":"assistant","text":"consumed context"}]))
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        f.request(
+            "PATCH",
+            &format!("/sessions/{second_id}"),
+            Some(&f.key),
+            Some(json!({"provider":"openai","model":"test-model"}))
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    f.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL TEST_DATABASE_URL with CREATEDB/CREATEROLE"]
+async fn selected_project_rejects_foreign_tasks_and_requested_policy_obeys_live_org_boundary() {
+    let f = Fixture::new().await;
+    let (_, other) = f
+        .request(
+            "POST",
+            "/projects",
+            Some(&f.key),
+            Some(json!({"name":"Other task workspace"})),
+        )
+        .await;
+    let board = f
+        .command(
+            "board.create",
+            f.org_id,
+            json!({"name":"Tasks","project_id":f.project_id}),
+        )
+        .await;
+    let board_id: Uuid = serde_json::from_value(board["board"]["id"].clone()).unwrap();
+    let note = f
+        .command("note.create", board_id, json!({"title":"Bound task"}))
+        .await;
+    let note_id: Uuid = serde_json::from_value(note["note"]["id"].clone()).unwrap();
+    assert_eq!(
+        f.request(
+            "POST",
+            "/sessions",
+            Some(&f.key),
+            Some(json!({"project_id":other["id"],"task_id":note_id}))
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+    let (status, bound) = f.request("POST", "/sessions", Some(&f.key), Some(json!({"project_id":f.project_id,"task_id":note_id,"provider":"openai","model":"test-model"}))).await;
+    assert_eq!(status, StatusCode::CREATED, "{bound}");
+    assert_eq!(bound["task_id"], json!(note_id));
+    let session: Uuid = serde_json::from_value(bound["id"].clone()).unwrap();
+    let (runtime, run) = runtime(&f, session).await;
+    let call = ToolCall {
+        id: "requested-on-org-denied".into(),
+        name: "write".into(),
+        arguments: json!({"path":"app.txt","content":"must wait"}),
+    };
+    assert!(matches!(
+        runtime
+            .tool(&call, &CancellationToken::new())
+            .await
+            .unwrap(),
+        ToolAction::AwaitingInput(_)
+    ));
+    let prepared: (String, Option<Value>) = sqlx::query_as(
+        "SELECT state,checkpoint FROM tool_invocations WHERE run_id=$1 AND call_id=$2",
+    )
+    .bind(run)
+    .bind(&call.id)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(prepared.0, "prepared");
+    assert!(prepared.1.is_none());
+    let count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM approvals WHERE run_id=$1 AND status='pending'")
+            .bind(run)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        count, 1,
+        "requested ON does not bypass the current organization approval boundary"
+    );
+    let restrictive = json!({"allow_provision":false,"allow_write":false,"allow_shell":false,"allow_publish":false,"allow_public_preview":false});
+    assert_eq!(
+        f.request(
+            "PATCH",
+            &format!("/sessions/{session}"),
+            Some(&f.key),
+            Some(json!({"policy":restrictive}))
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    f.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL TEST_DATABASE_URL with CREATEDB/CREATEROLE"]
+async fn provider_only_runs_pin_exact_funding_and_revocation_cannot_select_replacements() {
+    let f = Fixture::new().await;
+    sqlx::query("UPDATE org_integrations SET revoked_at=now() WHERE id=$1")
+        .bind(f.buildr_id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let (status, project) = f
+        .request(
+            "POST",
+            "/projects",
+            Some(&f.key),
+            Some(json!({"name":"Conversation only"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{project}");
+    let project_id: Uuid = serde_json::from_value(project["id"].clone()).unwrap();
+    let (status, session) = f
+        .request(
+            "POST",
+            "/sessions",
+            Some(&f.key),
+            Some(json!({"project_id":project_id,"provider":"openai","model":"test-model"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{session}");
+    let session_id: Uuid = serde_json::from_value(session["id"].clone()).unwrap();
+    let (status, accepted) = f
+        .request(
+            "POST",
+            &format!("/sessions/{session_id}/messages"),
+            Some(&f.key),
+            Some(json!({"message":"conversation without remote tools"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+    let run_id: Uuid = serde_json::from_value(accepted["run_id"].clone()).unwrap();
+    let funding: (Option<Uuid>, Option<i64>, Option<Uuid>, Option<i64>) = sqlx::query_as("SELECT integration_id,integration_version,provider_integration_id,provider_integration_version FROM runs WHERE id=$1")
+        .bind(run_id).fetch_one(&f.pool).await.unwrap();
+    assert_eq!(funding, (None, None, Some(f.provider_id), Some(1)));
+    let (claimed, fence) = crate::scheduler::claim(&f.state).await.unwrap().unwrap();
+    let scoped = crate::integrations::state_for_run(&f.state, &claimed, run_id)
+        .await
+        .unwrap();
+    assert!(scoped.executor.is_none() && scoped.buildr.is_none());
+    scoped.config.provider("openai", "test-model").unwrap();
+    let runtime = RunRuntime::new(scoped, claimed.clone(), fence.clone());
+    runtime.authorize_effect().await.unwrap();
+    let completion = json!({"type":"response.completed","response":{"status":"completed","output":[{"type":"message","id":"conversation_reply","role":"assistant","content":[{"type":"output_text","text":"Conversation reached inference without remote compute."}]}],"usage":{"input_tokens":1,"output_tokens":1}}});
+    let provider = axum::Router::new().route(
+        "/responses",
+        axum::routing::post(move || {
+            let completion = completion.clone();
+            async move {
+                (
+                    [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                    format!("data: {completion}\n\n"),
+                )
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let provider_origin = format!("http://{}", listener.local_addr().unwrap());
+    let provider_server =
+        tokio::spawn(async move { axum::serve(listener, provider).await.unwrap() });
+    let mut provider = runtime
+        .state
+        .config
+        .provider("openai", "test-model")
+        .unwrap();
+    provider.base_url = provider_origin;
+    let config = starkbot_agent::AgentConfig {
+        provider,
+        instructions: "Answer the user's conversation. No remote work is requested.".into(),
+        max_turns: 4,
+        context_bytes: 16_384,
+    };
+    let outcome = starkbot_agent::run(
+        &config,
+        &runtime,
+        &crate::scheduler::tools_for_run(runtime.state.executor.is_some()),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome.status, starkbot_core::RunStatus::Succeeded);
+    assert_eq!(
+        outcome.final_text,
+        "Conversation reached inference without remote compute."
+    );
+    let implicit_remote_calls: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM tool_invocations WHERE run_id=$1")
+            .bind(run_id)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        implicit_remote_calls, 0,
+        "a conversation must not require an automatic remote repository read"
+    );
+    provider_server.abort();
+    let _ = provider_server.await;
+    let call = ToolCall {
+        id: "missing-remote-limits".into(),
+        name: "buildr_limits".into(),
+        arguments: json!({}),
+    };
+    match runtime
+        .tool(&call, &CancellationToken::new())
+        .await
+        .unwrap()
+    {
+        ToolAction::AwaitingInput(message) => {
+            assert!(message.contains("Buildr connection") && message.contains("no host command"))
+        }
+        _ => panic!("missing remote dependency must produce an actionable pause, never success"),
+    }
+    sqlx::query("UPDATE org_integrations SET revoked_at=NULL WHERE id=$1")
+        .bind(f.buildr_id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let still_unfunded = crate::integrations::state_for_run(&f.state, &claimed, run_id)
+        .await
+        .unwrap();
+    assert!(
+        still_unfunded.executor.is_none(),
+        "recovery cannot silently adopt newly available funding"
+    );
+    let (status, new_session) = f
+        .request(
+            "POST",
+            "/sessions",
+            Some(&f.key),
+            Some(json!({"project_id":project_id,"provider":"openai","model":"test-model"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{new_session}");
+    let (status, new_run) = f
+        .request(
+            "POST",
+            &format!("/sessions/{}/messages", new_session["id"].as_str().unwrap()),
+            Some(&f.key),
+            Some(json!({"message":"pin available funding"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{new_run}");
+    let pinned: Option<Uuid> =
+        sqlx::query_scalar("SELECT integration_id FROM projects WHERE id=$1")
+            .bind(project_id)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(pinned, Some(f.buildr_id));
+    let new_run_id: Uuid = serde_json::from_value(new_run["run_id"].clone()).unwrap();
+    let pinned_run: Option<Uuid> =
+        sqlx::query_scalar("SELECT integration_id FROM runs WHERE id=$1")
+            .bind(new_run_id)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(pinned_run, pinned);
+    sqlx::query("UPDATE org_integrations SET revoked_at=now() WHERE id=$1")
+        .bind(f.buildr_id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let remote_replacement = Uuid::new_v4();
+    let remote_secret = crate::integrations::encrypt_secret(
+        &f.state,
+        f.org_id,
+        remote_replacement,
+        "buildr",
+        "bsk_test_server_secret_1234567890",
+    )
+    .unwrap();
+    sqlx::query("INSERT INTO org_integrations(id,org_id,kind,name,secret_ciphertext,metadata,created_by) SELECT $2,org_id,kind,'Replacement Buildr',$3,metadata,created_by FROM org_integrations WHERE id=$1")
+        .bind(f.buildr_id).bind(remote_replacement).bind(remote_secret).execute(&f.pool).await.unwrap();
+    let session_record: starkbot_core::Session = serde_json::from_value(new_session).unwrap();
+    assert!(
+        crate::integrations::state_for_session(&f.state, &session_record)
+            .await
+            .is_err(),
+        "explicit revoked project Buildr never falls back to another credential"
+    );
+    assert!(
+        crate::integrations::state_for_run(&f.state, &session_record, new_run_id)
+            .await
+            .is_err(),
+        "funded run retains its revoked exact Buildr binding"
+    );
+    sqlx::query("UPDATE org_integrations SET revoked_at=now() WHERE id=$1")
+        .bind(f.provider_id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let replacement = Uuid::new_v4();
+    let secret = crate::integrations::encrypt_secret(
+        &f.state,
+        f.org_id,
+        replacement,
+        "openai",
+        "sk-test_server_secret_1234567890",
+    )
+    .unwrap();
+    sqlx::query("INSERT INTO org_integrations(id,org_id,kind,name,secret_ciphertext,metadata,created_by) SELECT $2,org_id,kind,'Replacement provider',$3,metadata,created_by FROM org_integrations WHERE id=$1")
+        .bind(f.provider_id).bind(replacement).bind(secret).execute(&f.pool).await.unwrap();
+    let mut tx = store::tenant_tx(&f.runtime, f.org_id).await.unwrap();
+    assert!(
+        !store::run_authorized(&mut tx, run_id).await.unwrap(),
+        "revoked explicit provider cannot be substituted"
+    );
+    tx.commit().await.unwrap();
+    assert!(
+        crate::integrations::state_for_run(&f.state, &claimed, run_id)
+            .await
+            .is_err()
+    );
     f.cleanup().await;
 }
 

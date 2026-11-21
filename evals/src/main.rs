@@ -297,13 +297,12 @@ async fn run(
         org_id,
     )
     .await?;
-    let projects: Value = api.request("GET", "/projects", None).await?;
-    if !projects.as_array().is_some_and(|items| {
-        items.iter().any(|p| {
-            p["id"].as_str() == Some(project_id.to_string().as_str())
-                && p["repo"].as_str() == Some(repo.as_str())
-        })
-    }) {
+    let project: Value = api
+        .request("GET", &format!("/projects/{project_id}"), None)
+        .await?;
+    if project["id"].as_str() != Some(project_id.to_string().as_str())
+        || project["repo"].as_str() != Some(repo.as_str())
+    {
         bail!(
             "STARKBOT_EVAL_PROJECT_ID must select a real project for the explicit test repository in STARKBOT_ORG_ID"
         );

@@ -50,6 +50,16 @@ pub enum Permission {
     PublicPreview,
 }
 impl Policy {
+    /// Requested defaults for a new session; organization policy is still enforced at execution.
+    pub fn requested() -> Self {
+        Self {
+            allow_provision: true,
+            allow_write: true,
+            allow_shell: true,
+            allow_publish: true,
+            allow_public_preview: true,
+        }
+    }
     pub fn allows(&self, permission: &Permission) -> bool {
         match permission {
             Permission::Read => true,
@@ -65,20 +75,22 @@ impl Policy {
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CreateSession {
-    pub repo: String,
+    #[serde(default)]
+    pub repo: Option<String>,
     #[serde(default)]
     pub title: Option<String>,
-    #[serde(default)]
-    pub project_id: Option<Uuid>,
+    pub project_id: Uuid,
     #[serde(default)]
     pub task_id: Option<Uuid>,
-    pub provider: String,
-    pub model: String,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
     #[serde(default)]
     pub workspace_id: Option<Uuid>,
     #[serde(default)]
     pub branch: Option<String>,
-    #[serde(default)]
+    #[serde(default = "Policy::requested")]
     pub policy: Policy,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -94,8 +106,8 @@ pub struct Session {
     pub run_status: Option<RunStatus>,
     pub updated_at: DateTime<Utc>,
     pub repo: String,
-    pub provider: String,
-    pub model: String,
+    pub provider: Option<String>,
+    pub model: Option<String>,
     pub workspace_id: Option<Uuid>,
     pub branch: Option<String>,
     pub policy: Policy,

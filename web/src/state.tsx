@@ -23,9 +23,10 @@ export function OrganizationProvider({orgId,me,children}:{orgId:string;me:Me;chi
   return <OrgContext.Provider value={{orgId,me,realtime,status,base,canWrite:role !== 'viewer',admin:role === 'admin' || role === 'owner',command}}>{children}</OrgContext.Provider>;
 }
 export function useOrg() { const org = useContext(OrgContext); if (!org) throw new Error('Organization context missing'); return org; }
-export function useResource<T>(path:string|null,schema:z.ZodType<T,z.ZodTypeDef,unknown>,stream?:Stream,resourceId?:string,pagination?:'header'|'tail'|'id'|'read-state'|'channels'|'boards'|'notes') {
+export function useResource<T>(path:string|null,schema:z.ZodType<T,z.ZodTypeDef,unknown>,stream?:Stream,resourceId?:string,pagination?:'header'|'tail'|'id'|'read-state'|'channels'|'boards'|'notes'|'projects') {
   const {realtime} = useOrg();
   const [data,setData] = useState<T>(); const [error,setError] = useState(''); const [loading,setLoading] = useState(true);
+  const [loadedPath,setLoadedPath] = useState<string|null>();
   const loader = useRef<()=>Promise<void>>(async()=>{});
   const pages = useRef(1); const [hasMore,setHasMore] = useState(false);
   useEffect(() => {
@@ -37,7 +38,7 @@ export function useResource<T>(path:string|null,schema:z.ZodType<T,z.ZodTypeDef,
         if (!path || !live) return;
         try {
           let cursor:string|null=null; let value:T=await api(path,'GET',undefined,abort.signal,schema,next=>{cursor=next;});
-          const collection=pagination==='channels'||pagination==='boards'||pagination==='notes'?pagination:null;
+          const collection=pagination==='channels'||pagination==='boards'||pagination==='notes'||pagination==='projects'?pagination:null;
           let metadata=collection?z.record(z.unknown()).parse(value):null;
           let more=collection?metadata?.has_more===true:Array.isArray(value)&&value.length>0&&(pagination==='header'?!!cursor:pagination==='tail'?!!cursor&&value.length>=100:value.length>=100);
           for(let page=1;pagination&&more&&page<pages.current;page++){
@@ -59,7 +60,7 @@ export function useResource<T>(path:string|null,schema:z.ZodType<T,z.ZodTypeDef,
             }
           }
           if(live)setHasMore(!!pagination&&more);
-          if (live) { setData(value); setError(''); if (stream && resourceId && typeof value === 'object' && value !== null && 'cursor' in value) realtime?.snapshot(stream,resourceId,value.cursor); }
+          if (live) { setData(value); setLoadedPath(path); setError(''); if (stream && resourceId && typeof value === 'object' && value !== null && 'cursor' in value) realtime?.snapshot(stream,resourceId,value.cursor); }
         } catch (reason) { if (live && !abort.signal.aborted) { setError(errorText(reason)); throw reason; } }
         finally { if (live) setLoading(false); }
       });
@@ -72,7 +73,7 @@ export function useResource<T>(path:string|null,schema:z.ZodType<T,z.ZodTypeDef,
   },[path,schema,realtime,stream,resourceId,pagination]);
   const refresh = useCallback(()=>loader.current(),[]);
   const loadMore=useCallback(()=>{pages.current++;return loader.current();},[]);
-  return {data,error,loading,refresh,setData,hasMore,loadMore};
+  return {data:loadedPath===path?data:undefined,error,loading:loading||(loadedPath!==path&&!error&&!!path),refresh,setData,hasMore:loadedPath===path&&hasMore,loadMore};
 }
 export function useAction() { const [error,setError] = useState(''); const [busy,setBusy] = useState(false); const run = async <T,>(action:()=>Promise<T>):Promise<T|undefined> => {setError('');setBusy(true);try{return await action();}catch(reason){setError(errorText(reason));return undefined;}finally{setBusy(false);}}; return {error,setError,busy,run}; }
 export function ErrorNotice({message}:{message?:string}) { return message ? <div className="notice error" role="alert">{message}</div> : null; }

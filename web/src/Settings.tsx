@@ -1,13 +1,13 @@
 import { useEffect, useState } from 'react';
-import { NavLink, useParams } from 'react-router-dom';
+import { Link, NavLink, useParams } from 'react-router-dom';
 import { z } from 'zod';
 import { api, native } from './transport';
-import { date, integrationSchema, memberSchema, policySchema, projectSchema } from './models';
+import { date, integrationSchema, memberSchema, policySchema, projectListSchema, projectSchema } from './models';
 import { ErrorNotice, Loading, useAction, useOrg, useResource } from './state';
 import { InvitationManagement, SessionManagement } from './IdentitySettings';
 const membersSchema=z.array(memberSchema);
 const integrationsSchema=z.array(integrationSchema);
-const projectsSchema=z.array(projectSchema);
+const projectsSchema=projectListSchema;
 const keysSchema=z.array(z.object({id:z.string(),name:z.string(),scope:z.string(),expires_at:z.string().nullish(),revoked_at:z.string().nullish()}));
 const usageSchema=z.object({period_start:z.string(),input_tokens:z.number(),output_tokens:z.number(),cache_read_tokens:z.number(),cache_write_tokens:z.number(),total_tokens:z.number(),monthly_token_limit:z.number().nullish(),limit_reached:z.boolean()});
 const settingsSchema=z.object({budget:z.object({monthly_token_limit:z.number().nullish()}),policy:policySchema});
@@ -95,10 +95,11 @@ function Keys() {
   </>;
 }
 function Integrations() {
-  const {base,admin,canWrite}=useOrg();
-  const integrations=useResource(`${base}/integrations`,integrationsSchema);const projects=useResource(`${base}/projects`,projectsSchema);
+  const {base,orgId,admin,canWrite}=useOrg();
+  const integrations=useResource(`${base}/integrations`,integrationsSchema);const projects=useResource(`${base}/projects?limit=100`,projectsSchema,'org',orgId,'projects');
   const [kind,setKind]=useState('buildr');const [name,setName]=useState('');const [secret,setSecret]=useState('');
-  const [projectName,setProjectName]=useState('');const [source,setSource]=useState('repo');const [repo,setRepo]=useState('');const [integration,setIntegration]=useState('');const [workspace,setWorkspace]=useState('');
+  const [projectName,setProjectName]=useState('');const [advanced,setAdvanced]=useState(false);const [source,setSource]=useState('empty');const [repo,setRepo]=useState('');const [integration,setIntegration]=useState('');const [workspace,setWorkspace]=useState('');
+  const [createdProject,setCreatedProject]=useState<z.infer<typeof projectSchema>>();
   const action=useAction();
   return <>
     <h1>Integrations & projects</h1><p className="muted">Credentials are encrypted by the server and write-only. New organizations never inherit platform spending credentials.</p>
@@ -114,18 +115,28 @@ function Integrations() {
       </div><label>API credential<input type="password" required autoComplete="off" value={secret} onChange={e=>setSecret(e.target.value)}/></label>
       <p className="muted">One active connection per service. Revoke an existing integration before replacing it.</p><button className="primary" disabled={action.busy}>Verify and connect</button>
     </form>}
-    <h2>Projects</h2><div className="table-wrap"><table><thead><tr><th>Project</th><th>Source</th><th>Repository</th></tr></thead><tbody>
-      {projects.data?.map(project=><tr key={project.id}><td>{project.name}</td><td>{project.source_kind}</td><td>{project.repo||'Explicit empty project'}</td></tr>)}
+    <h2>Projects</h2><p className="muted">Create a project with just a name. Each project has its own chat channel, agent sessions and boards. Credentials and repository setup are optional.</p>
+    <Loading loading={projects.loading}/>
+    <div className="table-wrap"><table><thead><tr><th>Project</th><th>Source</th><th>Repository</th><th>Conversation</th></tr></thead><tbody>
+      {projects.data?.projects.map(project=><tr key={project.id}><td><Link to={`/orgs/${orgId}/projects/${project.id}/agent`}>{project.name}</Link></td><td>{project.source_kind}</td><td>{project.repo||'No repository'}</td><td><Link to={`/orgs/${orgId}/chat/${project.channel_id}`}># {project.name}</Link></td></tr>)}
     </tbody></table></div>
-    {canWrite&&<form className="settings-card" onSubmit={e=>{e.preventDefault();void action.run(async()=>{await api(`${base}/projects`,'POST',{name:projectName,source_kind:source,repo:source==='repo'?repo:null,integration_id:integration,workspace_id:workspace||null});setProjectName('');setRepo('');setWorkspace('');await projects.refresh();});}}>
-      <h2>Create project</h2><label>Project name<input required value={projectName} onChange={e=>setProjectName(e.target.value)}/></label><div className="form-row">
-        <label>Source<select value={source} onChange={e=>setSource(e.target.value)}><option value="repo">Repository</option><option value="empty">Explicit empty project</option></select></label>
-        <label>Buildr integration<select required value={integration} onChange={e=>setIntegration(e.target.value)}><option value="">Choose connection</option>{integrations.data?.filter(item=>item.kind==='buildr').map(item=><option value={item.id} key={item.id}>{item.name}</option>)}</select></label>
+    {projects.hasMore&&<button disabled={action.busy} onClick={()=>void action.run(projects.loadMore)}>Load more projects</button>}
+    <Link to={`/orgs/${orgId}/projects`}>Choose a project</Link>
+    {canWrite&&<form className="settings-card" onSubmit={e=>{e.preventDefault();void action.run(async()=>{
+      const project=await api(`${base}/projects`,'POST',{name:projectName,...(advanced?{source_kind:source,repo:source==='repo'?repo:null,...(integration?{integration_id:integration}:{}),...(workspace?{workspace_id:workspace}:{})}:{})},undefined,projectSchema);
+      setCreatedProject(project);setProjectName('');setRepo('');setWorkspace('');await projects.refresh();
+    });}}>
+      <h2>Create project</h2><label>Project name<input required maxLength={200} value={projectName} onChange={e=>setProjectName(e.target.value)}/></label>
+      <label className="check"><input type="checkbox" checked={advanced} onChange={e=>setAdvanced(e.target.checked)}/>Optional repository and workspace settings</label>
+      {advanced&&<><div className="form-row">
+        <label>Source<select value={source} onChange={e=>setSource(e.target.value)}><option value="empty">No repository</option><option value="repo">Repository</option></select></label>
+        <label>Buildr integration (optional)<select value={integration} onChange={e=>setIntegration(e.target.value)}><option value="">Configure when needed</option>{integrations.data?.filter(item=>item.kind==='buildr').map(item=><option value={item.id} key={item.id}>{item.name}</option>)}</select></label>
       </div>
       {source==='repo'&&<label>Repository URL<input required type="url" value={repo} onChange={e=>setRepo(e.target.value)} placeholder="https://github.com/team/project"/></label>}
-      <label>Existing workspace ID (optional)<input value={workspace} onChange={e=>setWorkspace(e.target.value)}/></label><p className="muted">Existing workspaces must be verified against this Buildr account and cannot be borrowed across organizations.</p>
+      <label>Existing workspace ID (optional)<input value={workspace} onChange={e=>setWorkspace(e.target.value)}/></label><p className="muted">Existing workspaces must be verified against the selected Buildr account and cannot be borrowed across organizations.</p></>}
       <button className="primary" disabled={action.busy}>Create project</button>
     </form>}
+    {createdProject&&<p className="notice" role="status">Created {createdProject.name}. <Link to={`/orgs/${orgId}/projects/${createdProject.id}/agent`}>Open project</Link> · <Link to={`/orgs/${orgId}/chat/${createdProject.channel_id}`}>Open project channel</Link></p>}
   </>;
 }
 function Usage() {

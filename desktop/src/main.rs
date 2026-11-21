@@ -91,6 +91,7 @@ fn allow_request(method: &str, path: &str) -> Result<Option<Uuid>> {
         ("GET", ["sessions", "read-state"]) => true,
         ("GET" | "POST", ["sessions", id, "read"]) => is_uuid(id),
         ("GET" | "PATCH", ["sessions", id]) => is_uuid(id),
+        ("GET", ["projects", id]) => is_uuid(id),
         ("GET", ["sessions", id, "messages" | "runs" | "diff" | "inputs"]) => is_uuid(id),
         ("POST", ["sessions", id, "messages" | "release-workspace" | "inputs"]) => is_uuid(id),
         ("DELETE", ["sessions", id, "inputs", input]) => is_uuid(id) && is_uuid(input),
@@ -120,6 +121,8 @@ fn allow_request(method: &str, path: &str) -> Result<Option<Uuid>> {
             bail!("Duplicate query parameter");
         }
         let valid = match (method, rest, key.as_ref()) {
+            ("GET", ["sessions" | "boards"], "project_id")
+            | ("GET", ["sessions", "read-state"], "project_id") => is_uuid(&value),
             ("GET", ["chat", "search"], "q") => !value.trim().is_empty() && value.len() <= 500,
             ("GET", ["chat", "search"], "channel_id" | "before") => is_uuid(&value),
             ("GET", ["chat", "search"], "limit") => {
@@ -173,6 +176,12 @@ fn allow_request(method: &str, path: &str) -> Result<Option<Uuid>> {
         if !valid {
             bail!("Unsupported query parameter");
         }
+    }
+    if method == "GET"
+        && matches!(rest, ["sessions" | "boards"] | ["sessions", "read-state"])
+        && !seen.contains("project_id")
+    {
+        bail!("Project-scoped directory requires project_id");
     }
     if route.contains(['%', '#', '\\'])
         || path.contains('#')
@@ -683,10 +692,14 @@ mod tests {
             format!("{base}/boards/{id}?before={id}&limit=200"),
             format!("{base}/chat/search?q=hello&channel_id={id}&before={id}&limit=100"),
             format!("{base}/notes/{id}/revisions"),
-            format!("{base}/sessions/read-state?after={id}&limit=100"),
+            format!("{base}/sessions/read-state?project_id={id}&after={id}&limit=100"),
             format!("{base}/sessions/{id}/read"),
             format!("{base}/sessions/{id}/messages?tail=true&limit=100"),
             format!("{base}/sessions/{id}/messages?before=123&limit=100"),
+            format!("{base}/projects/{id}"),
+            format!("{base}/projects?after={id}&limit=100"),
+            format!("{base}/sessions?project_id={id}&after={id}&limit=100"),
+            format!("{base}/boards?project_id={id}&after={id}&limit=100"),
         ] {
             assert!(allow_request("GET", &path).is_ok(), "{path}");
         }
@@ -698,17 +711,30 @@ mod tests {
             format!("{base}/boards/{id}?before=123"),
             format!("{base}/chat/search?q=hello&before=123"),
             format!("{base}/notes/{id}/revisions?token=secret"),
-            format!("{base}/sessions/read-state?after=123"),
-            format!("{base}/sessions/read-state?limit=101"),
+            format!("{base}/sessions/read-state?project_id={id}&after=123"),
+            format!("{base}/sessions/read-state?project_id={id}&limit=101"),
             format!("{base}/sessions/{id}/messages?tail=arbitrary"),
             format!("{base}/sessions/{id}/messages?before=-1"),
+            format!("{base}/sessions"),
+            format!("{base}/boards"),
+            format!("{base}/sessions/read-state"),
+            format!("{base}/sessions?project_id=invalid"),
+            format!("{base}/boards?project_id=invalid"),
+            format!("{base}/sessions/read-state?project_id=invalid"),
+            format!("{base}/sessions?project_id={id}&project_id={id}"),
+            format!("{base}/boards?project_id={id}&project_id={id}"),
+            format!("{base}/sessions/read-state?project_id={id}&project_id={id}"),
+            format!("{base}/projects/invalid"),
+            format!("{base}/projects/{id}?project_id={id}"),
+            format!("{base}/channels?project_id={id}"),
+            format!("{base}/boards/{id}?project_id={id}"),
         ] {
             assert!(allow_request("GET", &path).is_err(), "{path}");
         }
         for path in [
             "/api/v1/sessions".to_owned(),
-            format!("{base}/sessions?token=secret"),
-            format!("{base}/sessions?limit=2&limit=3"),
+            format!("{base}/sessions?project_id={id}&token=secret"),
+            format!("{base}/sessions?project_id={id}&limit=2&limit=3"),
             format!("{base}/sessions/{id}/messages?after={id}"),
             format!("{base}/sessions/../keys"),
             format!("{base}/sessions#x"),

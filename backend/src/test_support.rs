@@ -130,6 +130,15 @@ pub(super) struct Fixture {
 
 impl Fixture {
     pub async fn new() -> Self {
+        Self::with_legacy_schema(false).await
+    }
+
+    /// Stops before 0009 so migration consumers can seed real historical rows.
+    pub async fn legacy() -> Self {
+        Self::with_legacy_schema(true).await
+    }
+
+    async fn with_legacy_schema(legacy: bool) -> Self {
         let url = std::env::var("TEST_DATABASE_URL").expect(
             "TEST_DATABASE_URL is required: dedicated disposable PostgreSQL cluster with CREATEDB and CREATEROLE; DATABASE_URL is intentionally not used"
         );
@@ -167,7 +176,16 @@ impl Fixture {
             .connect_with(options.clone().database(&database))
             .await
             .unwrap();
-        crate::MIGRATOR.run(&pool).await.unwrap();
+        if legacy {
+            let count = crate::MIGRATOR.iter().take_while(|m| m.version < 9).count();
+            let migrator = sqlx::migrate::Migrator {
+                migrations: std::borrow::Cow::Borrowed(&crate::MIGRATOR.migrations[..count]),
+                ..sqlx::migrate::Migrator::DEFAULT
+            };
+            migrator.run(&pool).await.unwrap();
+        } else {
+            crate::MIGRATOR.run(&pool).await.unwrap();
+        }
         sqlx::query(&format!(
             "CREATE ROLE {role} NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS"
         ))
@@ -434,7 +452,7 @@ impl Fixture {
         body
     }
     pub async fn session(&self) -> Uuid {
-        let (status, body) = self.request("POST", "/sessions", Some(&self.key), Some(json!({"repo":"test/app","provider":"openai","model":"test-model","project_id":self.project_id}))).await;
+        let (status, body) = self.request("POST", "/sessions", Some(&self.key), Some(json!({"repo":"test/app","provider":"openai","model":"test-model","project_id":self.project_id,"policy":starkbot_core::Policy::default()}))).await;
         assert_eq!(status, StatusCode::CREATED, "{body}");
         serde_json::from_value(body["id"].clone()).unwrap()
     }

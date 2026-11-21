@@ -45,6 +45,42 @@ impl Page {
             .map(|n| n.unwrap_or(0).max(0))
     }
 }
+#[derive(Deserialize, utoipa::IntoParams)]
+pub struct ProjectPage {
+    pub project_id: Uuid,
+    pub limit: Option<i64>,
+    pub after: Option<String>,
+}
+async fn require_project(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    org: Uuid,
+    project: Uuid,
+) -> ApiResult<()> {
+    sqlx::query("SELECT id FROM projects WHERE org_id=$1 AND id=$2")
+        .bind(org)
+        .bind(project)
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or_else(ApiError::not_found)?;
+    Ok(())
+}
+fn validate_inference(provider: Option<&str>, model: Option<&str>) -> ApiResult<()> {
+    match (provider, model) {
+        (None, None) => Ok(()),
+        (Some("openai" | "anthropic"), Some(model))
+            if !model.is_empty()
+                && model.len() <= 128
+                && model.chars().all(|c| {
+                    c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':' | '/')
+                }) =>
+        {
+            Ok(())
+        }
+        _ => Err(ApiError::bad(
+            "provider and model must be supplied together; provider must be openai or anthropic and model a 1..128 character model identifier",
+        )),
+    }
+}
 #[derive(Default, Deserialize, utoipa::IntoParams)]
 pub struct MessagePage {
     pub limit: Option<i64>,
@@ -96,44 +132,27 @@ pub async fn create_session(
 ) -> ApiResult<(StatusCode, Json<Session>)> {
     let principal = principal.refresh(&state).await?;
     principal.control()?;
-    let project_id = input.project_id.ok_or_else(|| {
-        ApiError::bad("project_id is required; configure an organization project first")
-    })?;
+    let project_id = input.project_id;
+    validate_inference(input.provider.as_deref(), input.model.as_deref())?;
     let mut tx = principal.transaction(&state).await?;
-    crate::integrations::execution_allowed(&mut tx, principal.org_id).await?;
-    let project = sqlx::query("SELECT repo,source_kind FROM projects WHERE org_id=$1 AND id=$2")
+    let project = sqlx::query("SELECT repo FROM projects WHERE org_id=$1 AND id=$2")
         .bind(principal.org_id)
         .bind(project_id)
         .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(ApiError::not_found)?;
     let project_repo: Option<String> = project.try_get("repo")?;
-    if project_repo.as_deref().unwrap_or("") != input.repo
-        || (input.repo.is_empty() && project.try_get::<String, _>("source_kind")? != "empty")
+    let repo = project_repo.unwrap_or_default();
+    if input
+        .repo
+        .as_deref()
+        .is_some_and(|supplied| supplied != repo)
     {
-        return Err(ApiError::bad(
-            "repo must match the explicitly bound project source",
-        ));
+        return Err(ApiError::bad("repo must match the selected project source"));
     }
-    let org_policy = crate::integrations::policy_in_tx(&mut tx, principal.org_id).await?;
-    let policy = store::intersect_policy(&input.policy, &org_policy);
     tx.commit().await?;
-    if !matches!(input.provider.as_str(), "openai" | "anthropic") {
-        return Err(ApiError::bad("provider must be openai or anthropic"));
-    }
-    if input.model.is_empty()
-        || input.model.len() > 128
-        || !input
-            .model
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':' | '/'))
-    {
-        return Err(ApiError::bad(
-            "model must contain 1..128 provider model identifier characters",
-        ));
-    }
     let id = Uuid::new_v4();
-    let branch = if input.repo.is_empty() {
+    let branch = if repo.is_empty() {
         if input.branch.is_some() {
             return Err(ApiError::bad("empty projects have no repository branch"));
         }
@@ -154,10 +173,10 @@ pub async fn create_session(
         Some(branch)
     };
     let title = input.title.unwrap_or_else(|| {
-        if input.repo.is_empty() {
+        if repo.is_empty() {
             "Untitled session".into()
         } else {
-            input.repo.clone()
+            repo.clone()
         }
     });
     if title.trim().is_empty() || title.len() > 160 {
@@ -173,25 +192,25 @@ pub async fn create_session(
         archived: false,
         run_status: None,
         updated_at: chrono::Utc::now(),
-        repo: input.repo,
+        repo,
         provider: input.provider,
         model: input.model,
         workspace_id: input.workspace_id,
         branch,
-        policy,
+        policy: input.policy,
         created_at: chrono::Utc::now(),
     };
-    let scoped = crate::integrations::state_for_session(&state, &session).await?;
-    session.title = store::redact_text(&session.title, &scoped.config);
+    session.title = store::redact_text(&session.title, &state.config);
     let binding = serde_json::to_string(
         &json!({"repo":session.repo,"model":session.model,"branch":session.branch}),
     )?;
-    if store::redact_text(&binding, &scoped.config) != binding {
+    if store::redact_text(&binding, &state.config) != binding {
         return Err(ApiError::bad(
             "protected credential data cannot be used in a session binding",
         ));
     }
     if let Some(workspace) = session.workspace_id {
+        let scoped = crate::integrations::state_for_remote_session(&state, &session).await?;
         let client = scoped
             .buildr
             .as_ref()
@@ -214,9 +233,9 @@ pub async fn create_session(
     let mut tx = principal.transaction(&state).await?;
     let task_board = if let Some(note) = session.task_id {
         let board: Uuid =
-            sqlx::query_scalar("SELECT board_id FROM notes WHERE org_id=$1 AND id=$2")
+            sqlx::query_scalar("SELECT n.board_id FROM notes n JOIN boards b ON b.org_id=n.org_id AND b.id=n.board_id WHERE n.org_id=$1 AND n.id=$2 AND b.project_id=$3")
                 .bind(principal.org_id)
-                .bind(note)
+                .bind(note).bind(project_id)
                 .fetch_optional(&mut *tx)
                 .await?
                 .ok_or_else(ApiError::not_found)?;
@@ -257,14 +276,19 @@ pub async fn create_session(
     tx.commit().await?;
     Ok((StatusCode::CREATED, Json(saved)))
 }
-#[utoipa::path(get,path="/api/v2/orgs/{org_id}/sessions",params(("org_id"=Uuid,Path),Page),responses((status=200,body=[Session])),security(("bearer"=[])))]
+#[utoipa::path(get,path="/api/v2/orgs/{org_id}/sessions",params(("org_id"=Uuid,Path),ProjectPage),responses((status=200,body=[Session])),security(("bearer"=[])))]
 pub async fn sessions(
     State(state): State<AppState>,
     principal: Principal,
-    Query(page): Query<Page>,
+    Query(query): Query<ProjectPage>,
 ) -> ApiResult<Json<Vec<Session>>> {
     let mut tx = principal.transaction(&state).await?;
-    let rows=sqlx::query("SELECT * FROM sessions WHERE org_id=$1 AND ($2::uuid IS NULL OR (created_at,id)<(SELECT created_at,id FROM sessions WHERE id=$2 AND org_id=$1)) ORDER BY created_at DESC,id DESC LIMIT $3").bind(principal.org_id).bind(page.uuid()?).bind(page.limit(100)).fetch_all(&mut *tx).await?;
+    require_project(&mut tx, principal.org_id, query.project_id).await?;
+    let page = Page {
+        limit: query.limit,
+        after: query.after,
+    };
+    let rows=sqlx::query("SELECT * FROM sessions WHERE org_id=$1 AND project_id=$4 AND ($2::uuid IS NULL OR (created_at,id)<(SELECT created_at,id FROM sessions WHERE id=$2 AND org_id=$1 AND project_id=$4)) ORDER BY created_at DESC,id DESC LIMIT $3").bind(principal.org_id).bind(page.uuid()?).bind(page.limit(100)).bind(query.project_id).fetch_all(&mut *tx).await?;
     Ok(Json(
         rows.iter().map(store::session).collect::<Result<_, _>>()?,
     ))
@@ -360,6 +384,11 @@ pub async fn send(
     if session.user_id.is_none() {
         return Err(ApiError::conflict(
             "legacy sessions are cleanup-only; create a new dedicated session",
+        ));
+    }
+    if session.provider.is_none() || session.model.is_none() {
+        return Err(ApiError::bad(
+            "select a provider and model in this session before sending",
         ));
     }
     let state = crate::integrations::state_for_session(&state, &session).await?;
@@ -538,7 +567,7 @@ pub async fn steer(
     validate_input(&input)?;
     let existing = owned_run(&state, &principal, id).await?;
     let session = owned_session(&state, &principal, existing.session_id).await?;
-    let state = crate::integrations::state_for_session(&state, &session).await?;
+    let state = crate::integrations::state_for_run(&state, &session, id).await?;
     let mut tx = principal.transaction(&state).await?;
     store::command_lock(
         &mut tx,
@@ -1207,6 +1236,9 @@ pub struct UpdateSession {
     pub title: Option<String>,
     pub archived: Option<bool>,
     pub project_id: Option<Uuid>,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub policy: Option<Policy>,
 }
 
 #[utoipa::path(patch,path="/api/v2/orgs/{org_id}/sessions/{id}",request_body=UpdateSession,params(("org_id"=Uuid,Path),("id"=Uuid,Path)),responses((status=200,body=Session)),security(("bearer"=[])))]
@@ -1217,6 +1249,7 @@ pub async fn update_session(
     Json(input): Json<UpdateSession>,
 ) -> ApiResult<Json<Session>> {
     principal.control()?;
+    validate_inference(input.provider.as_deref(), input.model.as_deref())?;
     if input
         .title
         .as_ref()
@@ -1258,6 +1291,24 @@ pub async fn update_session(
         .fetch_one(&mut *tx)
         .await?;
     let current = store::session(&current)?;
+    if input.provider.is_some() {
+        let consumed: bool = sqlx::query_scalar("SELECT COALESCE(context,'[]'::jsonb) <> '[]'::jsonb OR EXISTS(SELECT 1 FROM runs WHERE session_id=$1) FROM sessions WHERE id=$1")
+            .bind(id).fetch_one(&mut *tx).await?;
+        if current.provider.is_some() || current.model.is_some() || consumed {
+            return Err(ApiError::conflict(
+                "provider/model can only be configured once before any run or consumed provider context; create a new session to change them",
+            ));
+        }
+    }
+    if input.policy.is_some() {
+        let active: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM runs WHERE session_id=$1 AND status IN ('queued','running','awaiting_input'))")
+            .bind(id).fetch_one(&mut *tx).await?;
+        if active {
+            return Err(ApiError::conflict(
+                "finish or cancel the active run before changing requested permissions",
+            ));
+        }
+    }
     if input.project_id.is_some() {
         if current.project_id.is_some() {
             return Err(ApiError::conflict(
@@ -1281,8 +1332,8 @@ pub async fn update_session(
     } else {
         input.archived
     };
-    let row=sqlx::query("UPDATE sessions SET title=COALESCE($3,title),archived=COALESCE($4,archived),project_id=COALESCE($5,project_id) WHERE org_id=$1 AND id=$2 RETURNING *")
-        .bind(principal.org_id).bind(id).bind(input.title).bind(archived).bind(input.project_id).fetch_one(&mut *tx).await?;
+    let row=sqlx::query("UPDATE sessions SET title=COALESCE($3,title),archived=COALESCE($4,archived),project_id=COALESCE($5,project_id),provider=COALESCE($6,provider),model=COALESCE($7,model),policy=COALESCE($8,policy) WHERE org_id=$1 AND id=$2 RETURNING *")
+        .bind(principal.org_id).bind(id).bind(input.title).bind(archived).bind(input.project_id).bind(input.provider).bind(input.model).bind(input.policy.map(serde_json::to_value).transpose()?).fetch_one(&mut *tx).await?;
     let session = store::session(&row)?;
     store::session_update(&mut tx, &session, "session.updated")
         .await
@@ -1490,15 +1541,20 @@ fn read_view(session_id: Uuid, position: i64, head: i64) -> SessionReadState {
         unread: head.saturating_sub(position).to_string(),
     }
 }
-#[utoipa::path(get,path="/api/v2/orgs/{org_id}/sessions/read-state",params(("org_id"=Uuid,Path),Page),responses((status=200,body=[SessionReadState])),security(("bearer"=[])))]
+#[utoipa::path(get,path="/api/v2/orgs/{org_id}/sessions/read-state",params(("org_id"=Uuid,Path),ProjectPage),responses((status=200,body=[SessionReadState])),security(("bearer"=[])))]
 pub async fn read_state(
     State(state): State<AppState>,
     principal: Principal,
-    Query(page): Query<Page>,
+    Query(query): Query<ProjectPage>,
 ) -> ApiResult<Json<Vec<SessionReadState>>> {
     let mut tx = principal.transaction(&state).await?;
-    let rows=sqlx::query("SELECT s.id,COALESCE(r.position,0) AS read_position,COALESCE(h.position,0) AS head FROM sessions s LEFT JOIN session_reads r ON r.org_id=s.org_id AND r.session_id=s.id AND r.user_id=$2 LEFT JOIN realtime_heads h ON h.org_id=s.org_id AND h.stream='session' AND h.resource_id=s.id WHERE s.org_id=$1 AND ($3::uuid IS NULL OR (s.created_at,s.id)<(SELECT created_at,id FROM sessions WHERE org_id=$1 AND id=$3)) ORDER BY s.created_at DESC,s.id DESC LIMIT $4")
-        .bind(principal.org_id).bind(principal.user_id).bind(page.uuid()?).bind(page.limit(100)).fetch_all(&mut *tx).await?;
+    require_project(&mut tx, principal.org_id, query.project_id).await?;
+    let page = Page {
+        limit: query.limit,
+        after: query.after,
+    };
+    let rows=sqlx::query("SELECT s.id,COALESCE(r.position,0) AS read_position,COALESCE(h.position,0) AS head FROM sessions s LEFT JOIN session_reads r ON r.org_id=s.org_id AND r.session_id=s.id AND r.user_id=$2 LEFT JOIN realtime_heads h ON h.org_id=s.org_id AND h.stream='session' AND h.resource_id=s.id WHERE s.org_id=$1 AND s.project_id=$5 AND ($3::uuid IS NULL OR (s.created_at,s.id)<(SELECT created_at,id FROM sessions WHERE org_id=$1 AND id=$3 AND project_id=$5)) ORDER BY s.created_at DESC,s.id DESC LIMIT $4")
+        .bind(principal.org_id).bind(principal.user_id).bind(page.uuid()?).bind(page.limit(100)).bind(query.project_id).fetch_all(&mut *tx).await?;
     Ok(Json(
         rows.iter()
             .map(|row| {

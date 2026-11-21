@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Project-first workspaces
+
+- Add organization project selection before Agent/Task boards, remembered per organization. Each project owns many sessions and boards; directories and native/CLI/evaluation callers require an explicit project.
+- Create projects with a name only and atomically create their same-name chat channel. Backfill project channels without merging ordinary same-name channels; retain historical boards/notes in an explicit Imported legacy boards project.
+- Save draft sessions immediately and select provider/model inside the session. Keep model funding independent of optional Buildr funding; pin exact credentials and preserve revocation, approvals and unknown-outcome fences.
+- Default all five requested execution permissions to on, with CLI opt-outs. Organization policy and current actor authority remain enforced; restrictive internal policy defaults and explicit Spice policies are unchanged.
+- Do not advertise unavailable remote tools on provider-only turns; prevent the implicit repository-instructions read from blocking conversation before its first model response.
+
+Verification: 69 workspace tests, 53 real-Postgres/Redis backend tests and 2 desktop transport tests passed. Actual Chrome/CLI smoke exercised name-only projects, immediate drafts, two sessions/two boards, project isolation, default requests, automatic channels, migration-preserved notes and corrected project links. The live organization evaluation passed with zero model calls. A controlled streaming-provider regression failed before and passed after the provider-only bootstrap fix; real provider/Buildr acceptance remains separate.
+
 ### Organization collaboration
 
 - Replace the single-owner v1 control surface with organization-scoped v2 APIs, Google OIDC accounts, roles, email-bound invitations, revocable browser sessions and membership-version-bound API keys/device approval.

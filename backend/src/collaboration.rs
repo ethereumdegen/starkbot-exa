@@ -19,8 +19,7 @@ use uuid::Uuid;
 type Tx<'a> = Transaction<'a, Postgres>;
 const RANK_STEP: i64 = 1_048_576;
 const MESSAGE_SELECT: &str = "SELECT to_jsonb(m) || jsonb_build_object('position',m.position::text,'author_name',u.display_name) AS data FROM chat_messages m JOIN users u ON u.id=m.author_id";
-const NOTE_SELECT: &str =
-    "SELECT to_jsonb(n) || jsonb_build_object('rank',n.rank::text) AS data FROM notes n";
+const NOTE_SELECT: &str = "SELECT to_jsonb(n) || jsonb_build_object('rank',n.rank::text,'project_id',b.project_id) AS data FROM notes n JOIN boards b ON b.org_id=n.org_id AND b.id=n.board_id";
 
 #[derive(Debug, Clone, Deserialize, Serialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
@@ -55,6 +54,12 @@ struct Search {
 }
 #[derive(Default, Deserialize, utoipa::IntoParams)]
 struct DirectoryPage {
+    after: Option<Uuid>,
+    limit: Option<i64>,
+}
+#[derive(Deserialize, utoipa::IntoParams)]
+struct ProjectDirectoryPage {
+    project_id: Uuid,
     after: Option<Uuid>,
     limit: Option<i64>,
 }
@@ -123,6 +128,7 @@ async fn exists(tx: &mut Tx<'_>, org: Uuid, kind: &str, id: Uuid) -> ApiResult<(
         "board" => "boards",
         "session" => "sessions",
         "note" => "notes",
+        "project" => "projects",
         _ => return Err(ApiError::bad("invalid resource stream")),
     };
     let sql = if kind == "org" {
@@ -324,15 +330,17 @@ async fn search(
     tx.commit().await?;
     Ok(Json(json!(values)))
 }
-#[utoipa::path(get,path="/api/v2/orgs/{org_id}/boards",params(DirectoryPage),responses((status=200,body=Value)),security(("bearer"=[])))]
+#[utoipa::path(get,path="/api/v2/orgs/{org_id}/boards",params(ProjectDirectoryPage),responses((status=200,body=Value)),security(("bearer"=[])))]
 async fn boards(
     State(state): State<AppState>,
     p: Principal,
-    Query(page): Query<DirectoryPage>,
+    Query(page): Query<ProjectDirectoryPage>,
 ) -> ApiResult<Json<Value>> {
     let mut tx = p.transaction(&state).await?;
+    exists(&mut tx, p.org_id, "project", page.project_id).await?;
     let limit = page.limit.unwrap_or(50).clamp(1, 100);
-    let mut values:Vec<Value>=sqlx::query_scalar("SELECT to_jsonb(b) FROM boards b WHERE org_id=$1 AND ($2::uuid IS NULL OR (created_at,id)>(SELECT created_at,id FROM boards WHERE org_id=$1 AND id=$2)) ORDER BY created_at,id LIMIT $3").bind(p.org_id).bind(page.after).bind(limit+1).fetch_all(&mut *tx).await?;
+    let mut values:Vec<Value>=sqlx::query_scalar("SELECT to_jsonb(b) FROM boards b WHERE org_id=$1 AND project_id=$2 AND ($3::uuid IS NULL OR (created_at,id)>(SELECT created_at,id FROM boards WHERE org_id=$1 AND project_id=$2 AND id=$3)) ORDER BY created_at,id LIMIT $4")
+        .bind(p.org_id).bind(page.project_id).bind(page.after).bind(limit+1).fetch_all(&mut *tx).await?;
     let has_more = values.len() > limit as usize;
     values.truncate(limit as usize);
     let next_after = if has_more {
@@ -398,7 +406,7 @@ async fn note(
     let note = note_value(&mut tx, p.org_id, path.id).await?;
     let comments:Vec<Value>=sqlx::query_scalar("SELECT to_jsonb(c)||jsonb_build_object('author_name',u.display_name) FROM note_comments c JOIN users u ON u.id=c.author_id WHERE c.org_id=$1 AND c.note_id=$2 ORDER BY c.created_at,c.id").bind(p.org_id).bind(path.id).fetch_all(&mut *tx).await?;
     let linked_messages:Vec<Value>=sqlx::query_scalar(&format!("{MESSAGE_SELECT} JOIN chat_note_links l ON l.org_id=m.org_id AND l.chat_message_id=m.id WHERE l.org_id=$1 AND l.note_id=$2 ORDER BY m.created_at,m.id")).bind(p.org_id).bind(path.id).fetch_all(&mut *tx).await?;
-    let sessions:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('id',s.id,'title',s.title,'created_at',s.created_at) FROM sessions s JOIN note_session_links l ON l.org_id=s.org_id AND l.session_id=s.id WHERE l.org_id=$1 AND l.note_id=$2 ORDER BY s.created_at,s.id").bind(p.org_id).bind(path.id).fetch_all(&mut *tx).await?;
+    let sessions:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('id',s.id,'title',s.title,'project_id',s.project_id,'created_at',s.created_at) FROM sessions s JOIN note_session_links l ON l.org_id=s.org_id AND l.session_id=s.id WHERE l.org_id=$1 AND l.note_id=$2 ORDER BY s.created_at,s.id").bind(p.org_id).bind(path.id).fetch_all(&mut *tx).await?;
     // This cursor covers note state, comments and link membership. Linked chat/session
     // bodies and display titles are reference enrichment governed by their own streams.
     let cursor = head(&mut tx, p.org_id, "board", board).await?;
@@ -706,14 +714,19 @@ async fn apply(tx: &mut Tx<'_>, p: &Principal, cmd: &Command) -> ApiResult<Value
         }
         "board.create" => {
             exists(tx, p.org_id, "org", resource).await?;
+            let project_id = uuid(body, "project_id")?;
+            exists(tx, p.org_id, "project", project_id).await?;
             let id = Uuid::new_v4();
-            sqlx::query("INSERT INTO boards(id,org_id,name,created_by) VALUES($1,$2,$3,$4)")
-                .bind(id)
-                .bind(p.org_id)
-                .bind(text(body, "name", 100)?)
-                .bind(p.user_id)
-                .execute(&mut **tx)
-                .await?;
+            sqlx::query(
+                "INSERT INTO boards(id,org_id,name,created_by,project_id) VALUES($1,$2,$3,$4,$5)",
+            )
+            .bind(id)
+            .bind(p.org_id)
+            .bind(text(body, "name", 100)?)
+            .bind(p.user_id)
+            .bind(project_id)
+            .execute(&mut **tx)
+            .await?;
             for (index, name) in ["Backlog", "Ready", "In Progress", "Review", "Done"]
                 .into_iter()
                 .enumerate()

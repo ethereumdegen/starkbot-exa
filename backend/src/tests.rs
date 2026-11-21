@@ -47,7 +47,14 @@ async fn health_distinguishes_live_process_from_unavailable_database() {
 async fn postgres_http_auth_isolation_queue_replay_and_release() {
     let f = Fixture::new().await;
     assert_eq!(
-        f.request("GET", "/sessions", None, None).await.0,
+        f.request(
+            "GET",
+            &format!("/sessions?project_id={}", f.project_id),
+            None,
+            None
+        )
+        .await
+        .0,
         StatusCode::UNAUTHORIZED
     );
     assert_eq!(
@@ -55,7 +62,7 @@ async fn postgres_http_auth_isolation_queue_replay_and_release() {
             "POST",
             "/sessions",
             Some(&f.read_key),
-            Some(json!({"repo":"test/app","provider":"openai","model":"test"}))
+            Some(json!({"repo":"test/app","provider":"openai","model":"test","project_id":f.project_id}))
         )
         .await
         .0,
@@ -182,7 +189,14 @@ async fn postgres_http_auth_isolation_queue_replay_and_release() {
         .await
         .unwrap();
     assert_eq!(
-        f.request("GET", "/sessions", Some(&f.key), None).await.0,
+        f.request(
+            "GET",
+            &format!("/sessions?project_id={}", f.project_id),
+            Some(&f.key),
+            None
+        )
+        .await
+        .0,
         StatusCode::UNAUTHORIZED
     );
     f.cleanup().await;

@@ -440,20 +440,23 @@ pub async fn run_authorized(tx: &mut Transaction<'_, Postgres>, run_id: Uuid) ->
         .bind(run_id)
         .fetch_one(&mut **tx)
         .await?;
-    let (Some(buildr), Some(provider)) = (
-        row.try_get::<Option<Uuid>, _>("integration_id")?,
-        row.try_get::<Option<Uuid>, _>("provider_integration_id")?,
-    ) else {
+    let buildr: Option<Uuid> = row.try_get("integration_id")?;
+    let buildr_version: Option<i64> = row.try_get("integration_version")?;
+    let Some(provider) = row.try_get::<Option<Uuid>, _>("provider_integration_id")? else {
         return Ok(false);
     };
+    if buildr.is_some() != buildr_version.is_some() {
+        return Ok(false);
+    }
+    let ids = [provider, buildr.unwrap_or(provider)];
     let connections=sqlx::query("SELECT id,version,revoked_at FROM org_integrations WHERE org_id=$1 AND id=ANY($2) ORDER BY id FOR SHARE")
-        .bind(row.try_get::<Uuid,_>("org_id")?).bind(vec![buildr,provider]).fetch_all(&mut **tx).await?;
-    if connections.len() != 2 {
+        .bind(row.try_get::<Uuid,_>("org_id")?).bind(ids.as_slice()).fetch_all(&mut **tx).await?;
+    if connections.len() != 1 + usize::from(buildr.is_some()) {
         return Ok(false);
     }
     for connection in connections {
-        let expected: Option<i64> = if connection.try_get::<Uuid, _>("id")? == buildr {
-            row.try_get("integration_version")?
+        let expected: Option<i64> = if Some(connection.try_get::<Uuid, _>("id")?) == buildr {
+            buildr_version
         } else {
             row.try_get("provider_integration_version")?
         };
@@ -525,14 +528,52 @@ pub async fn insert_run(
     principal: &crate::auth::Principal,
     command_id: Option<Uuid>,
 ) -> Result<Uuid> {
-    let connections=sqlx::query("SELECT b.id AS buildr_id,b.version AS buildr_version,p.id AS provider_id,p.version AS provider_version FROM projects j JOIN org_integrations b ON b.org_id=j.org_id AND b.id=j.integration_id AND b.kind='buildr' AND b.revoked_at IS NULL JOIN org_integrations p ON p.org_id=j.org_id AND p.kind=$3 AND p.revoked_at IS NULL WHERE j.org_id=$1 AND j.id=$2 FOR SHARE OF b,p")
-        .bind(session.org_id).bind(session.project_id).bind(&session.provider).fetch_one(&mut **tx).await?;
+    let provider = session
+        .provider
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("select a provider and model before sending"))?;
+    anyhow::ensure!(
+        session.model.is_some(),
+        "select a provider and model before sending"
+    );
+    let project =
+        sqlx::query("SELECT integration_id FROM projects WHERE org_id=$1 AND id=$2 FOR UPDATE")
+            .bind(session.org_id)
+            .bind(session.project_id)
+            .fetch_one(&mut **tx)
+            .await?;
+    let bound: Option<Uuid> = project.try_get("integration_id")?;
+    let buildr = if let Some(bound) = bound {
+        Some(sqlx::query("SELECT id,version FROM org_integrations WHERE org_id=$1 AND id=$2 AND kind='buildr' AND revoked_at IS NULL FOR SHARE")
+            .bind(session.org_id).bind(bound).fetch_optional(&mut **tx).await?
+            .ok_or_else(|| anyhow::anyhow!("project Buildr connection was revoked; reconnect the project in organization settings"))?)
+    } else {
+        let selected = sqlx::query("SELECT id,version FROM org_integrations WHERE org_id=$1 AND kind='buildr' AND revoked_at IS NULL ORDER BY id LIMIT 1 FOR SHARE")
+            .bind(session.org_id).fetch_optional(&mut **tx).await?;
+        if let Some(connection) = &selected {
+            sqlx::query("UPDATE projects SET integration_id=$3 WHERE org_id=$1 AND id=$2 AND integration_id IS NULL")
+                .bind(session.org_id).bind(session.project_id).bind(connection.try_get::<Uuid,_>("id")?)
+                .execute(&mut **tx).await?;
+        }
+        selected
+    };
+    let buildr_id = buildr
+        .as_ref()
+        .map(|r| r.try_get::<Uuid, _>("id"))
+        .transpose()?;
+    let buildr_version = buildr
+        .as_ref()
+        .map(|r| r.try_get::<i64, _>("version"))
+        .transpose()?;
+    let connection = sqlx::query("SELECT id,version FROM org_integrations WHERE org_id=$1 AND kind=$2 AND revoked_at IS NULL FOR SHARE")
+        .bind(session.org_id).bind(provider).fetch_optional(&mut **tx).await?
+        .ok_or_else(|| anyhow::anyhow!("selected provider connection unavailable; connect it in organization settings"))?;
     let id = Uuid::new_v4();
     sqlx::query("INSERT INTO runs(id,org_id,session_id,user_id,membership_id,membership_version,credential_id,credential_kind,integration_id,integration_version,provider_integration_id,provider_integration_version,command_id,status) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,'queued')")
         .bind(id).bind(session.org_id).bind(session.id).bind(principal.user_id).bind(principal.membership_id).bind(principal.membership_version)
-        .bind(principal.credential_id).bind(&principal.credential_kind).bind(connections.try_get::<Uuid,_>("buildr_id")?)
-        .bind(connections.try_get::<i64,_>("buildr_version")?).bind(connections.try_get::<Uuid,_>("provider_id")?)
-        .bind(connections.try_get::<i64,_>("provider_version")?).bind(command_id).execute(&mut **tx).await?;
+        .bind(principal.credential_id).bind(&principal.credential_kind).bind(buildr_id)
+        .bind(buildr_version).bind(connection.try_get::<Uuid,_>("id")?)
+        .bind(connection.try_get::<i64,_>("version")?).bind(command_id).execute(&mut **tx).await?;
     Ok(id)
 }
 

@@ -1,6 +1,6 @@
 # starkbot-exa — organization collaboration and remote-agent plan
 
-Date: 2026-11-21. Status: proposed implementation plan, not implemented feature claims.
+Date: 2026-11-21. Status: organization collaboration and project-first workspaces implemented locally; production acceptance remains separate (section 17).
 
 This replaces the original single-owner plan. README.md remains the operating and verification record for the existing deployment. This planning change does not authorize new paid infrastructure, data deletion, or additional live provider evaluations.
 
@@ -16,6 +16,8 @@ Build one organization workspace with three shared pages:
 
 Google identifies each human account. Organization membership determines access. Users can belong to multiple organizations, but every resource and operation belongs to exactly one organization. All three pages are organization-shared by default; private channels, DMs and private agent sessions are not implied by this scope.
 
+An organization has many projects. Select/create a project before entering Agent Sessions or Task Boards; each project has many sessions, many boards and one automatically created chat channel with exactly its name. Chat remains organization-wide and distinguishes ordinary channels from project channels, including name collisions. Project selection organizes shared work; it is not a project-private authorization boundary.
+
 Preserve the original boundaries:
 
 - The backend and coding agent remain Rust. OMP is the behavioral/source reference, not a subprocess dependency.
@@ -29,7 +31,7 @@ Recommended frontend: React + TypeScript + Vite, with a restrained component set
 
 ## 2. What exists, and what must change
 
-Source inspection and the deployed public OpenAPI establish the following baseline. They do not establish new multiplayer capabilities.
+Historical baseline from the pre-organization source inspection and deployed public OpenAPI follows. This table records the starting point, not the current local implementation.
 
 | Area | Existing implementation | Required change |
 | --- | --- | --- |
@@ -42,7 +44,7 @@ Source inspection and the deployed public OpenAPI establish the following baseli
 | Tests | Existing deterministic and Postgres cases; Spice v0.3.0 adapter and opt-in live harness | Multi-user/tenant cases, broker/reconnect/concurrency scenarios and organization-aware Spice fixtures |
 | Hosting | Small Render web service and managed Postgres were provisioned | Add a managed Redis-compatible datastore; validate new resource requirements rather than assuming existing capacity |
 
-Current readiness blockers remain separate from this plan: real Buildr/model credentials and owner-control bootstrap were not completed. Google login, organizations, chat, boards and Redis are not already deployed. Human collaboration work can be implemented independently of an LLM key; genuine coding acceptance cannot.
+Production readiness remains separate from implementation: the existing Render deployment has not been migrated to the organization product. Human collaboration and saved draft sessions need no model/Buildr credentials; actual inference and remote coding need genuine connections and quotas. See section 17 and README.md for current evidence.
 
 Critical source findings:
 
@@ -59,17 +61,18 @@ Critical source findings:
 Organization shell:
 
 - Organization switcher, organization name, signed-in user and connection/degraded-state indicator.
-- Primary navigation: Chat, Agent, Boards; secondary Settings/Members/Integrations for permitted roles.
+- Primary navigation: Chat, Projects/switch project, Agent, Boards; secondary Settings/Members/Integrations for permitted roles. Agent and Boards enter the selected project or open the project picker first.
 - URL-addressable channels, sessions, boards and selected notes; browser refresh/back/forward preserve selection.
 - Organization-aware client caches. Switching organizations closes the old socket, cancels old reads and clears selected-resource state before rendering the next organization.
 - Responsive web layout; Tauri uses the same application components through a native transport adapter.
 
-Proposed routes:
+Routes:
 
 - `/login`, `/onboarding`, `/invites/:token`
 - `/orgs/:orgId/chat/:channelId`
-- `/orgs/:orgId/agent/:sessionId`
-- `/orgs/:orgId/boards/:boardId?note=:noteId`
+- `/orgs/:orgId/projects`
+- `/orgs/:orgId/projects/:projectId/agent/:sessionId?`
+- `/orgs/:orgId/projects/:projectId/boards/:boardId?note=:noteId`
 - `/orgs/:orgId/settings/{members,integrations,keys,usage}`
 
 A link identifies a resource; it never grants access. Route, API, replay, search and export authorization must agree.
@@ -77,6 +80,7 @@ A link identifies a resource; it never grants access. Route, API, replay, search
 ### Team Chat
 
 - Organization-wide channels, including an initial General channel.
+- Creating a name-only project atomically creates its same-name project channel; no Buildr/model setup prerequisite. Existing organization channels retain their own identities/history.
 - Durable messages with sender, creation time, edit state and reply/thread relationships.
 - Members edit their own messages; admins may moderate with an audit record. Deleted messages become appropriate tombstones for live clients.
 - Replies, mentions of current members, unread/read positions and paginated history. Use Postgres full-text search before adding a separate search service.
@@ -88,7 +92,7 @@ A link identifies a resource; it never grants access. Route, API, replay, search
 
 ### Agent Sessions
 
-- Left sidebar shows organization sessions, with project/task filters, title search, creator, recent activity, unread updates and run state. Support rename, archive and reopening existing sessions.
+- Left sidebar shows the selected project's sessions, with title/task filters, creator, recent activity, unread updates and run state. Support rename, archive and reopening existing sessions.
 - Main transcript shows attributed human inputs, visible assistant output, tool calls/results, approvals and usage. Do not expose hidden model reasoning.
 - Session header shows linked project/task, actual repository/branch or explicit empty-project identity, Buildr workspace state and current remote-job disposition.
 - Evidence drawer shows diff, bounded logs, verified build/test exits and approved preview links.
@@ -98,10 +102,15 @@ A link identifies a resource; it never grants access. Route, API, replay, search
 - Serialize accepted inputs and steering; show author, queued/applied/rejected status and ordering. Conflicting human instructions remain visible rather than disappearing into last-writer behavior.
 - Members may contribute/control shared work under org policy; viewers cannot. Sensitive approvals require the configured approver role, normally an admin for publication or paid expansion. Record who cancelled, steered and approved.
 - A stopped stream is not proof a run ended; a `run_end` event may accompany a queued continuation. Derive UI state from the authoritative state transition.
+- New saves a draft immediately using the active project, without another project form or provider/model prerequisite. Choose provider/model inside the saved session; both must be configured before a turn starts.
+- All five requested execution permissions default on for new sessions; explicit CLI opt-outs remain available. Effective authority still intersects current organization policy, initiating actor authority, exact funding and approvals. Internal restrictive defaults and explicit evaluation policies are unchanged.
+- Provider-only conversation works without Buildr: omit unavailable remote tool definitions and repository-instructions bootstrap reads. Adding compute later requires a new turn, never a silent funding upgrade of an existing run.
 
 ### Task Boards
 
 Recommended interaction: a freeform sticky-note canvas and a Kanban toggle over the same tasks, not two independent task databases.
+
+Each project has many independently named boards. Board creation carries the selected project; board/session directories require `project_id`. Links resolve the target resource's actual project, including explicit cross-project links within the same authorized organization.
 
 - Canvas: create colored notes, move, resize, pan/zoom, select and open details. Provide keyboard-accessible movement and a list/column alternative.
 - Kanban: configurable columns; initial workflow Backlog, Ready, In Progress, Review, Done. Moving between columns changes workflow, not note identity.
@@ -241,7 +250,7 @@ The user's OMP analogy is the correct boundary: OMP operates on its local enviro
 - Keep provider/model connections org-scoped and encrypted with a separate versioned key, authenticated with org/integration-associated data. Deployment-global funding is allowed only as explicit operator policy, never an automatic new-org fallback.
 - Refactor global clients into bounded integration-aware execution contexts. Dynamically loaded secrets must participate in per-run redaction. Never include them in model context, ToolContext, browser responses or remote process environments.
 - Verify upstream identity and workspace/repository binding before adoption, new dispatch and recovery. A changed upstream account must not silently inherit old work.
-- Model a project source honestly: existing authorized repository, or explicitly empty project. The current SDK requires a repository; extend its verification/helper binding for real empty Buildr workspaces rather than inventing fake owner/repository metadata.
+- Model a project source honestly: existing authorized repository, or explicitly empty project. Name-only project creation starts empty with no integration; add a verified Buildr binding when coding is needed. Never invent fake owner/repository metadata.
 - New coding sessions receive dedicated branches and lazily allocated dedicated workspaces. Concurrent sessions on the same project must not silently mutate the same working tree. Continue a session to reuse its environment; explicit adoption remains audited and exclusive.
 
 ### Tool and lifecycle requirements
@@ -313,6 +322,7 @@ Proposed API groups:
 - `/api/v2/orgs/:orgId/boards/.../notes`, columns, moves, comments and revisions.
 - `/api/v2/orgs/:orgId/projects`, integrations, workspace assignments and org usage.
 - `/api/v2/orgs/:orgId/realtime` for the multiplexed WebSocket protocol.
+- Project creation is name-only with required returned `channel_id`; project detail validates organization membership. Session/session-read-state/board directories require `?project_id=UUID`, and `board.create` includes that ID. Keep resource-by-ID routes organization-authorized and return actual project metadata.
 
 HTTP and WebSocket commands call the same authorized application operations and command-dedupe logic. Do not implement two independent mutation paths. Generate OpenAPI/typed client contracts and a versioned socket schema from shared Rust types; specify conflicts, errors and replay semantics, not just happy-path request shapes.
 
@@ -484,10 +494,16 @@ Source map:
 
 The organization APIs, Google verifier/session/invite/device flows, restricted-role RLS, encrypted connections/projects, durable multiplayer backend, all three routed web pages, shared agent controls and v2 CLI/native/Spice clients are implemented. This is an implementation record, not a claim that section 15's real-deployment demonstration has passed.
 
-Observed locally: 65 deterministic workspace tests, 44 real-Postgres/Redis backend tests and 2 native transport tests passed. Two isolated browser users exercised invitation/join, live channel chat, persistent assigned/checklisted/commented notes, pointer dragging, Kanban movement and draft-preserving edit conflicts. Actual Rust CLI key/device login, team delivery, mode-0600 profiles, Redis outage catch-up, service-restart history and the organization evaluation command were exercised. Login, chat, Canvas, Kanban and populated/blocked agent pages were visually inspected in Chrome.
+Observed locally: 69 deterministic workspace tests, 53 real-Postgres/Redis backend tests and 2 native transport tests passed. Two isolated browser users exercised invitation/join, live channel chat, persistent assigned/checklisted/commented notes, pointer dragging, Kanban movement and draft-preserving edit conflicts. Actual Rust CLI key/device login, team delivery, mode-0600 profiles, Redis outage catch-up, service-restart history and the organization evaluation command were exercised. Login, chat, Canvas, Kanban and populated/blocked agent pages were visually inspected in Chrome.
 
 Security review produced two reproduced/fixed defects: never-claimed rejected instructions entering later executable context, and private read positions leaking through org replay. Atomic authorized claim admission and private HTTP-only markers now have consumer regressions, including recovery and historical migration safeguards. The actual worker also exercised revoked/authorized queued fixtures with intentionally unusable connection ciphertext and zero external effects. Such fixtures are not production authentication or remote-build evidence.
 
 Cutover must stop old workers first. Migration `0007` purges affected shared replay prefixes and advances floors. Migration `0008` conservatively resets ambiguous derived context caches while preserving durable history/journals, and aborts on unsafe active/recovery/tool states. No old/new worker overlap, fabricated process exit or blind fence editing is acceptable.
+
+Project-workspace acceptance used an actual migrated local server and Chrome: name-only creation, automatic project chat, two immediate model-free sessions with requested permissions checked, two boards, isolated project directories, project switching and corrected project links. An existing historical board/note survived migration `0009`; ordinary/project same-name channels remained separate. Actual CLI project creation/selection, scoped directories and draft creation passed, as did the live organization evaluation with zero model calls.
+
+A controlled streaming-provider regression reproduced a provider-only turn pausing before first inference because unavailable `read` was advertised for implicit `AGENTS.md` bootstrap. Conditional remote tool definitions fixed it; the actual agent loop reached a successful first response. This is local runtime proof, not real-provider authentication. Exact funding selection/revocation and remote-effect fences remain enforced.
+
+Migration `0009` backfills project chats and conservatively assigns previously unscoped boards to an explicit Imported legacy boards project. It does not merge ordinary channels, rewrite historical session bindings or broaden existing policies. Back up existing data before applying it; production rollout remains a deliberate operation.
 
 Still required for section 15: genuine Google application/three-account acceptance; real org model/Buildr connections, authorized repository access and quotas; authenticated remote coding/build/restart proof; live Spice thresholds; packaged desktop interaction; and measured production capacity. The older Render deployment has not silently been migrated or treated as satisfying these requirements.

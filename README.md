@@ -5,7 +5,8 @@ An organization-shared Rust coding agent and team workspace. Render hosts the sm
 ## Product
 
 - **Team chat:** channels, replies, edits/deletion, search, mentions, read markers and typed task/session links. One organization WebSocket; Postgres stores committed state, command receipts, events and replay cursors. Redis carries fanout hints and temporary presence/typing, not the durable transcript.
-- **Agent sessions:** ChatGPT-style session sidebar, project/title/task filtering, shared transcripts, live output and tool evidence, attributed steering, queued follow-ups, exact-action approvals, cancellation, reconciliation, diffs and workspace release.
+- **Project workspaces:** create/select a project before Agent or Task boards. Each project has many sessions, many boards and one automatically created, same-name chat channel. Projects are organization-shared, not a separate privacy boundary.
+- **Agent sessions:** project-scoped ChatGPT-style sidebar, title/task filtering, shared transcripts, live output and tool evidence, attributed steering, queued follow-ups, exact-action approvals, cancellation, reconciliation, diffs and workspace release. New saves a draft immediately; choose the model inside the session.
 - **Task boards:** digital post-it canvas and Kanban over the same notes. Drag/resize/keyboard placement, columns/order, assignees, labels, checklists, due dates, comments, archive and chat/session links. Separate content/placement revisions; stale edits preserve the user's draft.
 - **Organizations:** Google accounts, owner/admin/member/viewer roles, email-bound one-use invitations, organization switching, membership-bound scoped keys, browser sessions, encrypted integrations, projects, usage and execution policy.
 - **Clients:** same-origin React web application, Rust CLI and a standalone Tauri desktop using the same UI through a restricted native HTTP/WebSocket bridge. No secret is stored in browser localStorage.
@@ -60,12 +61,13 @@ npm --prefix web run build
 cargo run --locked -p starkbot-backend --bin web
 ```
 
-Open `PUBLIC_URL`, sign in with Google, create an organization and invite teammates. In Settings, verify a Buildr connection and a model connection, then create a repository-backed or empty-app project. Agent sessions require a configured project and an explicit provider/model ID. Team chat/boards do not require model credentials.
+Open `PUBLIC_URL`, sign in with Google, create an organization and invite teammates. Create/select a project using only its name; its chat channel appears automatically. Open Agent or Task boards within that project. New agent sessions save immediately without model or Buildr credentials. Configure an organization model connection and choose its provider/model inside the session before sending. Add a verified Buildr connection and project environment when remote coding is needed; provider-only conversation does not require Buildr.
 
 - `/health/live`: process liveness, not acceptance.
 - `/health/ready`: database/schema and required Google configuration presence; not proof of Google/model authentication, Buildr quota, or build capacity.
 - `/docs` and `/api/v2/openapi.json`: generated API documentation.
 - Organization resources: `/api/v2/orgs/{org_id}/...`; organization WebSocket: `/api/v2/orgs/{org_id}/realtime`.
+- Session, session-read-state and board directories require `?project_id=PROJECT_UUID`; board creation includes `project_id`. Resource-by-ID responses retain their actual project metadata for correct links.
 
 The old Starkbot `/api/v1` and shared-owner-key interface are removed, not aliased. Buildr's upstream API remains `/api/v1`.
 
@@ -76,10 +78,14 @@ cargo install --locked --path cli
 starkbot --url https://YOUR-SERVICE login --device
 starkbot me
 starkbot org
+starkbot project create "Customer portal"  # Also selects it and creates its chat.
+starkbot project list
+starkbot project select PROJECT_UUID
 starkbot chat channels
 starkbot task boards
-starkbot session new --project-id PROJECT_UUID --repo owner/repository \
-  --provider openai --model YOUR_MODEL_ID --title "Customer portal"
+starkbot session new --title "Plan the application"  # Saved draft; no setup prerequisite.
+# Or create a configured session ready for an explicit turn:
+starkbot session new --provider openai --model YOUR_MODEL_ID --title "Customer portal"
 starkbot send SESSION_UUID "Inspect the application and propose a change" --watch
 starkbot steer RUN_UUID "Preserve the existing API"
 starkbot session queue SESSION_UUID "Run the next verification after this turn"
@@ -91,9 +97,9 @@ starkbot diff SESSION_UUID
 starkbot session release-workspace SESSION_UUID
 ```
 
-Select a verified organization with `--org ORG_UUID` or `STARKBOT_ORG_ID` if ambiguous. For an empty-app project use its configured empty repository value. `login` without `--device` consumes an issued key from private stdin or `STARKBOT_API_KEY`, never a key argument. It validates `/api/v2/me` before saving an atomic mode-0600 profile under `$XDG_CONFIG_HOME/starkbot-exa/client.json` or `~/.config/starkbot-exa/client.json`. An overridden origin never silently receives an old profile's credential.
+Select a verified organization with `--org ORG_UUID` or `STARKBOT_ORG_ID` if ambiguous. `project select` saves a selection per server and organization; `--project-id` or `STARKBOT_PROJECT_ID` overrides it. Sessions and board directories use that selection. `login` without `--device` consumes an issued key from private stdin or `STARKBOT_API_KEY`, never a key argument. It validates `/api/v2/me` before saving an atomic mode-0600 profile under `$XDG_CONFIG_HOME/starkbot-exa/client.json` or `~/.config/starkbot-exa/client.json`. An overridden origin never silently receives an old profile's credential.
 
-Permissions are opt-in: provision, write, shell, publish and public preview. **Shell permits broad remote code/network execution**, including publication through a command; typed publish permission does not restrict an approved shell. Build/test commands require shell authority. Organization policy and exact-action approvals still apply.
+New sessions **request all five execution permissions by default**: provision, write, shell, publish and public preview. CLI `--no-provision`, `--no-write`, `--no-shell`, `--no-publish` and `--no-public-preview` opt out. These are requests, not grants: current organization policy, actor authority, funding, quotas and exact-action approvals still apply. **Shell permits broad remote code/network execution**, including publication through a command; typed publish permission does not restrict an approved shell. Build/test commands require shell authority.
 
 Piped `watch` emits NDJSON; interactive output shows streaming text/tool evidence. Reconnect with the last durable event ID. Disconnect is not cancellation. History/listing APIs expose continuation cursors; transcripts load newest pages first.
 
@@ -128,6 +134,7 @@ For an existing installation:
 
 1. Back up Postgres and the integration encryption key. Inventory remote jobs, unknown outcomes and current sessions. Stop/drain old web workers before applying the cutover; never run old and new schedulers against the migrated database together.
 2. Apply forward migrations as the schema owner. `0007` removes shared replay prefixes containing historical private read cursors and advances replay floors; stale clients resnapshot. `0008` intentionally resets only derived context caches for sessions containing pre-cutover zero-fence runs, because those inputs have ambiguous admission provenance. Durable messages, runs, events and effect journals remain. It aborts for affected claimed nonterminal runs, unresolved remote effects/jobs or unpaired tool calls. Resolve these truthfully before retrying; never fabricate exits or directly clear fences. Old workers must remain stopped throughout.
+   Migration `0009` backfills a separate project chat for every existing project, preserving ordinary channels even when names match. Unscoped historical boards and their notes move intact to an explicit **Imported legacy boards** project. Historical sessions keep their original bindings; existing policies are not rewritten. Back up before applying it; do not infer board ownership from unrelated sessions.
 3. Provision the separate runtime role and configure its `DATABASE_URL`; keep migration credentials in `MIGRATION_DATABASE_URL`. Supply genuine OAuth credentials and callback access, private Redis and encryption key.
 4. Deploy the new image deliberately. Sign in with Google. Legacy data is unclaimed and old unattributed keys remain revoked; no synthetic Google user or email match adopts it.
 5. If needed, the privileged operator runs `admin-key adopt-legacy --org-id LEGACY_ORG_UUID --user-id REAL_GOOGLE_USER_UUID`. This requires an existing enabled Google-linked user. Configure actual organization connections/projects and issue new client keys.
@@ -164,11 +171,13 @@ For this organization implementation, observed locally with native Postgres/Redi
 - Compiled Rust CLI authenticated with a browser-issued key, sent a message visible to the other user, and completed actual browser-approved device login. Both saved profiles were mode 0600.
 - Redis was stopped during a CLI send; the teammate still received the committed message through Postgres catch-up. Redis was then restored.
 - The actual `starkbot-evals organization --live` command passed deduplication, conflicting edits and issued-key revocation against that isolated local server, with zero model calls. Test identities were seeded only in the disposable database; this was **not genuine Google login**.
-- Final native verification passed: **65 deterministic workspace tests** (36 dependency-backed cases ignored in that command), **44 real-Postgres/Redis backend tests**, and **2 desktop transport tests**. Both reviewed defects failed before their fixes and passed afterward, with migration/recovery regressions retained. Queued root input is now admitted atomically only at authorized first claim; private session read cursors no longer enter shared streams.
+- Final native verification passed: **69 deterministic workspace tests** (45 dependency-backed cases ignored in that command), **53 real-Postgres/Redis backend tests**, and **2 desktop transport tests**. Reviewed defects failed before their fixes and passed afterward, with migration/recovery regressions retained. Queued root input is admitted atomically only at authorized first claim; private session read cursors do not enter shared streams.
 - The actual compiled worker was exercised with explicitly preaccepted local queue fixtures and deliberately unusable connection ciphertext: it cancelled the revoked contributor, admitted only the authorized follow-up, retained both attributed audit messages, then failed closed before external effects. The actual server also rejected an owner-role database URL. This did not authenticate a provider or Buildr.
 - A local macOS debug `Starkbot.app` bundle built and launched. CoreGraphics confirmed its owned window, but the workstation console was locked; Accessibility exposed no interactive windows and targeted capture failed. Packaged desktop interaction therefore remains unverified, rather than inferred from compilation.
+- Project-workspace Chrome smoke created a name-only project, two saved draft sessions with all requested permissions checked, and two boards; another project's directories remained empty. Automatic same-name chat, project switching, persisted directories, corrected wrong-project session links and migration-preserved historical note content were exercised. The compiled CLI created/selected projects, saved a model-free draft and read scoped directories; the live organization evaluation passed again without model calls.
+- A real isolated provider-only agent loop reached its first response using a controlled local streaming HTTP fixture, without advertising unavailable Buildr tools or attempting the implicit `AGENTS.md` remote read. It failed before the tool-advertisement fix and passed afterward. This is runtime regression evidence, not authentication with a real model provider.
 
-Not established: genuine Google consent/login, authenticated model/Buildr coding and capacity, 35-attempt live Spice thresholds, packaged/signed desktop interaction, or production rollout of this cutover. No fake provider credential or forged production identity substitutes for those prerequisites.
+Not established: deployed multi-account Google/foreign-org acceptance, authenticated model/Buildr coding and capacity, 35-attempt live Spice thresholds, packaged/signed desktop interaction, or production rollout of this cutover. No fake provider credential or forged production identity substitutes for those prerequisites.
 
 Reproduce checks using dedicated Postgres credentials with CREATEDB/CREATEROLE and a disposable Redis instance:
 

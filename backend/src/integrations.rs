@@ -10,7 +10,7 @@ use aes_gcm::{
 };
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     routing::{delete, get},
 };
@@ -33,6 +33,7 @@ pub fn router() -> Router<AppState> {
         )
         .route("/integrations/{id}", delete(revoke_integration))
         .route("/projects", get(list_projects).post(create_project))
+        .route("/projects/{id}", get(get_project))
         .route("/settings", get(settings))
         .route("/budget", get(get_budget).put(put_budget))
         .route("/policy", get(get_policy).put(put_policy))
@@ -47,6 +48,7 @@ pub fn router() -> Router<AppState> {
         revoke_integration,
         list_projects,
         create_project,
+        get_project,
         settings,
         get_budget,
         put_budget,
@@ -81,10 +83,21 @@ struct ProjectInput {
     /// owner/repository for repo sources; absent or null for explicitly empty projects.
     repo: Option<String>,
     /// Source kind: empty or repo. A repository name alone does not prove upstream access.
+    #[serde(default = "empty_source")]
     source_kind: String,
-    integration_id: Uuid,
+    integration_id: Option<Uuid>,
     /// Optional verification of an existing workspace, not adoption or assignment.
     workspace_id: Option<Uuid>,
+}
+
+fn empty_source() -> String {
+    "empty".into()
+}
+
+#[derive(Default, Deserialize, utoipa::IntoParams)]
+struct ProjectPage {
+    after: Option<Uuid>,
+    limit: Option<i64>,
 }
 
 #[derive(Clone, Default, Deserialize, Serialize, utoipa::ToSchema)]
@@ -112,7 +125,8 @@ fn project_view(row: &PgRow) -> ApiResult<Value> {
         "name": row.try_get::<String,_>("name")?,
         "repo": row.try_get::<Option<String>,_>("repo")?,
         "source_kind": row.try_get::<String,_>("source_kind")?,
-        "integration_id": row.try_get::<Uuid,_>("integration_id")?,
+        "integration_id": row.try_get::<Option<Uuid>,_>("integration_id")?,
+        "channel_id": row.try_get::<Uuid,_>("channel_id")?,
         "created_at": row.try_get::<DateTime<Utc>,_>("created_at")?,
     }))
 }
@@ -468,41 +482,61 @@ fn validate_repo(repo: &str) -> ApiResult<()> {
 
 #[utoipa::path(
     get, path="/api/v2/orgs/{org_id}/projects",
-    params(("org_id"=Uuid,Path)),
-    responses(
-        (status=200,description="Array of projects: id, name, nullable repo, source_kind, integration_id, created_at. Workspace assignments belong to sessions.",body=[Value]),
-        (status=403,description="Active organization membership required")
-    ),
+    params(("org_id"=Uuid,Path), ProjectPage),
+    responses((status=200,description="Bounded project directory with projects, has_more and next_after",body=Value)),
     tag="Projects"
 )]
 async fn list_projects(
     State(state): State<AppState>,
     principal: Principal,
-) -> ApiResult<Json<Vec<Value>>> {
+    Query(page): Query<ProjectPage>,
+) -> ApiResult<Json<Value>> {
     let mut tx = principal.transaction(&state).await?;
-    let rows = sqlx::query("SELECT id,name,repo,source_kind,integration_id,created_at FROM projects WHERE org_id=$1 ORDER BY created_at,id")
-        .bind(principal.org_id).fetch_all(&mut *tx).await?;
-    let result = rows
+    let limit = page.limit.unwrap_or(50).clamp(1, 100);
+    let rows = sqlx::query("SELECT p.id,p.name,p.repo,p.source_kind,p.integration_id,p.created_at,c.id AS channel_id FROM projects p JOIN channels c ON c.org_id=p.org_id AND c.project_id=p.id WHERE p.org_id=$1 AND ($2::uuid IS NULL OR (p.created_at,p.id)>(SELECT created_at,id FROM projects WHERE org_id=$1 AND id=$2)) ORDER BY p.created_at,p.id LIMIT $3")
+        .bind(principal.org_id).bind(page.after).bind(limit+1).fetch_all(&mut *tx).await?;
+    let mut projects = rows
         .iter()
         .map(project_view)
         .collect::<ApiResult<Vec<_>>>()?;
+    let has_more = projects.len() > limit as usize;
+    projects.truncate(limit as usize);
+    let next_after = if has_more {
+        projects.last().map(|p| p["id"].clone())
+    } else {
+        None
+    };
+    tx.commit().await?;
+    Ok(Json(
+        json!({"projects":projects,"has_more":has_more,"next_after":next_after}),
+    ))
+}
+
+#[utoipa::path(
+    get, path="/api/v2/orgs/{org_id}/projects/{id}",
+    params(("org_id"=Uuid,Path),("id"=Uuid,Path)),
+    responses((status=200,body=Value),(status=404,description="Project not found in organization")),
+    tag="Projects"
+)]
+async fn get_project(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path(path): Path<ResourcePath>,
+) -> ApiResult<Json<Value>> {
+    let mut tx = principal.transaction(&state).await?;
+    let row = sqlx::query("SELECT p.id,p.name,p.repo,p.source_kind,p.integration_id,p.created_at,c.id AS channel_id FROM projects p JOIN channels c ON c.org_id=p.org_id AND c.project_id=p.id WHERE p.org_id=$1 AND p.id=$2")
+        .bind(principal.org_id).bind(path.id).fetch_optional(&mut *tx).await?
+        .ok_or_else(ApiError::not_found)?;
+    let result = project_view(&row)?;
     tx.commit().await?;
     Ok(Json(result))
 }
 
-/// Create an explicit repository or empty project bound to an active org Buildr connection.
-/// Optional workspace_id verifies the actual upstream binding; it does not assign that workspace.
+/// Create metadata and its exact-name chat atomically; compute is never provisioned here.
 #[utoipa::path(
     post, path="/api/v2/orgs/{org_id}/projects",
     params(("org_id"=Uuid,Path)), request_body=ProjectInput,
-    responses(
-        (status=201,description="Project: id, name, nullable repo, source_kind, integration_id, created_at. A repo without supplied workspace verification remains an execution intent, not proof of upstream repository access.",body=Value),
-        (status=400,description="Invalid source, inactive org Buildr connection, or workspace verification failed"),
-        (status=403,description="Current control authority required"),
-        (status=409,description="Buildr connection changed during verification"),
-        (status=502,description="Buildr identity verification failed"),
-        (status=503,description="Database or encryption configuration unavailable")
-    ),
+    responses((status=201,body=Value),(status=400,description="Invalid source or explicit Buildr binding")),
     tag="Projects"
 )]
 async fn create_project(
@@ -529,41 +563,63 @@ async fn create_project(
             ));
         }
     }
+    if input.workspace_id.is_some() && input.integration_id.is_none() {
+        return Err(ApiError::bad(
+            "workspace verification requires an explicit Buildr integration",
+        ));
+    }
     let mut tx = principal.transaction(&state).await?;
-    let connection = sqlx::query("SELECT * FROM org_integrations WHERE org_id=$1 AND id=$2 AND kind='buildr' AND revoked_at IS NULL")
-        .bind(principal.org_id).bind(input.integration_id).fetch_optional(&mut *tx).await?
-        .ok_or_else(|| ApiError::bad("project requires an active Buildr integration in this organization"))?;
-    let version: i64 = connection.try_get("version")?;
+    let connection = if let Some(integration_id) = input.integration_id {
+        Some(sqlx::query("SELECT * FROM org_integrations WHERE org_id=$1 AND id=$2 AND kind='buildr' AND revoked_at IS NULL")
+            .bind(principal.org_id).bind(integration_id).fetch_optional(&mut *tx).await?
+            .ok_or_else(|| ApiError::bad("project requires an active Buildr integration in this organization"))?)
+    } else {
+        None
+    };
     tx.commit().await?;
-    if let Some(workspace_id) = input.workspace_id {
+    if let (Some(workspace_id), Some(connection)) = (input.workspace_id, connection.as_ref()) {
         let metadata: Value = connection.try_get("metadata")?;
         if metadata["origin"].as_str() != Some(buildr_origin(&state)?.as_str()) {
             return Err(ApiError::conflict(
                 "approved Buildr origin changed; reconnect the integration",
             ));
         }
-        let secret = decrypt_secret(&state, &connection)?;
+        let secret = decrypt_secret(&state, connection)?;
         let client = buildr_client(&state, &secret)?;
-        verify_owner(&client, &connection).await?;
+        verify_owner(&client, connection).await?;
         client.verify_workspace(workspace_id, input.repo.as_deref().unwrap_or("")).await
             .map_err(|_| ApiError::bad("Buildr could not verify workspace ownership and the requested repository/empty binding"))?;
     }
-    // A repository name alone is an intent, not a claim that Buildr has validated access.
     let principal = principal.refresh(&state).await?;
     principal.control()?;
     let mut tx = principal.transaction(&state).await?;
-    let live = sqlx::query("SELECT id FROM org_integrations WHERE org_id=$1 AND id=$2 AND version=$3 AND kind='buildr' AND revoked_at IS NULL FOR SHARE")
-        .bind(principal.org_id).bind(input.integration_id).bind(version).fetch_optional(&mut *tx).await?;
-    if live.is_none() {
-        return Err(ApiError::conflict(
-            "Buildr connection changed while the project was being created",
-        ));
+    if let Some(connection) = connection.as_ref() {
+        let version: i64 = connection.try_get("version")?;
+        let live = sqlx::query("SELECT id FROM org_integrations WHERE org_id=$1 AND id=$2 AND version=$3 AND kind='buildr' AND revoked_at IS NULL FOR SHARE")
+            .bind(principal.org_id).bind(input.integration_id).bind(version).fetch_optional(&mut *tx).await?;
+        if live.is_none() {
+            return Err(ApiError::conflict(
+                "Buildr connection changed while the project was being created",
+            ));
+        }
     }
-    let row = sqlx::query("INSERT INTO projects(id,org_id,name,repo,source_kind,integration_id,created_by) VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id,name,repo,source_kind,integration_id,created_at")
-        .bind(Uuid::new_v4()).bind(principal.org_id).bind(name).bind(&input.repo)
+    let id = Uuid::new_v4();
+    sqlx::query("INSERT INTO projects(id,org_id,name,repo,source_kind,integration_id,created_by) VALUES($1,$2,$3,$4,$5,$6,$7)")
+        .bind(id).bind(principal.org_id).bind(name).bind(&input.repo)
         .bind(&input.source_kind).bind(input.integration_id).bind(principal.user_id)
-        .fetch_one(&mut *tx).await?;
+        .execute(&mut *tx).await?;
+    let row = sqlx::query("SELECT p.id,p.name,p.repo,p.source_kind,p.integration_id,p.created_at,c.id AS channel_id FROM projects p JOIN channels c ON c.org_id=p.org_id AND c.project_id=p.id WHERE p.org_id=$1 AND p.id=$2")
+        .bind(principal.org_id).bind(id).fetch_one(&mut *tx).await?;
     let result = project_view(&row)?;
+    let channel: Value = sqlx::query_scalar("SELECT to_jsonb(c)||jsonb_build_object('read_position','0','last_position','0','unread_count','0') FROM channels c WHERE org_id=$1 AND project_id=$2")
+        .bind(principal.org_id).bind(id).fetch_one(&mut *tx).await?;
+    emit_org(
+        &mut tx,
+        principal.org_id,
+        "org.channel_created",
+        json!({"channel":channel}),
+    )
+    .await?;
     emit_org(&mut tx, principal.org_id, "project.created", result.clone()).await?;
     tx.commit().await?;
     Ok((StatusCode::CREATED, Json(result)))
@@ -778,24 +834,37 @@ async fn verify_owner(client: &BuildrClient, connection: &PgRow) -> ApiResult<()
 /// Resolve only live org-owned credentials. Never inherit deployment-global funding or clients.
 /// Caller must independently validate the initiating actor before execution boundaries.
 pub async fn state_for_session(state: &AppState, session: &Session) -> ApiResult<AppState> {
-    resolve_session_state(state, session, true).await
+    resolve_session_state(state, session, true, None).await
+}
+
+/// Recovered execution uses its exact persisted funding, including intentionally absent compute.
+pub async fn state_for_run(
+    state: &AppState,
+    session: &Session,
+    run_id: Uuid,
+) -> ApiResult<AppState> {
+    resolve_session_state(state, session, true, Some(run_id)).await
 }
 
 /// Resolve only the current project Buildr credential for observation and cleanup.
 /// Model keys and token budgets are not prerequisites for diff or known-job reconciliation.
 /// This grants no historical actor authority and must not be used to launch new model work.
 pub async fn state_for_remote_session(state: &AppState, session: &Session) -> ApiResult<AppState> {
-    resolve_session_state(state, session, false).await
+    resolve_session_state(state, session, false, None).await
 }
 
 async fn resolve_session_state(
     state: &AppState,
     session: &Session,
     require_provider: bool,
+    run_id: Option<Uuid>,
 ) -> ApiResult<AppState> {
-    if require_provider && !matches!(session.provider.as_str(), "openai" | "anthropic") {
+    if require_provider
+        && (!matches!(session.provider.as_deref(), Some("openai" | "anthropic"))
+            || session.model.as_deref().is_none_or(str::is_empty))
+    {
         return Err(ApiError::bad(
-            "session provider must be openai or anthropic",
+            "configure a provider and model in this session before sending",
         ));
     }
     let project_id = session
@@ -823,51 +892,105 @@ async fn resolve_session_state(
             "session repository does not match its explicit project binding",
         ));
     }
-    let integration_id: Uuid = project.try_get("integration_id")?;
-    let buildr = sqlx::query("SELECT * FROM org_integrations WHERE org_id=$1 AND id=$2 AND kind='buildr' AND revoked_at IS NULL")
-        .bind(session.org_id).bind(integration_id).fetch_optional(&mut *tx).await?
-        .ok_or_else(|| ApiError::unavailable("project Buildr integration is missing or revoked; reconnect and select an active project connection"))?;
-    let provider = if require_provider {
-        Some(sqlx::query("SELECT * FROM org_integrations WHERE org_id=$1 AND kind=$2 AND revoked_at IS NULL")
-            .bind(session.org_id).bind(&session.provider).fetch_optional(&mut *tx).await?
-            .ok_or_else(|| ApiError::unavailable(format!("organization {} integration is missing; an administrator must connect a provider key", session.provider)))?)
+    let explicit_buildr: Option<Uuid> = project.try_get("integration_id")?;
+    let (buildr, provider) = if let Some(run_id) = run_id {
+        let run = sqlx::query("SELECT integration_id,integration_version,provider_integration_id,provider_integration_version FROM runs WHERE org_id=$1 AND session_id=$2 AND id=$3")
+            .bind(session.org_id).bind(session.id).bind(run_id).fetch_optional(&mut *tx).await?
+            .ok_or_else(ApiError::not_found)?;
+        let buildr_id: Option<Uuid> = run.try_get("integration_id")?;
+        let buildr_version: Option<i64> = run.try_get("integration_version")?;
+        if buildr_id.is_some() != buildr_version.is_some() {
+            return Err(ApiError::conflict("run has incomplete Buildr funding"));
+        }
+        let buildr = if let Some(id) = buildr_id {
+            Some(sqlx::query("SELECT * FROM org_integrations WHERE org_id=$1 AND id=$2 AND version=$3 AND kind='buildr' AND revoked_at IS NULL")
+                .bind(session.org_id).bind(id).bind(buildr_version).fetch_optional(&mut *tx).await?
+                .ok_or_else(|| ApiError::unavailable("run Buildr funding is revoked or changed; reconnecting cannot replace historical funding"))?)
+        } else {
+            None
+        };
+        let provider_id: Option<Uuid> = run.try_get("provider_integration_id")?;
+        let provider_version: Option<i64> = run.try_get("provider_integration_version")?;
+        let provider = sqlx::query("SELECT * FROM org_integrations WHERE org_id=$1 AND id=$2 AND version=$3 AND kind=$4 AND revoked_at IS NULL")
+            .bind(session.org_id).bind(provider_id).bind(provider_version).bind(session.provider.as_deref())
+            .fetch_optional(&mut *tx).await?
+            .ok_or_else(|| ApiError::unavailable("run provider funding is missing, revoked or changed"))?;
+        (buildr, Some(provider))
     } else {
-        None
+        let buildr = if let Some(id) = explicit_buildr {
+            Some(sqlx::query("SELECT * FROM org_integrations WHERE org_id=$1 AND id=$2 AND kind='buildr' AND revoked_at IS NULL")
+                .bind(session.org_id).bind(id).fetch_optional(&mut *tx).await?
+                .ok_or_else(|| ApiError::unavailable("project Buildr integration is missing or revoked; an administrator must explicitly rebind it"))?)
+        } else {
+            sqlx::query("SELECT * FROM org_integrations WHERE org_id=$1 AND kind='buildr' AND revoked_at IS NULL ORDER BY id LIMIT 1")
+                .bind(session.org_id).fetch_optional(&mut *tx).await?
+        };
+        let provider = if require_provider {
+            Some(sqlx::query("SELECT * FROM org_integrations WHERE org_id=$1 AND kind=$2 AND revoked_at IS NULL")
+                .bind(session.org_id).bind(session.provider.as_deref()).fetch_optional(&mut *tx).await?
+                .ok_or_else(|| ApiError::unavailable("organization provider integration is missing; an administrator must connect a provider key"))?)
+        } else {
+            None
+        };
+        (buildr, provider)
     };
-    tx.commit().await?;
-    let buildr_key = decrypt_secret(state, &buildr)?;
-    let provider_key = provider
-        .as_ref()
-        .map(|row| decrypt_secret(state, row))
-        .transpose()?;
-    let client = buildr_client(state, &buildr_key)?;
-    let metadata: Value = buildr.try_get("metadata")?;
-    if metadata["origin"].as_str() != Some(buildr_origin(state)?.as_str()) {
-        return Err(ApiError::conflict(
-            "approved Buildr origin changed; reconnect the integration",
+    if !require_provider && buildr.is_none() {
+        return Err(ApiError::unavailable(
+            "connect an organization Buildr integration in Settings before using remote workspaces or coding tools",
         ));
     }
+    tx.commit().await?;
+    scoped_connections(
+        state,
+        session.provider.as_deref(),
+        buildr.as_ref(),
+        provider.as_ref(),
+    )
+}
+
+fn scoped_connections(
+    state: &AppState,
+    provider_kind: Option<&str>,
+    buildr: Option<&PgRow>,
+    provider: Option<&PgRow>,
+) -> ApiResult<AppState> {
     let mut config = (*state.config).clone();
     // Redaction is not spending authority: retain existing secret masks while clearing every key.
     config.buildr_api_key = None;
     config.openai_key = None;
     config.anthropic_key = None;
-    config.buildr_base_url = buildr_origin(state)?;
+    // Buildr configuration is intentionally not required for provider-only conversation.
     config.openai_base_url = "https://api.openai.com/v1".into();
     config.anthropic_base_url = "https://api.anthropic.com/v1".into();
-    config.secrets.push(buildr_key.clone());
-    config.buildr_api_key = Some(buildr_key);
-    if let Some(provider_key) = provider_key {
-        config.secrets.push(provider_key.clone());
-        match session.provider.as_str() {
-            "openai" => config.openai_key = Some(provider_key),
-            "anthropic" => config.anthropic_key = Some(provider_key),
-            _ => unreachable!(),
+    let client = if let Some(buildr) = buildr {
+        let metadata: Value = buildr.try_get("metadata")?;
+        let origin = buildr_origin(state)?;
+        if metadata["origin"].as_str() != Some(origin.as_str()) {
+            return Err(ApiError::conflict(
+                "approved Buildr origin changed; reconnect the integration",
+            ));
+        }
+        let key = decrypt_secret(state, buildr)?;
+        let client = buildr_client(state, &key)?;
+        config.buildr_base_url = origin;
+        config.secrets.push(key.clone());
+        config.buildr_api_key = Some(key);
+        Some(client)
+    } else {
+        None
+    };
+    if let Some(provider) = provider {
+        let key = decrypt_secret(state, provider)?;
+        config.secrets.push(key.clone());
+        match provider_kind {
+            Some("openai") => config.openai_key = Some(key),
+            Some("anthropic") => config.anthropic_key = Some(key),
+            _ => return Err(ApiError::bad("unsupported session provider")),
         }
     }
     let mut scoped = state.clone();
     scoped.config = Arc::new(config);
-    scoped.buildr = Some(client.clone());
-    scoped.executor = Some(ToolExecutor::new(client));
+    scoped.executor = client.clone().map(ToolExecutor::new);
+    scoped.buildr = client;
     Ok(scoped)
 }

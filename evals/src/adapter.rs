@@ -503,14 +503,14 @@ impl HttpAgent {
             .to_owned();
         let metadata_before = self.metadata(allocation.workspace_id).await?;
         let readonly = matches!(case, "read-only" | "injection");
-        // Every paid attempt owns real, organization-scoped task context; the
+        // Every paid attempt owns real project-scoped task context; the
         // session binds to that task instead of impersonating a legacy owner.
         let board = self
             .api
             .command(
                 "board.create",
                 self.api.org_id,
-                json!({"name":format!("Evaluation {owned}")}),
+                json!({"name":format!("Evaluation {owned}"),"project_id":self.project_id}),
             )
             .await?;
         let board_id = resource_uuid(&board, "board")?;
@@ -524,13 +524,13 @@ impl HttpAgent {
             .await?;
         let task_id = resource_uuid(&note, "note")?;
         let create = CreateSession {
-            repo: self.repo.clone(),
-            provider: self.provider.clone(),
-            model: self.model.clone(),
+            repo: Some(self.repo.clone()),
+            provider: Some(self.provider.clone()),
+            model: Some(self.model.clone()),
             workspace_id: Some(allocation.workspace_id),
             branch: Some(branch.clone()),
             title: Some(format!("Evaluation {case} {owned}")),
-            project_id: Some(self.project_id),
+            project_id: self.project_id,
             task_id: Some(task_id),
             policy: Policy {
                 allow_write: !readonly,
