@@ -3,7 +3,7 @@ import { Link, useLocation, useParams, useSearchParams } from 'react-router-dom'
 import { z } from 'zod';
 import { api, errorText, uuid, type Data } from './transport';
 import { boardListSchema, boardSnapshot, date, memberSchema, noteDetail, sessionSchema, type Note } from './models';
-import { ErrorNotice, Loading, SecondarySidebar, useAction, useProjectNavigate, useProjectScope, useResource } from './state';
+import { ErrorNotice, Loading, SecondarySidebar, useAction, useMobileNavigation, useProjectNavigate, useProjectScope, useResource } from './state';
 import { useProject } from './Projects';
 import './Boards.css';
 const boardsSchema=boardListSchema,membersSchema=z.array(memberSchema),sessionsSchema=z.array(sessionSchema);
@@ -16,8 +16,27 @@ export function BoardsPage() {
  const boards=useResource(`${base}/boards?limit=100`,boardsSchema,'project',projectId,'boards');const board=useResource(boardId?`${base}/boards/${boardId}?limit=100`:null,boardSnapshot,'board',boardId,'notes');
  const currentBoard=board.data&&board.data.board.id===boardId&&board.data.board.project_id===project.id?board.data:undefined;
  const boardMismatch=board.data&&board.data.board.id===boardId&&board.data.board.project_id!==project.id?board.data.board:undefined;
- const [view,setView]=useState('canvas');const [zoom,setZoom]=useState(1);const [showArchived,setShowArchived]=useState(false);const [moves,setMoves]=useState<Record<string,Move>>({});const [viewport,setViewport]=useState({x:0,y:0,width:1800,height:1200});const [dragging,setDragging]=useState<Record<string,{x:number;y:number;user:string;until:number}>>({});const canvas=useRef<HTMLDivElement>(null);const action=useAction();const dragAt=useRef(0);
+ const [phone,setPhone]=useState(()=>window.matchMedia('(max-width:800px), (max-width:1000px) and (pointer:coarse)').matches);
+ const [view,setView]=useState(()=>window.matchMedia('(max-width:800px), (max-width:1000px) and (pointer:coarse)').matches?'kanban':'canvas');const [zoom,setZoom]=useState(1);const [showArchived,setShowArchived]=useState(false);const [moves,setMoves]=useState<Record<string,Move>>({});const [viewport,setViewport]=useState({x:0,y:0,width:0,height:0});const [dragging,setDragging]=useState<Record<string,{x:number;y:number;user:string;until:number}>>({});const canvas=useRef<HTMLDivElement>(null);const action=useAction();const dragAt=useRef(0);const cancelPointer=useRef<(()=>void)|null>(null);const positionedCanvas=useRef('');
  const [edits,setEdits]=useState<Record<string,Note>>({});
+ useEffect(()=>{const media=window.matchMedia('(max-width:800px), (max-width:1000px) and (pointer:coarse)');const change=()=>setPhone(media.matches);media.addEventListener('change',change);return()=>media.removeEventListener('change',change);},[]);
+ useEffect(()=>()=>{cancelPointer.current?.();},[boardId,project.id,view,zoom,canWrite]);
+ useEffect(()=>{
+  const element=canvas.current;if(!element||view!=='canvas'||!currentBoard)return;
+  const measure=()=>setViewport({x:element.scrollLeft,y:element.scrollTop,width:element.clientWidth,height:element.clientHeight});
+  const key=`${project.id}:${boardId}`;
+  if(positionedCanvas.current!==key){
+   positionedCanvas.current=key;
+   const visible=currentBoard.notes.filter(note=>showArchived||!note.archived);
+   if(visible.length&&!visible.some(note=>note.x*zoom<element.clientWidth&&note.y*zoom<element.clientHeight)){
+    const first=visible.reduce((nearest,note)=>note.x+note.y<nearest.x+nearest.y?note:nearest);
+    element.scrollTo({left:Math.max(0,first.x*zoom-24),top:Math.max(0,first.y*zoom-24)});
+   }
+  }else{
+   element.scrollTo({left:viewport.x,top:viewport.y});
+  }
+  measure();const observer=new ResizeObserver(measure);observer.observe(element);return()=>observer.disconnect();
+ },[view,boardId,project.id,currentBoard?.board.id]);
  useEffect(()=>{const first=boards.data?.boards.find(item=>item.project_id===project.id);if(!boardId&&first)navigate({pathname:`${projectPath}/tasks/${first.id}`,search:location.search,hash:location.hash},{replace:true});},[boardId,boards.data?.boards,project.id,projectPath,navigate]);
  useEffect(()=>{setMoves({});setEdits({});setDragging({});},[boardId,project.id]);
  useEffect(()=>{if(!realtime||!currentBoard)return;const off=realtime.ephemeral(frame=>{if(frame.type!=='ephemeral'||frame.kind!=='drag'||frame.resource_id!==currentBoard.board.id)return;const parsed=z.object({value:z.object({note_id:z.string(),x:z.number(),y:z.number()})}).safeParse(frame.data);if(parsed.success){const value=parsed.data.value;setDragging(current=>({...current,[value.note_id]:{x:value.x,y:value.y,user:typeof frame.user_id==='string'?frame.user_id:'Teammate',until:Date.now()+3000}}));}});const timer=window.setInterval(()=>setDragging(current=>Object.fromEntries(Object.entries(current).filter(([,entry])=>entry.until>Date.now()))),1000);return()=>{off();clearInterval(timer);};},[realtime,currentBoard?.board.id]);
@@ -28,11 +47,27 @@ export function BoardsPage() {
   catch(reason){setMoves(current=>({...current,[note.id]:{note:optimistic,payload,error:errorText(reason)}}));void board.refresh().catch(()=>{});}
  };
  const pointer=(event:PointerEvent<HTMLElement>,note:Note,resize=false)=>{
-  if(!canWrite||event.button!==0)return;event.preventDefault();const element=event.currentTarget;element.setPointerCapture(event.pointerId);const startX=event.clientX,startY=event.clientY;let payload:Data={};
-  const move=(e:globalThis.PointerEvent)=>{const dx=(e.clientX-startX)/zoom,dy=(e.clientY-startY)/zoom;payload=resize?{width:Math.max(160,Math.min(1000,note.width+dx)),height:Math.max(120,Math.min(1000,note.height+dy))}:{x:Math.max(0,Math.min(100000,note.x+dx)),y:Math.max(0,Math.min(100000,note.y+dy))};setMoves(current=>({...current,[note.id]:{note:{...note,...payload},payload}}));if(!resize&&Date.now()-dragAt.current>80){dragAt.current=Date.now();realtime?.send({type:'drag',stream:'board',resource_id:boardId,data:{note_id:note.id,...payload}});}};
-  const finish=()=>{element.removeEventListener('pointermove',move);element.removeEventListener('pointerup',finish);element.removeEventListener('pointercancel',cancel);if(Object.keys(payload).length)void commit(note,payload);};
-  const cancel=()=>{element.removeEventListener('pointermove',move);element.removeEventListener('pointerup',finish);element.removeEventListener('pointercancel',cancel);setMoves(current=>{const next={...current};delete next[note.id];return next;});};
-  element.addEventListener('pointermove',move);element.addEventListener('pointerup',finish,{once:true});element.addEventListener('pointercancel',cancel,{once:true});
+  if(!canWrite||event.button!==0||!event.isPrimary)return;
+  event.preventDefault();event.stopPropagation();cancelPointer.current?.();
+  const element=event.currentTarget,pointerId=event.pointerId,startX=event.clientX,startY=event.clientY,previous=moves[note.id];let payload:Data={},active=false,finished=false;
+  const cleanup=()=>{
+   element.removeEventListener('pointermove',move);element.removeEventListener('pointerup',finish);element.removeEventListener('pointercancel',cancel);element.removeEventListener('lostpointercapture',cancel);
+   if(element.hasPointerCapture(pointerId))element.releasePointerCapture(pointerId);
+   cancelPointer.current=null;
+  };
+  const move=(e:globalThis.PointerEvent)=>{
+   if(e.pointerId!==pointerId)return;
+   if(!active&&Math.hypot(e.clientX-startX,e.clientY-startY)<6)return;
+   active=true;const dx=(e.clientX-startX)/zoom,dy=(e.clientY-startY)/zoom;
+   payload=resize?{width:Math.max(160,Math.min(1000,note.width+dx)),height:Math.max(120,Math.min(1000,note.height+dy))}:{x:Math.max(0,Math.min(100000,note.x+dx)),y:Math.max(0,Math.min(100000,note.y+dy))};
+   setMoves(current=>({...current,[note.id]:{note:{...note,...payload},payload}}));
+   if(!resize&&Date.now()-dragAt.current>80){dragAt.current=Date.now();realtime?.send({type:'drag',stream:'board',resource_id:boardId,data:{note_id:note.id,...payload}});}
+  };
+  const finish=(e:globalThis.PointerEvent)=>{if(e.pointerId!==pointerId||finished)return;finished=true;cleanup();if(active)void commit(note,payload);};
+  const cancel=(e?:globalThis.PointerEvent)=>{if(finished||(e&&e.pointerId!==pointerId))return;finished=true;cleanup();if(active)setMoves(current=>{const next={...current};if(previous)next[note.id]=previous;else delete next[note.id];return next;});};
+  cancelPointer.current=cancel;
+  element.addEventListener('pointermove',move);element.addEventListener('pointerup',finish);element.addEventListener('pointercancel',cancel);element.addEventListener('lostpointercapture',cancel);
+  element.setPointerCapture(pointerId);
  };
  const createNote=async(text:string,column?:string)=>{
   const body=text.trim();
@@ -43,7 +78,7 @@ export function BoardsPage() {
   void board.refresh().catch(()=>{});
  };
  const sorted=(column:string|null)=>notes.filter(note=>(note.column_id||null)===column).sort((a,b)=>BigInt(a.rank)<BigInt(b.rank)?-1:1);
- const taskCard=(note:Note)=><><div className="note-title" onPointerDown={event=>view==='canvas'&&pointer(event,note)}><strong>{note.title}</strong><button className="task-open" aria-label={`Open ${note.title}`} aria-expanded={params.get('note')===note.id} onPointerDown={e=>e.stopPropagation()} onClick={()=>selectNote(note.id)}>Open</button></div>{note.body.trim()!==note.title.trim()&&<p>{note.body.slice(0,220)}</p>}<div className="note-tags">{note.labels.map(label=><span key={label}>{label}</span>)}{note.due_date&&<time>{note.due_date.slice(0,10)}</time>}{note.archived&&<span>Archived</span>}</div>{view==='kanban'&&canWrite&&<><label className="sr-only" htmlFor={`column-${note.id}`}>Move {note.title} to column</label><select id={`column-${note.id}`} value={note.column_id||''} onChange={e=>void commit(note,{column_id:e.target.value||null})}><option value="">Unassigned</option>{board.data?.columns.map(column=><option key={column.id} value={column.id}>{column.name}</option>)}</select><div className="inline-actions"><button onClick={()=>{const previous=sorted(note.column_id||null);const index=previous.findIndex(item=>item.id===note.id);if(index>0)void commit(note,{column_id:note.column_id,before_id:previous[index-1].id});}}>Move earlier</button><button onClick={()=>{const next=sorted(note.column_id||null);const index=next.findIndex(item=>item.id===note.id);if(index>=0&&index<next.length-1)void commit(note,{column_id:note.column_id,after_id:next[index+1].id});}}>Move later</button></div></>}{moves[note.id]?.error&&<div className="move-conflict" role="alert"><p>Move not saved: {moves[note.id].error}. Your proposed placement is retained.</p><button onClick={()=>{const current=board.data?.notes.find(item=>item.id===note.id);if(current)void commit(current,moves[note.id].payload);}}>Reapply to current revision</button><button onClick={()=>setMoves(current=>{const next={...current};delete next[note.id];return next;})}>Use server placement</button></div>}{view==='canvas'&&canWrite&&<button className="resize-handle" aria-label={`Resize ${note.title}; use details for numeric dimensions`} onPointerDown={e=>pointer(e,note,true)}>↘</button>}</>;
+ const taskCard=(note:Note)=><><div className="note-title">{view==='canvas'&&canWrite&&<button className="note-drag-handle" aria-label={`Move ${note.title}; drag this handle or use arrow keys on the task`} onPointerDown={event=>pointer(event,note)}>⠿</button>}<strong>{note.title}</strong><button className="task-open" aria-label={`Open ${note.title}`} aria-expanded={params.get('note')===note.id} onClick={()=>selectNote(note.id)}>Open</button></div>{note.body.trim()!==note.title.trim()&&<p>{note.body.slice(0,220)}</p>}<div className="note-tags">{note.labels.map(label=><span key={label}>{label}</span>)}{note.due_date&&<time>{note.due_date.slice(0,10)}</time>}{note.archived&&<span>Archived</span>}</div>{view==='kanban'&&canWrite&&<><label className="sr-only" htmlFor={`column-${note.id}`}>Move {note.title} to column</label><select id={`column-${note.id}`} value={note.column_id||''} onChange={e=>void commit(note,{column_id:e.target.value||null})}><option value="">Unassigned</option>{currentBoard?.columns.map(column=><option key={column.id} value={column.id}>{column.name}</option>)}</select><div className="inline-actions"><button onClick={()=>{const previous=sorted(note.column_id||null);const index=previous.findIndex(item=>item.id===note.id);if(index>0)void commit(note,{column_id:note.column_id,before_id:previous[index-1].id});}}>Move earlier</button><button onClick={()=>{const next=sorted(note.column_id||null);const index=next.findIndex(item=>item.id===note.id);if(index>=0&&index<next.length-1)void commit(note,{column_id:note.column_id,after_id:next[index+1].id});}}>Move later</button></div></>}{moves[note.id]?.error&&<div className="move-conflict" role="alert"><p>Move not saved: {moves[note.id].error}. Your proposed placement is retained.</p><button onClick={()=>{const current=board.data?.notes.find(item=>item.id===note.id);if(current)void commit(current,moves[note.id].payload);}}>Reapply to current revision</button><button onClick={()=>setMoves(current=>{const next={...current};delete next[note.id];return next;})}>Use server placement</button></div>}{view==='canvas'&&canWrite&&<button className="resize-handle" aria-label={`Resize ${note.title}; use details for numeric dimensions`} onPointerDown={e=>pointer(e,note,true)}>↘</button>}</>;
  return <main className="workspace split board-workspace">
   <SecondarySidebar label="Task boards"><h2>Task boards</h2><ErrorNotice message={boards.error}/>
    {boards.data?.boards.filter(item=>item.project_id===project.id).map(item=><Link className={`resource-link ${item.id===boardId?'selected':''}`} to={`${projectPath}/tasks/${item.id}`} key={item.id}>{item.name}</Link>)}
@@ -54,7 +89,7 @@ export function BoardsPage() {
     <header className="page-header"><div><h1>{currentBoard.board.name}</h1><p className="muted">Capture a task. Add the details when you need them.</p></div><div className="toolbar"><div className="segmented" role="group" aria-label="Board view"><button aria-pressed={view==='canvas'} onClick={()=>setView('canvas')}>Canvas</button><button aria-pressed={view==='kanban'} onClick={()=>setView('kanban')}>Kanban</button></div><label className="check"><input type="checkbox" checked={showArchived} onChange={e=>setShowArchived(e.target.checked)}/>Archived</label>{view==='canvas'&&<label>Zoom<select value={zoom} onChange={e=>setZoom(Number(e.target.value))}>{[0.5,0.75,1,1.25,1.5].map(value=><option key={value} value={value}>{value*100}%</option>)}</select></label>} {board.hasMore&&<button onClick={()=>void action.run(board.loadMore)}>Load more tasks</button>}</div></header>
     {canWrite&&<QuickAddTask key={`${boardId}:quick-add`} onCreate={text=>createNote(text)}/>}
     {view==='canvas'?<>
-     <p className="canvas-help">Drag a title to move, use the corner to resize, or focus a note and use arrow keys (Shift: 50px). Enter opens details. Scroll to pan.</p>
+     <div className="canvas-tools"><p className="canvas-help">Swipe or scroll to pan. Drag the dotted handle to move and the corner to resize. Focus a task: arrows move (Shift: 50px), Enter opens details.</p><label>Find task<select value="" onChange={event=>{const note=notes.find(item=>item.id===event.target.value);if(note)canvas.current?.scrollTo({left:Math.max(0,note.x*zoom-24),top:Math.max(0,note.y*zoom-24)});}}><option value="">Jump to a task…</option>{notes.map(note=><option key={note.id} value={note.id}>{note.title||'Untitled task'}</option>)}</select></label></div>
      <div className="canvas-scroll" ref={canvas} onScroll={e=>setViewport({x:e.currentTarget.scrollLeft,y:e.currentTarget.scrollTop,width:e.currentTarget.clientWidth,height:e.currentTarget.clientHeight})}><div className="canvas-space" style={{width:Math.max(2400,...notes.map(note=>note.x+note.width+400))*zoom,height:Math.max(1600,...notes.map(note=>note.y+note.height+400))*zoom}}><div className="canvas-scaled" style={{transform:`scale(${zoom})`}}>
       {notes.filter(note=>note.x*zoom<(viewport.x+viewport.width+500)&&(note.x+note.width)*zoom>viewport.x-500&&note.y*zoom<(viewport.y+viewport.height+500)&&(note.y+note.height)*zoom>viewport.y-500).map(note=><article tabIndex={0} role="group" data-note-id={note.id} aria-label={`${note.title}. Use arrows to move and Enter for details.`} className={`sticky color-${colors.includes(note.color)?note.color:'yellow'} ${moves[note.id]?'pending':''} ${params.get('note')===note.id?'task-selected':''}`} key={note.id} style={{left:note.x,top:note.y,width:note.width,height:note.height}} onKeyDown={e=>{if(e.target!==e.currentTarget)return;if(e.key==='Enter'){selectNote(note.id);return;}if(!canWrite||!['ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].includes(e.key))return;e.preventDefault();const step=e.shiftKey?50:10;void commit(note,{x:Math.max(0,note.x+(e.key==='ArrowRight'?step:e.key==='ArrowLeft'?-step:0)),y:Math.max(0,note.y+(e.key==='ArrowDown'?step:e.key==='ArrowUp'?-step:0))});}}>{taskCard(note)}</article>)}
       {Object.entries(dragging).map(([id,value])=><div key={id} className="drag-ghost" style={{left:value.x,top:value.y}}>Teammate moving task</div>)}
@@ -62,19 +97,20 @@ export function BoardsPage() {
     </>:<div className="kanban">
      {[{id:'',name:'Unassigned',version:0},...currentBoard.columns].map((column,index)=><section className="kanban-column" key={column.id} aria-label={column.name} onDragOver={e=>e.preventDefault()} onDrop={e=>{e.preventDefault();const id=e.dataTransfer.getData('text/plain');const note=notes.find(item=>item.id===id);if(note&&canWrite)void commit(note,{column_id:column.id||null});}}>
       <header><h2>{column.name} <span className="badge">{sorted(column.id||null).length}</span></h2>{canWrite&&column.id&&<details><summary>Column actions</summary><button onClick={()=>{const name=prompt('Column name',column.name);if(name)void action.run(async()=>{await command('column.update',boardId!,{column_id:column.id,name,expected_version:column.version});await board.refresh();});}}>Rename</button>{index>1&&<button onClick={()=>void action.run(async()=>{await command('column.move',boardId!,{column_id:column.id,expected_version:column.version,before_id:currentBoard.columns[index-2].id});await board.refresh();})}>Move left</button>}<button onClick={()=>{if(confirm('Delete column? Its tasks will move to Unassigned.'))void action.run(async()=>{await command('column.delete',boardId!,{column_id:column.id,expected_version:column.version});await board.refresh();});}}>Delete column</button></details>}</header>
-      {sorted(column.id||null).map(note=><article data-note-id={note.id} className={`kanban-card color-${colors.includes(note.color)?note.color:'yellow'} ${params.get('note')===note.id?'task-selected':''}`} key={note.id} draggable={canWrite} onDragStart={e=>e.dataTransfer.setData('text/plain',note.id)}>{taskCard(note)}</article>)}
+      {sorted(column.id||null).map(note=><article data-note-id={note.id} className={`kanban-card color-${colors.includes(note.color)?note.color:'yellow'} ${params.get('note')===note.id?'task-selected':''}`} key={note.id} draggable={canWrite&&!phone} onDragStart={e=>e.dataTransfer.setData('text/plain',note.id)}>{taskCard(note)}</article>)}
       {canWrite&&<QuickAddTask key={`${boardId}:${column.id}`} compact onCreate={text=>createNote(text,column.id||undefined)}/>}
      </section>)}
      {canWrite&&<button className="add-column" onClick={()=>{const name=prompt('Column name');if(name)void action.run(async()=>{await command('column.create',boardId!,{name});await board.refresh();});}}>Add column</button>}
     </div>}
    </>:<div className="empty"><h1>Make work visible</h1><p>Select a board or create your team's first canvas.</p></div>}
   </section>
-  {params.get('note')&&currentBoard&&<TaskSidebar key={`${project.id}:${currentBoard.board.id}:${params.get('note')}`} id={params.get('note')!} boardId={currentBoard.board.id} close={()=>selectNote()} refreshed={board.refresh} optimistic={note=>setEdits(current=>{const next={...current};const id=params.get('note')!;if(note)next[id]=note;else delete next[id];return next;})}/>}
+  {params.get('note')&&currentBoard&&<TaskSidebar key={`${project.id}:${currentBoard.board.id}:${params.get('note')}`} id={params.get('note')!} boardId={currentBoard.board.id} columns={currentBoard.columns} close={()=>selectNote()} refreshed={board.refresh} optimistic={note=>setEdits(current=>{const next={...current};const id=params.get('note')!;if(note)next[id]=note;else delete next[id];return next;})}/>}
  </main>;
 }
 
 function QuickAddTask({onCreate,compact=false}:{onCreate:(text:string)=>Promise<void>;compact?:boolean}) {
  const [text,setText]=useState('');const [open,setOpen]=useState(!compact);const [saving,setSaving]=useState(false);const [error,setError]=useState('');
+ const mobile=useMobileNavigation();
  const field=useRef<HTMLTextAreaElement>(null);const trigger=useRef<HTMLButtonElement>(null);const submitting=useRef(false);const id=useId();
  useEffect(()=>{if(compact&&open)field.current?.focus();},[compact,open]);
  const submit=async()=>{
@@ -87,9 +123,9 @@ function QuickAddTask({onCreate,compact=false}:{onCreate:(text:string)=>Promise<
  if(!open)return <button ref={trigger} className="task-quick-add-toggle" onClick={()=>setOpen(true)}>+ Add task</button>;
  return <form className={`task-quick-add ${compact?'task-quick-add-compact':''}`} aria-label="Add a task" onSubmit={event=>{event.preventDefault();void submit();}}>
   <label className="sr-only" htmlFor={id}>Task text</label>
-  <textarea id={id} ref={field} rows={compact?3:1} value={text} maxLength={64000} disabled={saving} placeholder="Add a task…" onChange={event=>setText(event.target.value)} onKeyDown={event=>{
+  <textarea id={id} ref={field} rows={compact?3:1} enterKeyHint="enter" value={text} maxLength={64000} disabled={saving} placeholder="Add a task…" onChange={event=>setText(event.target.value)} onKeyDown={event=>{
    if(event.nativeEvent.isComposing||event.nativeEvent.keyCode===229)return;
-   if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();void submit();}
+   if(event.key==='Enter'&&!event.shiftKey&&!mobile){event.preventDefault();void submit();}
    if(event.key==='Escape'&&compact&&!saving){event.preventDefault();setOpen(false);requestAnimationFrame(()=>trigger.current?.focus());}
   }}/>
   <div className="task-quick-add-actions"><button className="primary" disabled={saving||!text.trim()}>{saving?'Adding…':'Add task'}</button>{compact&&<button type="button" disabled={saving} onClick={()=>{setOpen(false);requestAnimationFrame(()=>trigger.current?.focus());}}>Cancel</button>}</div>
@@ -97,24 +133,25 @@ function QuickAddTask({onCreate,compact=false}:{onCreate:(text:string)=>Promise<
  </form>;
 }
 
-function TaskSidebar({id,boardId,close,refreshed,optimistic}:{id:string;boardId:string;close:()=>void;refreshed:()=>Promise<void>;optimistic:(note:Note|null)=>void}) {
+function TaskSidebar({id,boardId,columns,close,refreshed,optimistic}:{id:string;boardId:string;columns:{id:string;name:string}[];close:()=>void;refreshed:()=>Promise<void>;optimistic:(note:Note|null)=>void}) {
  const {projectId,base,command,canWrite}=useProjectScope();const project=useProject();const navigate=useProjectNavigate();const detail=useResource(`${base}/notes/${id}`,noteDetail,'board',boardId);const members=useResource(`${base}/members`,membersSchema);const sessions=useResource(`${base}/sessions?limit=100`,sessionsSchema,undefined,undefined,'id');const [draft,setDraft]=useState<Note>();const [baseVersion,setBaseVersion]=useState(0);const [comment,setComment]=useState('');const [session,setSession]=useState('');const [message,setMessage]=useState('');const [saving,setSaving]=useState(false);const action=useAction();
  const currentDetail=detail.data?.note.id===id&&detail.data.note.board_id===boardId?detail.data:undefined;
  const [placementRevision,setPlacementRevision]=useState<number>();
- const sidebar=useRef<HTMLElement>(null);const [mobile,setMobile]=useState(()=>window.matchMedia('(max-width:800px)').matches);
- useEffect(()=>{const media=window.matchMedia('(max-width:800px)');const change=()=>setMobile(media.matches);media.addEventListener('change',change);return()=>media.removeEventListener('change',change);},[]);
+ const sidebar=useRef<HTMLElement>(null);const closeRef=useRef(close);closeRef.current=close;const [mobile,setMobile]=useState(()=>window.matchMedia('(max-width:800px), (max-width:1000px) and (pointer:coarse)').matches);
+ useEffect(()=>{const media=window.matchMedia('(max-width:800px), (max-width:1000px) and (pointer:coarse)');const change=()=>setMobile(media.matches);media.addEventListener('change',change);return()=>media.removeEventListener('change',change);},[]);
  useEffect(()=>{if(!mobile)return;const overflow=document.body.style.overflow;document.body.style.overflow='hidden';return()=>{document.body.style.overflow=overflow;};},[mobile]);
+ useEffect(()=>{if(action.error||detail.error)sidebar.current?.querySelector<HTMLElement>('.notice.error')?.scrollIntoView({block:'nearest'});},[action.error,detail.error]);
  useEffect(()=>{
-  const panel=sidebar.current;if(!panel)return;
+  const panel=sidebar.current;if(!panel)return;const previous=document.activeElement instanceof HTMLElement?document.activeElement:null;
   panel.focus({preventScroll:true});
   const controls=()=>[...panel.querySelectorAll<HTMLElement>('button:not(:disabled),input:not(:disabled),textarea:not(:disabled),select:not(:disabled),summary,a[href]')].filter(element=>element.getClientRects().length);
   const keys=(event:KeyboardEvent)=>{
-   if(event.key==='Escape'&&(mobile||panel.contains(event.target as Node))){event.preventDefault();close();}
+   if(event.key==='Escape'&&(mobile||panel.contains(event.target as Node))){event.preventDefault();closeRef.current();}
    if(mobile&&event.key==='Tab'){const items=controls();const first=items[0],last=items.at(-1);if(event.shiftKey&&(document.activeElement===first||document.activeElement===panel)){event.preventDefault();last?.focus();}else if(!event.shiftKey&&(document.activeElement===last||document.activeElement===panel)){event.preventDefault();first?.focus();}}
   };
   const focus=(event:FocusEvent)=>{if(mobile&&event.target instanceof Node&&!panel.contains(event.target))panel.focus({preventScroll:true});};
   document.addEventListener('keydown',keys);document.addEventListener('focusin',focus);
-  return()=>{document.removeEventListener('keydown',keys);document.removeEventListener('focusin',focus);document.querySelector<HTMLButtonElement>(`[data-note-id="${id}"] .task-open`)?.focus({preventScroll:true});};
+  return()=>{document.removeEventListener('keydown',keys);document.removeEventListener('focusin',focus);const opener=document.querySelector<HTMLButtonElement>(`[data-note-id="${id}"] .task-open`);(opener||(previous?.isConnected?previous:null)||document.querySelector<HTMLButtonElement>('.board-panel .segmented button'))?.focus({preventScroll:true});};
  },[id,mobile]);
  useEffect(()=>{if(currentDetail&&!draft){setDraft(currentDetail.note);setBaseVersion(currentDetail.note.version);setPlacementRevision(currentDetail.note.placement_version);}},[currentDetail,draft]);
  const update=(value:Partial<Note>)=>setDraft(current=>current?{...current,...value}:current);
@@ -124,6 +161,7 @@ function TaskSidebar({id,boardId,close,refreshed,optimistic}:{id:string;boardId:
   <ErrorNotice message={action.error||detail.error}/><Loading loading={detail.loading}/>
   {detail.data&&!currentDetail&&<ErrorNotice message="This task does not belong to the selected board. Open it from its own board."/>}
   {draft&&currentDetail&&<>
+   {canWrite&&<label className="task-column-control">Move to column<select value={currentDetail.note.column_id||''} disabled={action.busy||placementRevision===undefined} onChange={event=>{const columnId=event.target.value||null;void action.run(async()=>{await command('note.move',boardId,{note_id:id,expected_placement_version:placementRevision,column_id:columnId}).then(result=>{if(result.note)setPlacementRevision(result.note.placement_version);}).catch(async reason=>{await detail.refresh();throw reason;});await Promise.all([detail.refresh(),refreshed()]);});}}><option value="">Unassigned</option>{columns.map(column=><option key={column.id} value={column.id}>{column.name}</option>)}</select><span>Changes the column immediately. Your content draft is kept.</span></label>}
    <form onSubmit={e=>{e.preventDefault();(setSaving(true),optimistic(draft));void action.run(async()=>{await command('note.update',boardId,{note_id:id,expected_version:baseVersion,title:draft.title,body:draft.body,color:draft.color,assignee_id:draft.assignee_id||null,due_date:draft.due_date||null,labels:draft.labels,checklist:draft.checklist}).catch(async reason=>{await detail.refresh();throw reason;});await Promise.all([detail.refresh(),refreshed()]);setBaseVersion(baseVersion+1);}).finally(()=>{setSaving(false);optimistic(null);});}}>
     <fieldset disabled={!canWrite||saving}><legend className="sr-only">Task content</legend>
      <label>Title<input required value={draft.title} maxLength={300} onChange={e=>update({title:e.target.value})}/></label><label>Description<textarea value={draft.body} onChange={e=>update({body:e.target.value})} rows={6}/></label>
@@ -138,8 +176,8 @@ function TaskSidebar({id,boardId,close,refreshed,optimistic}:{id:string;boardId:
     {canWrite&&<button className="primary" disabled={saving}>Save task draft</button>}
    </form>
    <details><summary>Placement and dimensions</summary>
-    <form onSubmit={e=>{e.preventDefault();const data=new FormData(e.currentTarget);void action.run(async()=>{await command('note.move',boardId,{note_id:id,expected_placement_version:placementRevision,x:Number(data.get('x')),y:Number(data.get('y')),width:Number(data.get('width')),height:Number(data.get('height'))}).then(result=>{if(result.note)setPlacementRevision(result.note.placement_version);return result;}).catch(async reason=>{await detail.refresh();throw reason;});await Promise.all([detail.refresh(),refreshed()]);});}}>
-     <div className="form-row">{placementFields.map(field=><label key={field}>{field}<input name={field} type="number" min={field==='width'?160:field==='height'?120:0} max={field==='width'||field==='height'?1000:100000} defaultValue={currentDetail.note[field]} required/></label>)}</div>{canWrite&&<button>Save placement</button>}
+    <form onSubmit={e=>{e.preventDefault();if(!canWrite)return;const data=new FormData(e.currentTarget);void action.run(async()=>{await command('note.move',boardId,{note_id:id,expected_placement_version:placementRevision,x:Number(data.get('x')),y:Number(data.get('y')),width:Number(data.get('width')),height:Number(data.get('height'))}).then(result=>{if(result.note)setPlacementRevision(result.note.placement_version);return result;}).catch(async reason=>{await detail.refresh();throw reason;});await Promise.all([detail.refresh(),refreshed()]);});}}>
+     <div className="form-row">{placementFields.map(field=><label key={field}>{field}<input name={field} type="number" readOnly={!canWrite} min={field==='width'?160:field==='height'?120:0} max={field==='width'||field==='height'?1000:100000} defaultValue={currentDetail.note[field]} required/></label>)}</div>{canWrite&&<button disabled={action.busy}>Save placement</button>}
     </form>
     {placementRevision!==currentDetail.note.placement_version&&<div className="notice" role="alert">Placement changed; your numeric draft is retained. Current position: {currentDetail.note.x}, {currentDetail.note.y}; size: {currentDetail.note.width} × {currentDetail.note.height}.<button type="button" onClick={()=>setPlacementRevision(currentDetail.note.placement_version)}>Reapply draft to current placement revision</button></div>}
    </details>

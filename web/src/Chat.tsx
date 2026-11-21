@@ -3,7 +3,7 @@ import { Link, useLocation, useParams } from 'react-router-dom';
 import { z } from 'zod';
 import { api, ApiError, errorText, serverOrigin, uuid } from './transport';
 import { boardListSchema, boardSnapshot, channelListSchema, channelSnapshot, date, memberSchema, messageSchema, sessionSchema, type ChatMessage } from './models';
-import { ErrorNotice, Loading, useAction, useProjectNavigate, useProjectScope, useResource } from './state';
+import { ErrorNotice, Loading, useAction, useMobileNavigation, useProjectNavigate, useProjectScope, useResource } from './state';
 import { useProject } from './Projects';
 import { ChatComposer } from './ChatComposer';
 import { ChatNavigation, ChatSearch } from './ChatNavigation';
@@ -42,15 +42,6 @@ export function ChatPage() {
   // Keep failed and in-flight sends attached to their channel when navigating away.
   const [pending,setPending] = useState<Record<string,Pending[]>>({});
   const action = useAction();
-  useEffect(() => {
-    const shell = document.querySelector<HTMLElement>('.app-shell');
-    const visual = window.visualViewport;
-    if (!shell || !visual) return;
-    const resize = () => shell.style.setProperty('--chat-viewport-height',`${visual.height}px`);
-    resize();
-    visual.addEventListener('resize',resize);
-    return () => { visual.removeEventListener('resize',resize); shell.style.removeProperty('--chat-viewport-height'); };
-  }, []);
   useEffect(() => {
     if (!channelId) navigate({pathname:`/projects/${projectId}/chat/${project.channel_id}`,search:location.search,hash:location.hash}, {replace:true});
   }, [channelId,projectId,project.channel_id,navigate,location.search,location.hash]);
@@ -93,6 +84,7 @@ function ChatRoom({channelId,members,pending,setPending,paused,channelsOpen,onCh
   paused:boolean;channelsOpen:boolean;onChannels:()=>void;onSearch:()=>void;onRead:()=>void;onAgent:(message:ChatMessage)=>Promise<unknown>;onChannel:(channel:z.infer<typeof channelSnapshot>['channel'])=>void;
 }) {
   const {projectId,base,realtime,command,canWrite,me,admin}=useProjectScope();
+  const mobile = useMobileNavigation();
   const location = useLocation();
   const channel = useResource(`${base}/channels/${channelId}`, channelSnapshot, 'channel', channelId);
   useEffect(()=>{if(channel.data)onChannel(channel.data.channel);},[channel.data,onChannel]);
@@ -257,14 +249,19 @@ function ChatRoom({channelId,members,pending,setPending,paused,channelsOpen,onCh
   useEffect(() => {
     const node = viewport.current;
     if (!node || !content.current || !ready) return;
+    const main = node.closest<HTMLElement>('.chat-main');
+    const composer = main?.querySelector<HTMLElement>('.chat-composer');
     const observer = new ResizeObserver(() => {
       if (follow.current && positioned.current) node.scrollTop = node.scrollHeight;
       updateScroll();
+      if (main && document.activeElement?.matches('.chat-composer textarea') && mobile) main.scrollTop = main.scrollHeight;
     });
     observer.observe(node);
     observer.observe(content.current);
+    if (main) observer.observe(main);
+    if (composer) observer.observe(composer);
     return () => observer.disconnect();
-  }, [ready,updateScroll]);
+  }, [ready,updateScroll,mobile]);
 
   useEffect(() => {
     const id = location.hash.replace('#message-','');
@@ -409,7 +406,7 @@ function ChatRoom({channelId,members,pending,setPending,paused,channelsOpen,onCh
                   {!continued && <div className="chat-message-meta"><strong>{message.author_name}</strong><time dateTime={message.created_at} title={date(message.created_at)}>{clock.format(new Date(message.created_at))}</time></div>}
                   {message.reply_to && <Link className="chat-reply-reference" to={`#message-${message.reply_to}`}>↳ {parent ? `${parent.author_name}: ${parent.deleted_at ? 'Deleted message' : parent.body.slice(0,100)}` : 'View earlier message'}</Link>}
                   <p className={`chat-message-body ${message.deleted_at ? 'chat-deleted' : ''}`}>{message.deleted_at ? 'This message was deleted.' : message.body}{message.edited_at && !message.deleted_at && <span className="chat-edited">edited</span>}</p>
-                  <MessageActions message={message} canWrite={canWrite} canEdit={message.author_id === me.user.id || admin}
+                  <MessageActions message={message} mobile={mobile} canWrite={canWrite} canEdit={message.author_id === me.user.id || admin}
                     onReply={() => setReply(message)} onCopy={() => void action.run(() => copyLink(message))}
                     onEdit={() => { setEditing(message); setEditBody(message.body); }} onLink={() => setLinking(message)}
                     onAgent={() => void onAgent(message)} busy={action.busy}
@@ -477,8 +474,8 @@ function ChatRoom({channelId,members,pending,setPending,paused,channelsOpen,onCh
 }
 
 
-function MessageActions({message,canWrite,canEdit,onReply,onCopy,onEdit,onDelete,onLink,onAgent,busy}:{
-  message:ChatMessage;canWrite:boolean;canEdit:boolean;onReply:()=>void;onCopy:()=>void;
+function MessageActions({message,mobile,canWrite,canEdit,onReply,onCopy,onEdit,onDelete,onLink,onAgent,busy}:{
+  message:ChatMessage;mobile:boolean;canWrite:boolean;canEdit:boolean;onReply:()=>void;onCopy:()=>void;
   onEdit:()=>void;onDelete:()=>void;onLink:()=>void;onAgent:()=>void;busy:boolean;
 }) {
   const [open,setOpen] = useState(false);
@@ -489,6 +486,12 @@ function MessageActions({message,canWrite,canEdit,onReply,onCopy,onEdit,onDelete
     if (!open || !menu.current || !toggle.current) return;
     const bounds = toggle.current.getBoundingClientRect();
     const panel = menu.current;
+    if (mobile) {
+      panel.style.removeProperty('top');
+      panel.style.removeProperty('left');
+      panel.style.removeProperty('max-height');
+      return;
+    }
     const visual = window.visualViewport;
     const top = (visual?.offsetTop || 0)+8;
     const bottom = (visual?.offsetTop || 0)+(visual?.height || window.innerHeight)-8;
@@ -496,18 +499,21 @@ function MessageActions({message,canWrite,canEdit,onReply,onCopy,onEdit,onDelete
     const height = panel.offsetHeight;
     panel.style.top = `${Math.max(top,Math.min(bottom-height,bounds.top-height-5 >= top ? bounds.top-height-5 : bounds.bottom+5))}px`;
     panel.style.left = `${Math.max(8,Math.min(window.innerWidth-panel.offsetWidth-8,bounds.right-panel.offsetWidth))}px`;
-  }, [open]);
+  }, [open,mobile]);
   useEffect(() => {
     if (!open) return;
     host.current?.querySelector<HTMLButtonElement>('[role=menuitem]')?.focus({preventScroll:true});
     const close = (event:Event) => { if (!(event.target instanceof Node) || !host.current?.contains(event.target)) setOpen(false); };
+    const closeOnResize = () => setOpen(false);
     document.addEventListener('pointerdown',close);
     document.addEventListener('scroll',close,true);
-    window.addEventListener('resize',close);
+    window.addEventListener('resize',closeOnResize);
+    window.visualViewport?.addEventListener('resize',closeOnResize);
     return () => {
       document.removeEventListener('pointerdown',close);
       document.removeEventListener('scroll',close,true);
-      window.removeEventListener('resize',close);
+      window.removeEventListener('resize',closeOnResize);
+      window.visualViewport?.removeEventListener('resize',closeOnResize);
     };
   }, [open]);
   return <div className="chat-message-actions">
@@ -531,6 +537,7 @@ function MessageActions({message,canWrite,canEdit,onReply,onCopy,onEdit,onDelete
           <button role="menuitem" disabled={busy} onClick={onAgent}>Send context to new session</button>
           {canEdit && <><button role="menuitem" onClick={onEdit}>Edit message</button><button role="menuitem" className="danger" onClick={onDelete}>Delete message</button></>}
         </>}
+        {mobile && <button role="menuitem">Close message actions</button>}
       </div>}
     </div>
   </div>;

@@ -3,7 +3,7 @@ import { BrowserRouter, Link, Navigate, NavLink, Route, Routes, useLocation, use
 import { z } from 'zod';
 import { ApiError, api, disconnect, errorText, native, nativeConnect, setCsrf } from './transport';
 import { meSchema, projectSchema, type Me } from './models';
-import { ErrorNotice, Loading, ProjectConnection, ProjectProvider, useAction, useResource } from './state';
+import { ErrorNotice, Loading, ProjectConnection, ProjectProvider, useAction, useDialogFocus, useMobileNavigation, useResource } from './state';
 import { ChatPage } from './Chat';
 import { AgentPage } from './Agent';
 import { BoardsPage } from './Boards';
@@ -14,6 +14,17 @@ export function App() { return <BrowserRouter><IdentityApp/></BrowserRouter>; }
 function IdentityApp() {
   const [me,setMe]=useState<Me|null>(null);const [loading,setLoading]=useState(true);const [error,setError]=useState('');
   const location=useLocation();
+  useEffect(()=>{
+    const viewport=window.visualViewport;const root=document.documentElement;let frame=0;
+    const update=()=>{cancelAnimationFrame(frame);frame=requestAnimationFrame(()=>{
+      // Pinch zoom changes the visual viewport too; never resize the app around a zoom gesture.
+      if(viewport&&Math.abs(viewport.scale-1)>.01)return;
+      root.style.setProperty('--app-viewport-height',`${Math.round(viewport?.height||window.innerHeight)}px`);
+      root.style.setProperty('--app-viewport-top',`${Math.round(viewport?.offsetTop||0)}px`);
+    });};
+    update();viewport?.addEventListener('resize',update);viewport?.addEventListener('scroll',update);window.addEventListener('resize',update);
+    return()=>{cancelAnimationFrame(frame);viewport?.removeEventListener('resize',update);viewport?.removeEventListener('scroll',update);window.removeEventListener('resize',update);root.style.removeProperty('--app-viewport-height');root.style.removeProperty('--app-viewport-top');};
+  },[]);
   const refresh=useCallback(async()=>{try{const identity=await api('/api/v2/me','GET',undefined,undefined,meSchema);setCsrf(identity.csrf_token||undefined);setMe(identity);setError('');}catch(reason){setMe(null);setCsrf(undefined);setError(reason instanceof ApiError&&reason.status===401?'':errorText(reason));}finally{setLoading(false);}},[]);
   useEffect(()=>{if(native)setLoading(false);else void refresh();},[refresh]);
   const logout=async()=>{await disconnect();setMe(null);setCsrf(undefined);};
@@ -61,11 +72,21 @@ function ProjectRoute({me,logout,refresh}:{me:Me;logout:()=>Promise<void>;refres
 function preference(key:string,fallback:string){try{return localStorage.getItem(key)||fallback;}catch{return fallback;}}
 function Shell({me,project,logout,children}:{me:Me;project?:z.infer<typeof projectSchema>;logout:()=>Promise<void>;children:ReactNode}) {
   const action=useAction();const [collapsed,setCollapsed]=useState(()=>preference('starkbot-sidebar-collapsed',window.matchMedia('(max-width:700px)').matches?'true':'false')==='true');const [theme,setTheme]=useState(()=>preference('starkbot-theme','dark'));
+  const mobile=useMobileNavigation();const [navigationOpen,setNavigationOpen]=useState(false);const location=useLocation();
+  const navigation=useDialogFocus(mobile&&navigationOpen,()=>setNavigationOpen(false),'mobile-navigation-toggle');
+  useEffect(()=>{setNavigationOpen(false);},[location.pathname,location.search,mobile]);
   useEffect(()=>{try{localStorage.setItem('starkbot-sidebar-collapsed',String(collapsed));}catch{}},[collapsed]);
   useEffect(()=>{document.documentElement.dataset.theme=theme;try{localStorage.setItem('starkbot-theme',theme);}catch{}},[theme]);
   const root=project?`/projects/${project.id}`:null;
-  return <div className={`app-shell${collapsed?' primary-collapsed':''}`}><aside className="primary-sidebar" aria-label="Main navigation">
+  return <div className={`app-shell${collapsed?' primary-collapsed':''}${navigationOpen?' mobile-navigation-open':''}`}>
+    <header className="mobile-shell-header" inert={mobile&&navigationOpen}>
+      <button id="mobile-navigation-toggle" aria-label="Open navigation" aria-controls="primary-navigation" aria-expanded={navigationOpen} aria-haspopup="dialog" onClick={()=>setNavigationOpen(true)}><NavIcon name="menu"/><span>Menu</span></button>
+      <Link className="mobile-project-link" to="/projects" aria-label={project?`${project.name}: select or create a project`:'Select or create a project'}><span className="mobile-project-caption">Project</span><strong>{project?.name||'Select a project'}</strong></Link>
+    </header>
+    {mobile&&navigationOpen&&<div className="primary-backdrop" aria-hidden="true" onClick={()=>setNavigationOpen(false)}/>}
+    <aside id="primary-navigation" ref={navigation} className="primary-sidebar" aria-label="Main navigation" role={mobile&&navigationOpen?'dialog':undefined} aria-modal={mobile&&navigationOpen?true:undefined} tabIndex={-1} onClick={event=>{if(mobile&&event.target instanceof Element&&event.target.closest('a[href]'))setNavigationOpen(false);}}>
     <Link className="brand" to="/projects" aria-label="starkbot projects">S<span>starkbot</span></Link>
+    <button className="mobile-nav-close" onClick={()=>setNavigationOpen(false)}>Close navigation <span aria-hidden="true">×</span></button>
     <button className="sidebar-collapse" aria-label={collapsed?'Expand navigation':'Collapse navigation'} aria-expanded={!collapsed} aria-controls="primary-links" onClick={()=>setCollapsed(value=>!value)}><span aria-hidden="true">{collapsed?'»':'«'}</span><span className="primary-label">Collapse</span></button>
     <nav id="primary-links"><Link className="primary-pill project-pill" to="/projects" title={project?.name||'Select a project'} aria-label={project?`${project.name}: select or create a project`:'Select or create a project'}><NavIcon name="project"/><span className="primary-label">{project?.name||'Select project'}</span></Link>
       {([['agent','Agent Chat'],['tasks','Tasks'],['chat','Chat']] as const).map(([area,label])=>root?<NavLink key={area} className={({isActive})=>`primary-pill${isActive?' active':''}`} to={`${root}/${area}`} title={label} aria-label={label}><NavIcon name={area}/><span className="primary-label">{label}</span></NavLink>:<span className="primary-pill disabled" key={area} aria-disabled="true" aria-label={`${label}: select a project first`} title="Select a project first"><NavIcon name={area}/><span className="primary-label">{label}</span></span>)}
@@ -75,9 +96,10 @@ function Shell({me,project,logout,children}:{me:Me;project?:z.infer<typeof proje
       {project&&<ProjectConnection/>}
       <button className="primary-pill" aria-label={`Switch to ${theme==='dark'?'light':'dark'} theme`} title="Switch theme" onClick={()=>setTheme(theme==='dark'?'light':'dark')}><NavIcon name="theme"/><span className="primary-label">{theme==='dark'?'Light':'Dark'}</span></button>
       <button className="primary-pill" aria-label="Sign out" title="Sign out" disabled={action.busy} onClick={()=>void action.run(logout)}><NavIcon name="logout"/><span className="primary-label">Sign out</span></button><ErrorNotice message={action.error}/>
-    </div></aside><div className="shell-content">{children}</div></div>;
+    </div></aside><div className="shell-content" inert={mobile&&navigationOpen}>{children}</div></div>;
 }
 const iconPaths={
+  menu:'M3 6h18 M3 12h18 M3 18h18',
   project:'M3 7h7l2-3h9v16H3Z M3 8h18',
   agent:'M4 4h16v12H9l-5 4Z M8 8h8 M8 12h5',
   tasks:'m3 6 2 2 3-4 M11 6h10 m-18 7 2 2 3-4 M11 13h10 M4 20h17',

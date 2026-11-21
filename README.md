@@ -8,7 +8,7 @@ A project-shared Rust coding agent and team workspace. Render hosts the small co
 
 - **Primary sidebar:** selected-project pill, Agent Chat, Tasks and Chat. Click the project pill to create/select a project. Collapse the sidebar into a thin icon rail; the preference persists.
 - **Secondary sidebar:** immediately to the right, listing the active domain's sessions, boards or channels. Project settings has its own section navigation.
-- **Agent Chat:** many shared sessions per project, attributed inputs, queued follow-ups, live tool evidence, approvals, cancellation, reconciliation, diffs and workspace release. New saves immediately with OpenAI / GPT-6 Luna selected; optional provider/model dropdowns replace freeform IDs.
+- **Agent Chat:** shared, conversation-first sessions with a bottom-anchored text composer. Enter sends; Shift+Enter inserts a newline, and IME composition does not submit. **New session** lives only in the secondary sidebar; one **Search** matches session titles or linked task IDs. Header **Settings** contains model selection, execution permissions and workspace management. Approvals remain visible; run actions and remote evidence stay accessible without crowding the composer.
 - **Tasks:** many boards per project, Canvas and Kanban over the same digital notes. Single-text quick add preserves the full body and derives a short heading. Open a task to edit in the right-docked sidebar; metadata, assignments, checklists, comments, links, placement and archiving remain available. Conflicting edits preserve the local draft and require an explicit revision choice.
 - **Chat:** many channels per project, with a default channel automatically named after the project. Replies, mentions, edits/deletion, search, read markers, presence and explicit task/session links. Human chat does not invoke a model.
 - **Clients:** one React/TypeScript web application shared with Tauri, plus a Rust CLI. Native HTTP/WebSocket access is narrowly allowlisted; no arbitrary local shell/filesystem bridge.
@@ -39,7 +39,7 @@ Buildr/provider connections are project-owned AES-256-GCM encrypted values bound
 
 ## Fresh setup
 
-**Greenfield only.** The schema is one fresh `backend/migrations/0001_project_tenancy.sql`. Previous schema history, organizations and generated import containers are removed. There is no automatic upgrade/data-conversion path. The dedicated local app database and Redis were reset with explicit user approval; Google/environment configuration was retained. This does not authorize a production database reset.
+The project-tenancy baseline is `backend/migrations/0001_project_tenancy.sql`. Later changes use forward migrations, including `0002_session_publications.sql`; run the migration binary against existing project-tenancy databases without resetting data. Earlier pre-project schema conversion remains unsupported. A past explicitly authorized local reset does not authorize any further local or production reset.
 
 Requirements: Rust **1.91.0**, Node **22.12+**, Postgres 17+, Redis/Valkey and a Google OAuth web client. Inference needs a genuine model connection; remote coding additionally needs a genuine Buildr write-scoped PAT/quota. Private GitHub repositories need the appropriate Buildr GitHub App access. Remote checkout requires `/usr/bin/python3` on Buildr.
 
@@ -88,19 +88,48 @@ Sign in, create a project with only its name, and invite teammates. No model/Bui
 
 Tenancy comes from the project path, not a second body/query project selector. Buildr's upstream API remains `/api/v1`; Starkbot does not restore its former v1/shared-owner interface.
 
+## Mobile interface
+
+- Phones use a compact project header and **Menu** drawer instead of a persistent sidebar. Sessions, task boards and channels have separate drawers. Coarse-pointer screens up to 1000px keep the phone layout in landscape; desktop navigation remains collapsible.
+- The shell and overlays follow the visual viewport and safe-area insets. Mobile inputs use 16px text to avoid focus zoom, important controls have touch-sized targets, and browser pinch zoom remains enabled.
+- In Agent Chat, Team Chat and task capture, phone Enter inserts a newline; tap the explicit Send/Queue/Add button to submit. Desktop Enter-to-submit, Shift+Enter and IME protection remain.
+- Tasks initially open in **Kanban** on phones. Swipe between columns, scroll long columns, or use **Move to column** without dragging. Changing a column in task details preserves an unsaved content draft. Explicit view choices survive viewport changes.
+- **Canvas** remains available: pan over the board or task text; drag the dotted handle to move and the corner to resize. **Find task** reveals distant notes. Canceled gestures do not commit placement.
+- **Review approval** opens a full-height, scrollable phone panel with exact action details, Approve/Deny and an explicit Close control. This does not broaden project authorization or provision compute automatically.
+
+Verified in Chromium against isolated real Postgres/Redis: 320px/390px phone layouts, 844×390 touch landscape, reduced-height keyboard layouts, light/dark themes, project creation, provider selection, chat delivery/mentions/replies/channel drafts, offline retry, task capture/edit/move/pan/resize/cancellation, approval review and viewer restrictions. Physical iPhone Safari and Android keyboard behavior still need device verification.
+
+
 ## Models and provider API keys
 
 - New sessions default server-side to `openai` / [`gpt-6-luna`](https://developers.openai.com/api/docs/models/gpt-6-luna), including CLI/API creation without an explicit pair.
-- The **Provider** and **Model** dropdowns use a curated, documented catalog from `GET /api/v2/projects/{project_id}/models`; there is no freeform model input. OpenAI choices include Luna, GPT-6.2 Sol and GPT-6.2 Astra; Anthropic choices include Claude Sonnet/Opus/Haiku 5.5. Availability still depends on the provider account. API/CLI callers may explicitly name another valid model.
+- The **Provider** and **Model** dropdowns in session **Settings** use a curated, documented catalog from `GET /api/v2/projects/{project_id}/models`; there is no freeform model input. OpenAI choices include Luna, GPT-6.2 Sol and GPT-6.2 Astra; Anthropic choices include Claude Sonnet/Opus/Haiku 5.5. Availability still depends on the provider account. API/CLI callers may explicitly name another valid model.
 - You can change selections until a run or consumed provider context exists. After that, create a new session to change model; previous runs never silently acquire a new model or funding.
 - Project admins open **Admin dashboard** in the sidebar (`/projects/:projectId/admin`). OpenAI, Anthropic and Buildr cards ask only for the password-masked API key; provider labels are automatic. The server verifies keys upstream, encrypts them and never returns them. Successful saves clear the password field.
 - Ordinary members can select models but cannot connect/revoke credentials; native users receive browser guidance. Catalog `configured` flags mean an active saved connection, not guaranteed model entitlement or a fresh upstream health check.
 - Existing sessions/data are preserved by this update; no further reset is needed. Missing-key guidance links admins to setup and tells other members to ask an admin.
 
 
+## Publish an empty project from Agent Chat
+
+Ask the agent to create/build your app without a repository, then publish it to a **new** GitHub repository. The managed workflow never clones over your app:
+
+1. `github_installations {}` discovers your connected destination accounts without a workspace. Choose the exact installation; the Buildr GitHub App needs **Repository creation: read/write** (`repository_creation:write`) and existing installations must accept the updated grant. Shell credentials or a personal GitHub token are not a fallback.
+2. Provision with `workspace_create`, wait for `workspace_status`, and use `workspace_clone` to verify the empty `/workspace/app` directory (no actual clone). Develop, build and test with normal tools, under their existing write/shell authority.
+3. Review `.gitignore`, then `publication_snapshot {}` returns the exact candidate filenames, executable modes, per-file hashes and snapshot SHA256. It uses Git's hierarchical ignore semantics, never initializes the source checkout, and refuses unsafe/symlinked or oversized manifests rather than approving an incomplete set.
+4. `publish_repository` takes `installation_id`, `name`, optional `visibility` (defaults **private**), optional `description`, `commit_message`, and the returned `expected_snapshot`. It always requests exact-action approval covering Git preparation **and** repository creation/push. Review the exact source digest, destination and visibility in the approval card. Public publication must be explicitly requested; workspace provisioning is not publication consent. Denial leaves the empty project usable.
+5. After approval the source is rechecked before preparation. The compound tool journals a controlled deterministic commit on `starkbot/<session-id>`, submits Buildr's publication API with a stable UUID `Idempotency-Key` and exact commit SHA, and observes the durable publication ID. It never force-pushes, resets history, reclones or deletes user work.
+6. Only an authoritative repository ID/name/URL and exact verified remote SHA permit the atomic identity transition. The same session/workspace immediately supports ordinary edits and Git operations, including within that run. Provider/model, context/history, pinned funding, other sessions and project source defaults remain unchanged.
+
+Known partial outcomes return the publication's honest `status`/`code` and continuation guidance. Accept missing App grants or resolve the reported access/ruleset issue, then repeat **exactly the same** `publish_repository` arguments to observe/resume the same operation. Ordinary source effects stay fenced while identity is changing. An uncertain repository-creation response requires upstream reconciliation; a matching name never permits adoption or another create. Do not manually run `git init`, commit or push in an empty-project session, since the normal empty-binding guard intentionally still refuses unexpected `.git` metadata.
+
+A rejected destination can be changed with a **new exact-action approval** only when Buildr reports all three: `status=failed`, `phase=preflight`, and explicit `repository_id=null`. This is authoritative no-create evidence, not merely a missing ID. Keep the same `expected_snapshot` and `commit_message`; Starkbot preserves the prepared commit/history and uses a new destination-bound operation key. Blocked grants and unknown create outcomes do not qualify for this exception.
+
+The durable `session_publications` row is scoped to the session and its original Buildr connection/version. Existing local project data is upgraded forward, not reset. A session can publish its own source without silently changing the project's default repository.
+
 ## Chat behavior
 
-Conversations group nearby messages by author with day/unread separators. Enter sends, Shift+Enter inserts a line break, and IME composition does not send. Type `@` for inline teammate selection. Text drafts stay in memory per server/account/project/channel, not browser storage, and do not survive a reload. Failed-send retries retain their command ID.
+Conversations group nearby messages by author with day/unread separators. Desktop Enter sends and Shift+Enter inserts a line break; phone Enter inserts a newline and the Send button submits. IME composition does not send. Type `@` for inline teammate selection. Text drafts stay in memory per server/account/project/channel, not browser storage, and do not survive a reload. Failed-send retries retain their command ID.
 
 Reading history preserves the viewport; **Jump to latest** resumes following. Read positions advance through visible messages, not the unseen tail; hidden tabs/dialogs do not mark messages read. Hover/focus actions preserve reply/edit/delete, task/session connections and explicit agent context. Search is project-wide with attributed results and exact-message jumps. Narrow screens use a channel drawer.
 
@@ -147,6 +176,7 @@ Connect to the exact server origin with a project key. Credentials stay in Rust,
 ## Remote execution and durability
 
 - OpenAI Responses and Anthropic Messages streaming, paired tool results, context compaction, repository `AGENTS.md`, todos and bounded read-only research subagents. Global concurrency remains one durable root run and at most two model tasks.
+- A connected Buildr account is not a workspace binding. Fresh conversations do not automatically read repository files or provision compute. Remote coding requests use `workspace_create` through the existing authorization/approval flow; root `AGENTS.md` loads only after a durable workspace binding exists. Context tracking is scoped to that workspace and retained through compaction, so earlier unbound attempts cannot suppress instruction loading after approval.
 - Guarded edits require the observed SHA256; new files require `expected_sha256: "missing"`. File tools reject traversal, `.git`, symlinks and oversized files. Explicit shell is deliberately broader.
 - Verify actual checkout, repository origin and owned branch before reuse. Empty projects use Buildr's actual `/workspace/app`; never invent repository identity or destructively re-clone an existing checkout.
 - Build/test use durable upstream job IDs and bounded deadlines. Restarts resume observation rather than launching again. `buildr_limits` observes authenticated capabilities without provisioning/waking.

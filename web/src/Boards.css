@@ -12,6 +12,18 @@
 .task-quick-add-compact .task-quick-add-error { margin-top: .5rem; }
 .task-quick-add-toggle { margin-top: .3rem; background: transparent; border-color: transparent; color: var(--muted); font-size: .8rem; }
 .task-selected { outline: 3px solid var(--accent); outline-offset: 3px; }
+.board-workspace .note-title { touch-action: auto; cursor: auto; }
+.board-workspace .note-title strong { flex: 1; min-width: 0; }
+.board-workspace .note-drag-handle { touch-action: none; cursor: grab; user-select: none; font-size: 1.1rem; }
+.board-workspace .note-drag-handle:active { cursor: grabbing; }
+.board-workspace .resize-handle { touch-action: none; user-select: none; }
+.board-workspace .canvas-scroll { touch-action: pan-x pan-y pinch-zoom; overscroll-behavior: contain; }
+.canvas-tools { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem; flex-shrink: 0; }
+.canvas-tools .canvas-help { flex: 1 1 240px; }
+.canvas-tools > label { flex: 0 1 240px; margin: .4rem 1rem .4rem 0; font-size: .75rem; }
+.board-workspace .sticky:has(.move-conflict) { overflow: visible; z-index: 6; }
+.board-workspace .sticky .move-conflict { position: absolute; top: 100%; left: 0; width: max(100%, 260px); }
+.task-column-control > span { font-size: .75rem; }
 .task-detail-sidebar { flex: 0 0 clamp(360px, 33vw, 460px); width: clamp(360px, 33vw, 460px); min-width: 0; min-height: 0; overflow-y: auto; overscroll-behavior: contain; border-left: 1px solid var(--line); background: var(--panel); color: var(--text); }
 .task-detail-sidebar:focus { outline: none; }
 .task-detail-header { position: sticky; top: 0; z-index: 2; display: flex; align-items: center; justify-content: space-between; gap: 1rem; padding: 1.1rem 1.3rem; border-bottom: 1px solid var(--line); background: var(--panel); }
@@ -34,16 +46,46 @@
 .task-detail-content > section { border-top: 1px solid var(--line); padding-top: 1.25rem; margin-top: 1.25rem; }
 .task-detail-content .task-linked-context > a { display: block; margin: .6rem 0; overflow-wrap: anywhere; font-size: .8rem; }
 .task-detail-content > .danger { margin-top: 1rem; background: transparent; }
-@media (max-width: 800px) {
-  .task-detail-sidebar { position: fixed; inset: 0 0 0 auto; z-index: 30; width: 100%; height: 100dvh; max-height: 100dvh; box-shadow: var(--shadow); }
-  .task-detail-header { padding-top: max(1rem, env(safe-area-inset-top)); }
+@media (max-width: 800px), (max-width:1000px) and (pointer:coarse) {
+  .task-detail-sidebar { position: fixed; inset: auto 0 auto; top: var(--app-viewport-top, 0px); z-index: 130; width: 100%; height: var(--app-viewport-height, 100dvh); max-height: var(--app-viewport-height, 100dvh); display: flex; flex-direction: column; overflow: hidden; border-left: 0; box-shadow: var(--shadow); }
+  .task-detail-header { position: static; flex-shrink: 0; padding: max(.75rem, env(safe-area-inset-top)) max(.75rem, env(safe-area-inset-right)) .75rem max(.75rem, env(safe-area-inset-left)); }
   .task-detail-header button { min-width: 44px; min-height: 44px; }
-  .task-detail-content { padding-bottom: max(1.5rem, env(safe-area-inset-bottom)); }
-  .task-detail-content input,.task-detail-content textarea,.task-detail-content select { font-size: 1rem; }
-  .task-detail-content button { min-height: 40px; }
+  .task-detail-content { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 1rem max(.75rem, env(safe-area-inset-right)) max(1.5rem, env(safe-area-inset-bottom)) max(.75rem, env(safe-area-inset-left)); scroll-padding-block: 1rem; }
+  .task-detail-content input,.task-detail-content textarea,.task-detail-content select { font-size: 16px; }
+  .task-detail-content button,.task-detail-content summary,.task-detail-content input:not([type=checkbox]),.task-detail-content select { min-height: 44px; }
+  .task-detail-content .checklist-item { flex-wrap: wrap; }
+  .task-detail-content .checklist-item input[type=checkbox] { width: 24px; height: 24px; flex-basis: 24px; margin: 10px; }
+  .board-workspace { min-height: 0; overflow: hidden; }
+  .board-workspace > .board-panel { min-height: 0; overflow: hidden; }
+  .board-workspace .page-header { padding: .65rem .75rem; gap: .5rem; flex-shrink: 0; }
+  .board-workspace .page-header h1 { margin: 0; font-size: 1.15rem; overflow-wrap: anywhere; }
+  .board-workspace .page-header p { display: none; }
+  .board-workspace .toolbar { gap: .5rem; }
+  .board-workspace .toolbar .check { min-height: 44px; }
+  .board-workspace .toolbar .check input { width: 22px; height: 22px; }
+  .board-workspace button,.board-workspace summary { min-height: 44px; }
+  .board-workspace .note-title button,.board-workspace .resize-handle { min-width: 44px; min-height: 44px; }
+  .board-workspace input:not([type=checkbox]),.board-workspace textarea,.board-workspace select { font-size: 16px; }
+  .board-workspace select { min-height: 44px; }
+  .board-workspace .sticky .note-drag-handle { position: absolute; bottom: 0; left: 0; }
+  .board-workspace .task-quick-add { padding: .6rem .75rem; gap: .5rem; }
+  .board-workspace .task-quick-add textarea { min-height: 44px; max-height: 100px; }
+  .board-workspace .task-quick-add-compact { padding: 0; }
+  .board-workspace .canvas-tools { gap: 0; padding: .4rem .75rem; }
+  .board-workspace .canvas-help { padding: 0; font-size: .7rem; }
+  .board-workspace .canvas-tools > label { flex: 1 1 100%; flex-direction: row; align-items: center; gap: .5rem; margin: .35rem 0 0; }
+  .board-workspace .canvas-tools select { flex: 1; width: 0; }
+  .board-workspace .canvas-scroll { height: auto; min-height: 100px; flex: 1 1 0; }
+  .board-workspace .kanban { min-height: 100px; flex: 1 1 0; padding: .75rem; gap: .75rem; align-items: stretch; overscroll-behavior-x: contain; scroll-snap-type: x proximity; touch-action: pan-x pan-y pinch-zoom; }
+  .board-workspace .kanban-column { flex: 0 0 min(290px, calc(100vw - 3rem)); min-height: 0; overflow-y: auto; overscroll-behavior-y: contain; scroll-snap-align: start; }
+  .board-workspace .kanban-column > header { flex-wrap: wrap; }
+  .board-workspace .kanban-card .inline-actions button { flex: 1; }
+  .board-workspace .kanban-card select { padding: .55rem; font-size: 16px; }
+  .board-workspace .kanban-card { overflow-wrap: anywhere; }
+  .board-workspace .add-column { align-self: flex-start; }
 }
-@media (max-width: 700px) {
-  .board-workspace { overflow: visible; }
+@media (max-width: 700px), (max-width:1000px) and (pointer:coarse) {
+  .board-workspace { overflow: hidden; }
   .task-quick-add { padding: .75rem; }
   .task-quick-add textarea { font-size: 1rem; }
   .task-quick-add-compact { padding: 0; }

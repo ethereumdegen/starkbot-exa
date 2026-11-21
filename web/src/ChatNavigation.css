@@ -138,11 +138,12 @@
 .chat-navigation :is(a, button, input):focus-visible,
 .chat-search-panel :is(a, button, input):focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 
-@media (max-width: 700px) {
+@media (max-width: 700px), (max-width: 1000px) and (pointer: coarse) {
   .chat-nav-backdrop {
     display: block;
     position: fixed;
-    inset: 0 0 0 var(--primary-width);
+    inset: var(--app-viewport-top, 0px) 0 auto;
+    height: var(--app-viewport-height, 100dvh);
     z-index: 109;
     background: #0007;
     touch-action: none;
@@ -150,11 +151,11 @@
   .chat-navigation {
     display: none;
     position: fixed;
-    inset: 0 auto 0 var(--primary-width);
+    inset: var(--app-viewport-top, 0px) 0 auto;
     z-index: 110;
-    width: min(340px, calc(100vw - var(--primary-width)));
-    height: var(--chat-viewport-height, 100dvh);
-    padding: max(18px, env(safe-area-inset-top)) 14px max(20px, env(safe-area-inset-bottom));
+    width: 100%;
+    height: var(--app-viewport-height, 100dvh);
+    padding: max(12px, env(safe-area-inset-top)) max(14px, env(safe-area-inset-right)) max(14px, env(safe-area-inset-bottom)) max(14px, env(safe-area-inset-left));
     box-shadow: var(--shadow);
   }
   .chat-navigation.chat-navigation-open { display: block; }
@@ -165,15 +166,16 @@
   .chat-navigation-footer button,
   .chat-navigation .chat-navigation-more,
   .chat-create-channel :is(input, button) { min-height: 44px; }
-  .chat-search-backdrop { align-items: stretch; padding: 0; }
-  .chat-search-panel { width: 100%; max-height: var(--chat-viewport-height, 100dvh); height: var(--chat-viewport-height, 100dvh); border: 0; border-radius: 0; }
-  .chat-search-heading { padding: max(18px, env(safe-area-inset-top)) 18px 14px; }
+  .chat-create-channel input { font-size: 16px; }
+  .chat-search-backdrop { inset: var(--app-viewport-top, 0px) 0 auto; height: var(--app-viewport-height, 100dvh); align-items: stretch; padding: 0; }
+  .chat-search-panel { width: 100%; min-height: 0; max-height: 100%; height: 100%; border: 0; border-radius: 0; }
+  .chat-search-heading { flex-shrink: 0; padding: max(12px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right)) 10px max(12px, env(safe-area-inset-left)); }
   .chat-search-heading h2 { font-size: 1.05rem; }
   .chat-search-heading > button { width: 44px; min-height: 44px; }
-  .chat-search-form { padding: 0 18px 18px; }
+  .chat-search-form { padding: 0 max(12px, env(safe-area-inset-right)) 12px max(12px, env(safe-area-inset-left)); }
   .chat-search-form :is(input, button) { min-height: 44px; }
-  .chat-search-form input { font-size: 1rem; }
-  .chat-search-results { padding: 18px 18px max(24px, env(safe-area-inset-bottom)); }
+  .chat-search-form input { font-size: 16px; }
+  .chat-search-results { padding: 12px max(12px, env(safe-area-inset-right)) max(16px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left)); }
   .chat-search-result button,
   .chat-search-results > button { min-height: 44px; }
 }

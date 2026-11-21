@@ -2,6 +2,34 @@
 
 ## Unreleased
 
+### Mobile interaction polish
+
+- Replace the persistent phone navigation rail with a project header and modal Menu drawer; keep full-width content, domain drawers, focus restoration, desktop collapse preferences and project RBAC.
+- Centralize visual-viewport height/offset tracking without resizing around pinch zoom. Add safe-area layout, 16px mobile fields, touch-sized actions and phone-landscape layouts.
+- Make phone Enter insert a newline in chat, agent messages and task capture; keep explicit submit controls, desktop shortcuts, drafts and IME guards. Fit conversation composers, dialogs and action menus into short viewports.
+- Default phone task boards to Kanban with column swiping, independent column scrolling and non-drag moves. Add dedicated canvas move handles, cancellation-safe pointer cleanup, measured viewport discovery and Find task. Fit the task editor to the visible viewport and preserve content drafts during column moves.
+- Give phone approval review its own full-height scrollable panel, retaining exact action/binding details, error visibility, authorization and Approve/Deny controls.
+
+Verification: TypeScript/Vite production build passed. Real-backend Chromium smoke covered 320px/390px phones, 844×390 coarse-pointer landscape, 360px-height composition, light/dark themes, project creation, provider selection, chat send/mention/reply/channel drafts, offline retry with one durable message, saved task edits/column moves, native touch pan/drag/resize/cancellation, approval focus/controls and viewer restrictions. Desktop navigation and Enter-to-send were also exercised. No model inference or paid compute was used; physical iOS/Android devices were not tested.
+
+### Empty-project publication from Agent Chat
+
+- Add read-only installation discovery and exact Git-ignore-aware source snapshots, plus an explicitly approved compound `publish_repository` tool. Shell/write/publish are a compound authority boundary; provisioning consent never authorizes repository publication.
+- Journal preparation and stable upstream idempotency, fence ordinary source operations during partial publication, and support safe continuation with exact original arguments and actionable missing-App-grant/reconciliation states.
+- Adopt only authoritative verified repository identity/SHA, atomically refresh only the publishing session's repository and owned branch, and read durable bindings for subsequent tools without replacing workspace, model, history or funding.
+- Add forward publication-state migration and show full source/workspace/branch bindings alongside exact destination arguments in the existing approval UI; no schema reset or conversation redesign.
+
+Verification: focused regressions cover compound authority/denial, stale snapshots, Git-ignore semantics, deterministic preparation, lost admission acknowledgments, blocked-grant continuation, no-create-only destination reapproval, durable binding refresh and terminal-run recovery. Their execution and live GitHub App acceptance are reported separately; this entry does not claim granted permissions or successful repository creation.
+
+### Agent sessions: workspace bootstrap and conversation-first UI
+
+- Defer automatic root `AGENTS.md` reads until a durable workspace is bound. Connecting Buildr no longer makes a fresh conversation attempt an unbound repository read; coding still requests provisioning through the existing exact-action approval path.
+- Scope repository-context markers to the workspace and preserve them through compaction. Earlier unbound attempts and unrelated conversation summaries cannot suppress instruction loading after provisioning or a new binding.
+- Move model selection, requested permissions, workspace management and usage guidance into header Settings. Keep the transcript central, anchor a mostly-text composer at the bottom, and tuck advanced run actions/evidence away without hiding pending approvals.
+- Submit on Enter, insert a newline on Shift+Enter, protect IME composition and duplicate sends, and retain failed drafts. Keep New session only in the secondary sidebar; combine title and linked-task-ID filtering into one Search.
+
+Verification: the fresh funded-session regression failed before and passed after the fix. Twelve agent tests and 60 backend tests, including real Postgres/Redis coverage, passed. A standalone scripted-provider consumer exercised conversation without compute, provisioning approval, and resumed instruction loading after binding. TypeScript/Vite and the local backend built; the local server was restarted. Chrome against the real local server with an isolated identity exercised saved model settings, keyboard/IME input, missing-key rejection with draft retention, combined search, long-history scrolling, mobile/light/dark layouts and viewer restrictions. No genuine model inference or paid Buildr provisioning was performed.
+
 ### Luna defaults, model dropdowns and provider dashboard
 
 - Default new sessions to OpenAI / `gpt-6-luna` without a credential or model-typing prerequisite. Replace freeform UI model identifiers with provider/model dropdowns from one curated backend catalog.

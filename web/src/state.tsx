@@ -100,9 +100,9 @@ export function useDialogFocus(active: boolean, onClose: () => void, returnId: s
     const panel = ref.current;
     const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const targets = () => Array.from(panel.querySelectorAll<HTMLElement>(focusableSelector)).filter(item => item.getClientRects().length > 0);
-    const focusFirst = () => (targets()[0] || panel).focus();
+    const focusFirst = () => (targets()[0] || panel).focus({preventScroll:true});
     const initial = initialId ? document.getElementById(initialId) : panel.querySelector<HTMLElement>('[aria-current="page"]');
-    if (initial && panel.contains(initial)) initial.focus();
+    if (initial && panel.contains(initial)) initial.focus({preventScroll:true});
     else focusFirst();
     const keydown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
@@ -115,13 +115,13 @@ export function useDialogFocus(active: boolean, onClose: () => void, returnId: s
         const last = items.at(-1);
         if (!first) {
           event.preventDefault();
-          panel.focus();
+          panel.focus({preventScroll:true});
         } else if (event.shiftKey && (document.activeElement === first || document.activeElement === panel || !panel.contains(document.activeElement))) {
           event.preventDefault();
-          last?.focus();
+          last?.focus({preventScroll:true});
         } else if (!event.shiftKey && (document.activeElement === last || document.activeElement === panel || !panel.contains(document.activeElement))) {
           event.preventDefault();
-          first.focus();
+          first.focus({preventScroll:true});
         }
       }
     };
@@ -134,17 +134,17 @@ export function useDialogFocus(active: boolean, onClose: () => void, returnId: s
       document.removeEventListener('keydown', keydown, true);
       document.removeEventListener('focusin', focusin);
       const target = document.getElementById(returnId);
-      if (target?.getClientRects().length) target.focus();
-      else if (previous?.isConnected && previous.getClientRects().length) previous.focus();
+      if (target?.getClientRects().length) target.focus({preventScroll:true});
+      else if (previous?.isConnected && previous.getClientRects().length) previous.focus({preventScroll:true});
     };
   }, [active, returnId, initialId]);
   return ref;
 }
 
 export function useMobileNavigation() {
-  const [mobile, setMobile] = useState(() => window.matchMedia('(max-width: 700px)').matches);
+  const [mobile, setMobile] = useState(() => window.matchMedia('(max-width:700px), (max-width:1000px) and (pointer:coarse)').matches);
   useEffect(() => {
-    const media = window.matchMedia('(max-width: 700px)');
+    const media = window.matchMedia('(max-width:700px), (max-width:1000px) and (pointer:coarse)');
     const update = () => setMobile(media.matches);
     update();
     media.addEventListener('change', update);

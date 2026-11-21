@@ -1,7 +1,7 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
 import type { z } from 'zod';
 import { memberSchema, type ChatMessage } from './models';
-import { useProjectScope } from './state';
+import { useMobileNavigation, useProjectScope } from './state';
 import { serverOrigin } from './transport';
 import './ChatComposer.css';
 
@@ -27,6 +27,7 @@ export function ChatComposer(props: ChatComposerProps) {
 }
 
 function ChannelComposer({ channelId, channelName, members, reply, onCancelReply, onSubmit, onTyping, draftKey }: ChatComposerProps & { draftKey: string }) {
+  const mobile = useMobileNavigation();
   const [body, setBody] = useState(() => drafts.get(draftKey) || '');
   const [caret, setCaret] = useState<number | null>(null);
   const [focused, setFocused] = useState(false);
@@ -58,7 +59,11 @@ function ChannelComposer({ channelId, channelName, members, reply, onCancelReply
     input.style.height = `${input.scrollHeight + 2}px`;
   }, [body]);
   useLayoutEffect(() => {
-    if (pickerOpen) mentionList.current?.children[selectedIndex]?.scrollIntoView({ block: 'nearest' });
+    const list = mentionList.current;
+    const option = list?.children[selectedIndex] as HTMLElement | undefined;
+    if (!pickerOpen || !list || !option) return;
+    if (option.offsetTop < list.scrollTop) list.scrollTop = option.offsetTop;
+    else if (option.offsetTop + option.offsetHeight > list.scrollTop + list.clientHeight) list.scrollTop = option.offsetTop + option.offsetHeight - list.clientHeight;
   }, [pickerOpen, selectedIndex, signature]);
 
 
@@ -126,13 +131,13 @@ function ChannelComposer({ channelId, channelName, members, reply, onCancelReply
         setActiveIndex((selectedIndex + (event.key === 'ArrowDown' ? 1 : -1) + options.length) % options.length);
         return;
       }
-      if (options.length && !event.shiftKey && (event.key === 'Enter' || event.key === 'Tab')) {
+      if (options.length && !event.shiftKey && (event.key === 'Tab' || (event.key === 'Enter' && !mobile))) {
         event.preventDefault();
         chooseMember(options[selectedIndex].name);
         return;
       }
     }
-    if (event.key === 'Enter' && !event.shiftKey) {
+    if (event.key === 'Enter' && !event.shiftKey && !mobile) {
       event.preventDefault();
       submit();
     }
@@ -186,7 +191,7 @@ function ChannelComposer({ channelId, channelName, members, reply, onCancelReply
       </div>}
     </div>
     <div className="chat-composer-footer">
-      <p id={hintId}>Enter to send · Shift+Enter for a new line · @ to mention<br /><span>Team chat does not run the agent.</span></p>
+      <p id={hintId}><span className="chat-desktop-input-hint">Enter to send · Shift+Enter for a new line</span><span className="chat-touch-input-hint">Enter for a new line · Tap Send message to send</span><span> · @ to mention</span><br /><span>Team chat does not run the agent.</span></p>
       <button className="chat-composer-send" type="submit" disabled={!body.trim()}>Send message</button>
     </div>
   </form>;

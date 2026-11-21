@@ -40,8 +40,9 @@
 .chat-message:hover,.chat-message:focus-within { background: var(--chat-tint); }
 .chat-message.chat-continuation { padding-top: .15rem; padding-bottom: .15rem; }
 .chat-avatar { width: 34px; height: 34px; display: flex; align-items: center; justify-content: center; border-radius: 11px; background: var(--accent-bg); color: var(--accent); font-size: .7rem; font-weight: 700; user-select: none; }
-.chat-message-meta { display: flex; align-items: baseline; gap: .65rem; min-height: 1.3rem; margin-bottom: .15rem; }
+.chat-message-meta { display: flex; flex-wrap: wrap; align-items: baseline; gap: .2rem .65rem; min-height: 1.3rem; margin-bottom: .15rem; }
 .chat-message-meta strong { font-size: .86rem; font-weight: 650; overflow-wrap: anywhere; }
+.chat-message > div { min-width: 0; }
 .chat-message time { font-size: .66rem; color: var(--muted); white-space: nowrap; }
 .chat-message-body { font-size: .92rem; line-height: 1.6; margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .chat-message-body a { text-decoration: underline; text-underline-offset: 2px; }
@@ -59,7 +60,7 @@
 .chat-message-status { font-size: .72rem; color: var(--muted); }
 .chat-message-failed { border-left: 2px solid var(--danger); }
 .chat-message-failed .chat-message-status { color: var(--danger); }
-.chat-pending-controls { display: flex; gap: .6rem; align-items: center; margin-top: .4rem; }
+.chat-pending-controls { display: flex; flex-wrap: wrap; gap: .6rem; align-items: center; margin-top: .4rem; overflow-wrap: anywhere; }
 .chat-pending-controls button { font-size: .73rem; padding: .3rem .5rem; }
 .chat-jump { position: absolute; bottom: .75rem; left: 50%; transform: translateX(-50%); border-radius: 30px; box-shadow: var(--shadow); background: var(--panel); white-space: nowrap; font-size: .78rem; z-index: 4; }
 .chat-typing { flex-shrink: 0; min-height: 25px; padding: .25rem 1.75rem; font-size: .72rem; color: var(--muted); }
@@ -70,22 +71,33 @@
 .chat-target { animation: chat-highlight 2s ease-out; }
 @keyframes chat-highlight { from { background: var(--accent-bg); } to { background: transparent; } }
 @media (hover: none), (pointer: coarse) {
-  .chat-message-actions { position: static; margin-top: .2rem; border: 0; background: transparent; opacity: 1; pointer-events: auto; height: 36px; }
-  .chat-message-actions > button,.chat-message-actions .chat-more-toggle { min-height: 36px; min-width: 44px; }
+  .chat-message-actions { position: static; margin-top: .2rem; border: 0; background: transparent; opacity: 1; pointer-events: auto; min-height: 44px; }
+  .chat-message-actions > button,.chat-message-actions .chat-more-toggle,.chat-message-menu button { min-height: 44px; min-width: 44px; }
 }
-@media (max-width: 700px) {
-  .app-shell:has(.chat-workspace) { height: var(--chat-viewport-height, 100dvh); min-height: 0; overflow: hidden; }
-  .chat-workspace { flex-direction: row; }
-  .chat-header { padding: .75rem; gap: .65rem; min-height: 68px; }
-  .chat-heading h1 { font-size: 1rem; }
-  .chat-heading p { font-size: .69rem; }
-  .chat-header button { padding: .55rem; min-height: 40px; }
+@media (max-width: 700px), (max-width: 1000px) and (pointer: coarse) {
+  .chat-workspace { flex-direction: row; min-height: 0; }
+  .chat-main { overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; }
+  .chat-message-menu { top: calc(var(--app-viewport-top, 0px) + max(.5rem, env(safe-area-inset-top))); left: max(.5rem, env(safe-area-inset-left)); right: max(.5rem, env(safe-area-inset-right)); min-width: 0; max-width: none; max-height: calc(var(--app-viewport-height, 100dvh) - max(.5rem, env(safe-area-inset-top)) - max(.5rem, env(safe-area-inset-bottom))); overscroll-behavior: contain; }
+  .chat-transcript-region { flex: 1 0 64px; }
+  .chat-reply-reference { min-height: 44px; align-content: center; }
+  .chat-header { padding: .4rem .65rem; gap: .4rem; min-height: 60px; }
+  .chat-heading h1 { font-size: 1rem; margin-bottom: .1rem; max-height: 2.5em; overflow: hidden; }
+  .chat-heading p { font-size: .69rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .chat-header button { flex-shrink: 0; padding: .5rem; min-height: 44px; }
   .chat-mobile-channels { display: inline-flex; }
   .chat-conversation { padding: .5rem .85rem; }
   .chat-message { grid-template-columns: 28px minmax(0,1fr); gap: .55rem; }
   .chat-avatar { width: 28px; height: 28px; border-radius: 9px; font-size: .62rem; }
-  .chat-message-actions { position: static; margin-top: .2rem; border: 0; background: transparent; opacity: 1; pointer-events: auto; height: 32px; }
-  .chat-message-actions > button,.chat-message-actions .chat-more-toggle { min-height: 32px; min-width: 44px; }
+  .chat-message-actions { position: static; margin-top: .2rem; border: 0; background: transparent; opacity: 1; pointer-events: auto; min-height: 44px; }
+  .chat-message-actions > button,.chat-message-actions .chat-more-toggle,.chat-message-menu button { min-height: 44px; min-width: 44px; }
   .chat-typing { padding-inline: .85rem; }
+  .chat-history-button,.chat-jump,.chat-pending-controls button { min-height: 44px; }
+  .chat-jump { max-width: calc(100% - 1rem); overflow: hidden; text-overflow: ellipsis; }
+  .chat-main > .notice { margin: .35rem .65rem; max-height: 64px; overflow: auto; }
+  .chat-main .modal-backdrop { inset: var(--app-viewport-top, 0px) 0 auto; height: var(--app-viewport-height, 100dvh); padding: max(.5rem, env(safe-area-inset-top)) max(.5rem, env(safe-area-inset-right)) max(.5rem, env(safe-area-inset-bottom)) max(.5rem, env(safe-area-inset-left)); overflow-y: auto; }
+  .chat-main .modal { min-width: 0; width: 100%; max-height: 100%; padding: 1rem; overflow: auto; overscroll-behavior: contain; overflow-wrap: anywhere; }
+  .chat-main .modal :is(input,textarea,select) { font-size: 16px; min-width: 0; max-width: 100%; }
+  .chat-main .modal textarea { min-height: 72px; max-height: calc(var(--app-viewport-height, 100dvh) * .3); }
+  .chat-main .modal button { min-height: 44px; max-width: 100%; white-space: normal; }
 }
 @media (prefers-reduced-motion: reduce) { .chat-target { animation: none; background: var(--accent-bg); } }
