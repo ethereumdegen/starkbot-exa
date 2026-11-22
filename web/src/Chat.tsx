@@ -27,8 +27,11 @@ function mergeMessages(previous:ChatMessage[], incoming:ChatMessage[]) {
 }
 function initials(name:string) { return name.trim().split(/\s+/).slice(0,2).map(part => part[0]).join('').toUpperCase() || '?'; }
 
+const retainedSends = new Map<string, Record<string, Pending[]>>();
+
 export function ChatPage() {
-  const {projectId,base,command,canWrite}=useProjectScope();
+  const {projectId,base,command,canWrite,me}=useProjectScope();
+  const sendScope = JSON.stringify([serverOrigin(),projectId,me.user.id]);
   const {channelId} = useParams();
   const navigate = useProjectNavigate();const location=useLocation();
   const project = useProject();
@@ -39,8 +42,18 @@ export function ChatPage() {
   const [activeChannel,setActiveChannel]=useState<z.infer<typeof channelSnapshot>['channel']>();
   const directory=channels.data?.channels||[];
   const visibleChannels=activeChannel&&activeChannel.id===channelId&&!directory.some(channel=>channel.id===channelId)?[activeChannel,...directory]:directory;
-  // Keep failed and in-flight sends attached to their channel when navigating away.
-  const [pending,setPending] = useState<Record<string,Pending[]>>({});
+  // Memory only, like composer drafts: retained sends survive leaving Chat for Tasks or
+  // Agent Chat, never cross server/account/project, and disappear on reload. The store is
+  // authoritative because a send can still settle after this page unmounts.
+  const [pending,setPending] = useState<Record<string,Pending[]>>(() => retainedSends.get(sendScope) || {});
+  useEffect(() => { setPending(retainedSends.get(sendScope) || {}); }, [sendScope]);
+  const updatePending = useCallback((channel:string, update:(values:Pending[]) => Pending[]) => {
+    const current = retainedSends.get(sendScope) || {};
+    const next = {...current,[channel]:update(current[channel] || [])};
+    if (!next[channel].length) delete next[channel];
+    if (Object.keys(next).length) retainedSends.set(sendScope,next); else retainedSends.delete(sendScope);
+    setPending(next);
+  }, [sendScope]);
   const action = useAction();
   useEffect(() => {
     if (!channelId) navigate({pathname:`/projects/${projectId}/chat/${project.channel_id}`,search:location.search,hash:location.hash}, {replace:true});
@@ -63,7 +76,7 @@ export function ChatPage() {
       }} open={drawer} onClose={() => setDrawer(false)}/>
     {channelId ? <ChatRoom key={channelId} channelId={channelId} members={members.data || []} onChannel={setActiveChannel}
       pending={pending[channelId] || []}
-      setPending={update => setPending(current => ({...current,[channelId]:update(current[channelId] || [])}))}
+      setPending={update => updatePending(channelId,update)}
       paused={drawer || search} channelsOpen={drawer} onChannels={() => setDrawer(true)} onSearch={() => setSearch(true)}
       onRead={() => void channels.refresh().catch(() => {})}
       onAgent={message => action.run(() => newSession(message))}/>

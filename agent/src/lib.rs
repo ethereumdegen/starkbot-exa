@@ -322,17 +322,34 @@ async fn run_loop(
             Ok(pending) => pending,
             Err(error) => return Ok(outcome(RunStatus::Failed, text, Some(error.to_string()))),
         };
+        let bootstrap_tool = settings.depth == 0 && tools.iter().any(|tool| tool.name == "read");
+        // A binding created inside this batch must not let later calls in the same batch
+        // run before the new workspace's AGENTS.md is loaded.
+        let bound_before_batch = if bootstrap_tool && !pending.is_empty() {
+            runtime.workspace_id().await?
+        } else {
+            None
+        };
         if !pending.is_empty() {
             for call in pending {
                 if cancel.is_cancelled() {
                     return Ok(outcome(RunStatus::Cancelled, text, None));
                 }
+                let bound_mid_batch = bootstrap_tool
+                    && bound_before_batch.is_none()
+                    && match runtime.workspace_id().await? {
+                        Some(workspace_id) => !has_repo_context(&messages, workspace_id),
+                        None => false,
+                    };
                 if settings.depth == 0 && matches!(call.name.as_str(), "task" | "todo") {
                     runtime
                         .emit("tool_start", json!({"call":call,"tool_call_id":call.id}))
                         .await?;
                 }
                 let action = match call.name.as_str() {
+                    _ if bound_mid_batch => ToolAction::Completed(ToolResult::error(
+                        "This workspace was bound during the current tool batch; its repository instructions are not loaded yet. Request this call again in the next turn.",
+                    )),
                     "todo" if settings.depth == 0 => ToolAction::Completed(todo(&call, &messages)),
                     "task"
                         if settings.depth == 0

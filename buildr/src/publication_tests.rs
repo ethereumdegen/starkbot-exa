@@ -104,6 +104,36 @@ fn preparation_recovers_exact_commit_and_adopted_binding_accepts_ordinary_edit()
     assert_eq!(edited["ok"],true,"{edited}");
     assert_eq!(std::fs::read_to_string(root.0.join("app.txt")).unwrap(),"continued app");
 }
+#[test]
+fn interrupted_initialization_resumes_but_existing_history_is_never_reinitialized() {
+    let root=Scratch::new();
+    std::fs::write(root.0.join("app.txt"),"approved app").unwrap();
+    let hash=helper(&root.0,"publication_snapshot",json!({}))["data"]["snapshot"].clone();
+    let preparation=Preparation::new(&root.0);
+    let args=preparation.args(&hash);
+    // The journal owns this operation, so metadata left behind by an interrupted
+    // `git init` must be completed rather than treated as authoritative history.
+    std::fs::write(&preparation.journal,serde_json::to_vec(&json!({
+        "identity":{"operation_id":preparation.operation,"branch":"starkbot/session-owned",
+            "expected_snapshot":hash,"commit_message":"Approved initial app"},
+        "timestamp":"1700000000 +0000"})).unwrap()).unwrap();
+    std::fs::create_dir(root.0.join(".git")).unwrap();
+    let resumed=prepare(&root.0,args.clone());
+    assert_eq!(resumed["ok"],true,"{resumed}");
+    assert_eq!(resumed["data"]["branch"],"starkbot/session-owned");
+    assert_eq!(prepare(&root.0,args),resumed,"resume must observe the same prepared commit");
+
+    let other=Scratch::new();
+    std::fs::write(other.0.join("app.txt"),"approved app").unwrap();
+    let hash=helper(&other.0,"publication_snapshot",json!({}))["data"]["snapshot"].clone();
+    let preparation=Preparation::new(&other.0);
+    setup_git(&other.0,&["init","--initial-branch=main"]);
+    setup_git(&other.0,&["add","app.txt"]);
+    setup_git(&other.0,&["commit","-m","existing history"]);
+    let refused=prepare(&other.0,preparation.args(&hash));
+    assert_eq!(refused["code"],"binding_mismatch","{refused}");
+}
+
 
 struct PublicationEvents { state:Mutex<Value>, bound:Mutex<Vec<Value>> }
 #[async_trait]

@@ -240,6 +240,78 @@ async fn invitations_are_email_bound_one_use_and_last_admin_cannot_be_removed() 
 
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL TEST_DATABASE_URL with CREATEDB/CREATEROLE"]
+async fn removed_member_cannot_rejoin_with_an_invitation_issued_before_acceptance() {
+    let f = Fixture::new().await;
+    let target = f.actor(f.project().await, "admin", "admin").await;
+    let mut tokens = vec![];
+    for _ in 0..2 {
+        let (status, invitation) = f
+            .browser(
+                &f.actor,
+                "POST",
+                "/invitations",
+                Some(json!({"email":target.email,"role":"admin"})),
+            )
+            .await;
+        assert!(status.is_success(), "{invitation}");
+        tokens.push(invitation["token"].as_str().unwrap().to_owned());
+    }
+    assert!(
+        f.browser(
+            &target,
+            "POST",
+            "/api/v2/invitations/accept",
+            Some(json!({"token":tokens[0]}))
+        )
+        .await
+        .0
+        .is_success()
+    );
+    let membership: Uuid =
+        sqlx::query_scalar("SELECT id FROM project_memberships WHERE project_id=$1 AND user_id=$2")
+            .bind(f.project_id)
+            .bind(target.user_id)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert!(
+        f.browser(
+            &f.actor,
+            "PATCH",
+            &format!("/members/{membership}"),
+            Some(json!({"remove":true}))
+        )
+        .await
+        .0
+        .is_success()
+    );
+    let (status, replayed) = f
+        .browser(
+            &target,
+            "POST",
+            "/api/v2/invitations/accept",
+            Some(json!({"token":tokens[1]})),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "an invitation issued before acceptance must not survive removal: {replayed}"
+    );
+    let active: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM project_memberships WHERE project_id=$1 AND user_id=$2 AND status='active'",
+    )
+    .bind(f.project_id)
+    .bind(target.user_id)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(active, 0, "removal must remain effective");
+    f.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL TEST_DATABASE_URL with CREATEDB/CREATEROLE"]
 async fn browser_csrf_explicit_bad_bearer_logout_and_key_revocation_are_effective() {
     let f = Fixture::new().await;
     let path = f.path("/keys");

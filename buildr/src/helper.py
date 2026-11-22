@@ -229,7 +229,21 @@ def publication_prepare(root, a):
         if not stat.S_ISDIR(os.stat('.git', follow_symlinks=False).st_mode):
             refuse('binding_mismatch', 'publication requires standalone Git metadata')
         if git('symbolic-ref', '--quiet', '--short', 'HEAD').stdout.strip() != branch:
-            refuse('binding_mismatch', 'prepared branch differs from the owned publication branch')
+            # This journal owns the operation, so an interrupted initialization is finished
+            # here. Only metadata holding no refs and no commits qualifies: real history is
+            # never reset, reinitialized or retargeted.
+            refs = git('for-each-ref', '--count=1', 'refs/')
+            # A nonzero status means Git cannot use this metadata at all, which is exactly
+            # the interrupted-initialization case. A readable repository qualifies only
+            # while it holds no refs and no commits.
+            if refs.returncode == 0 and (refs.stdout.strip() or git('rev-parse', '--verify', '--quiet', 'HEAD').stdout.strip()):
+                refuse('binding_mismatch', 'prepared branch differs from the owned publication branch')
+            if git('init', '--quiet', '--initial-branch=' + branch).returncode:
+                refuse('prepare_blocked', 'Git initialization did not complete; resume this publication')
+            if git('symbolic-ref', 'HEAD', 'refs/heads/' + branch).returncode:
+                refuse('prepare_blocked', 'could not install the owned publication branch; resume this publication')
+            if git('symbolic-ref', '--quiet', '--short', 'HEAD').stdout.strip() != branch:
+                refuse('binding_mismatch', 'prepared branch differs from the owned publication branch')
         snapshot = candidate_snapshot(root)
         if snapshot['snapshot'] != a['expected_snapshot']:
             refuse('prepared_source_changed', 'prepared source changed; restore approved source before resuming')

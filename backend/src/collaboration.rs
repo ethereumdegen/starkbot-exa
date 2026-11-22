@@ -966,6 +966,13 @@ async fn apply(tx: &mut Tx<'_>, p: &Principal, cmd: &Command) -> ApiResult<Value
                         "placement_version",
                         "expected_placement_version",
                     )?;
+                    // Every note belongs to a column; an explicit null is a client error,
+                    // never a silent no-op that reports the unchanged column as success.
+                    if body.get("column_id").is_some_and(Value::is_null) {
+                        return Err(ApiError::bad(
+                            "column_id must be a column UUID; omit it to keep the current column",
+                        ));
+                    }
                     let column =
                         optional_uuid(body, "column_id")?.unwrap_or(uuid(&current, "column_id")?);
                     valid_column(tx, p.project_id, resource, column).await?;

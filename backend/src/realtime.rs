@@ -242,6 +242,18 @@ async fn publisher(state: AppState) {
                 sqlx::query("SELECT realtime_prune(16)").execute(pool),
             )
             .await;
+            // Unauthenticated login/device starts insert a row each attempt; expired ones
+            // are authorization waste, so bounded batches keep them from growing forever.
+            let _ = tokio::time::timeout(
+                DB_TIMEOUT,
+                sqlx::query("DELETE FROM oauth_attempts WHERE state_hash IN(SELECT state_hash FROM oauth_attempts WHERE expires_at<clock_timestamp()-interval '1 hour' ORDER BY expires_at,state_hash LIMIT 1000)").execute(pool),
+            )
+            .await;
+            let _ = tokio::time::timeout(
+                DB_TIMEOUT,
+                sqlx::query("DELETE FROM device_authorizations WHERE id IN(SELECT id FROM device_authorizations WHERE expires_at<clock_timestamp()-interval '1 day' ORDER BY expires_at,id LIMIT 1000)").execute(pool),
+            )
+            .await;
             last_prune = Instant::now();
         }
     }

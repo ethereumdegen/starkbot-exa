@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Authorization, recovery and collaboration correctness fixes
+
+- Consume an email's entire outstanding invitation set when one is accepted, so a token issued before acceptance can no longer restore membership an administrator removed.
+- Fence workspace-bound tool calls that share an assistant batch with `workspace_create`: the new workspace's root `AGENTS.md` now loads before any later call in that batch mutates the checkout, and the fenced calls keep paired, actionable results.
+- Complete an interrupted publication `git init` when the durable journal owns the operation, instead of permanently refusing resume. Repositories holding real refs or commits are still never reinitialized, reset or retargeted.
+- Reject an explicit null `column_id` on `note.move` rather than silently reporting the unchanged column as success; every note always belongs to a column. Remove the phantom "Unassigned" Kanban column and option that could never hold tasks.
+- Send the destination column when deleting a board column, so deleting a column that holds tasks now relocates them as the confirmation promises instead of failing with HTTP 409.
+- Retain failed and in-flight chat sends in memory per server/account/project/channel, so leaving Chat for Tasks or Agent Chat no longer discards a message that never reached the server; retry still delivers exactly one message.
+- Prune expired OAuth attempts and device authorizations in bounded batches alongside realtime retention, so unauthenticated login/device starts cannot grow the database without limit.
+
+Verification: 64 backend tests (real PostgreSQL), 39 Buildr, 12 agent and the remaining crate suites passed; the Redis-only realtime test was skipped because no local Redis was available. New regressions for stale-invitation reuse, column placement/deletion, batched workspace bootstrap and interrupted publication initialization each fail against the previous behavior. A real local server and Chromium exercised invitation replay after removal, Kanban column moves and nonempty column deletion, and retained offline sends across Tasks and Agent Chat navigation with a successful retry. No model inference or paid Buildr compute was used.
+
 ### Mobile interaction polish
 
 - Replace the persistent phone navigation rail with a project header and modal Menu drawer; keep full-width content, domain drawers, focus restoration, desktop collapse preferences and project RBAC.

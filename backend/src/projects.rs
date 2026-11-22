@@ -440,9 +440,18 @@ async fn accept_invite(
         return Err(ApiError::conflict("already a member of this project"));
     }
     sqlx::query("INSERT INTO project_memberships(id,project_id,user_id,role) VALUES($1,$2,$3,$4) ON CONFLICT(project_id,user_id) DO UPDATE SET role=EXCLUDED.role,status='active',version=project_memberships.version+1").bind(Uuid::new_v4()).bind(project).bind(identity.user_id).bind(role).execute(&mut *tx).await?;
+    let invitation_id = invitation.try_get::<Uuid, _>("id")?;
     sqlx::query("UPDATE invitations SET accepted_at=now(),accepted_by=$2 WHERE id=$1")
-        .bind(invitation.try_get::<Uuid, _>("id")?)
+        .bind(invitation_id)
         .bind(identity.user_id)
+        .execute(&mut *tx)
+        .await?;
+    // One acceptance consumes this email's whole outstanding set: a later removal must not
+    // leave an older token able to restore membership the administrator revoked.
+    sqlx::query("UPDATE invitations SET revoked_at=now() WHERE project_id=$1 AND id<>$2 AND lower(email)=lower($3) AND accepted_at IS NULL AND revoked_at IS NULL")
+        .bind(project)
+        .bind(invitation_id)
+        .bind(&email)
         .execute(&mut *tx)
         .await?;
     crate::realtime::emit(

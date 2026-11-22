@@ -302,6 +302,62 @@ async fn chat_authorship_reply_scope_tombstones_and_read_markers_are_durable() {
 
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL TEST_DATABASE_URL with CREATEDB/CREATEROLE"]
+async fn notes_always_keep_a_column_and_deleting_one_relocates_its_tasks() {
+    let f = Fixture::new().await;
+    let created_board = f
+        .command("board.create", f.project_id, json!({"name":"Column rules"}))
+        .await;
+    let board = id(&created_board["board"]["id"]);
+    let columns: Vec<Uuid> = created_board["columns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|column| id(&column["id"]))
+        .collect();
+    let created = f
+        .command("note.create", board, json!({"title":"Task","body":"Task"}))
+        .await;
+    let note = id(&created["note"]["id"]);
+    assert_eq!(id(&created["note"]["column_id"]), columns[0]);
+    // A null column is a client error, never a success that silently keeps the old column.
+    let (status, rejected) = f
+        .command_as(
+            &f.actor,
+            Uuid::new_v4(),
+            "note.move",
+            board,
+            json!({"note_id":note,"expected_placement_version":1,"column_id":Value::Null}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{rejected}");
+    let (placement, column): (i64, Uuid) =
+        sqlx::query_as("SELECT placement_version,column_id FROM notes WHERE id=$1")
+            .bind(note)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!((placement, column), (1, columns[0]));
+    let (status, deleted) = f
+        .command_as(
+            &f.actor,
+            Uuid::new_v4(),
+            "column.delete",
+            board,
+            json!({"column_id":columns[0],"expected_version":1,"move_to_column_id":columns[1]}),
+        )
+        .await;
+    assert!(status.is_success(), "{deleted}");
+    let column: Uuid = sqlx::query_scalar("SELECT column_id FROM notes WHERE id=$1")
+        .bind(note)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(column, columns[1], "deleting a column never discards its tasks");
+    f.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL TEST_DATABASE_URL with CREATEDB/CREATEROLE"]
 async fn board_edit_and_move_cas_races_preserve_independent_versions_and_typed_links() {
     let f = Fixture::new().await;
     let created_board = f
