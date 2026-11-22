@@ -47,6 +47,7 @@ pub enum Permission {
     Write,
     Shell,
     Publish,
+    RepositoryPublish,
     PublicPreview,
 }
 impl Policy {
@@ -67,6 +68,7 @@ impl Policy {
             Permission::Write => self.allow_write,
             Permission::Shell => self.allow_shell,
             Permission::Publish => self.allow_publish,
+            Permission::RepositoryPublish => self.allow_shell && self.allow_write && self.allow_publish,
             Permission::PublicPreview => self.allow_public_preview,
         }
     }
@@ -247,6 +249,8 @@ pub struct Approval {
     #[serde(default)]
     pub resolved_by: Option<Uuid>,
     pub tool_call: ToolCall,
+    #[serde(default)]
+    pub binding: Value,
     pub status: String,
     pub expires_at: DateTime<Utc>,
 }

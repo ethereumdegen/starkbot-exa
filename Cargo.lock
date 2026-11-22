@@ -2453,6 +2453,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "sha2",
  "starkbot-core",
  "thiserror",
  "tokio",

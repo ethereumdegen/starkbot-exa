@@ -8,6 +8,8 @@ use starkbot_core::{Permission, ToolCall, ToolContext, ToolDefinition, ToolResul
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+#[path = "publication.rs"]
+mod publication;
 
 const HELPER: &str = include_str!("helper.py");
 const MAX_CONTENT: usize = 128 * 1024;
@@ -19,6 +21,10 @@ pub trait RemoteEvents: Send + Sync {
     async fn bind_workspace(&self, id: Uuid) -> Result<()>;
     async fn checkpoint(&self, state: Value) -> Result<()>;
     async fn checkpoint_state(&self) -> Result<Option<Value>>;
+    async fn publication_state(&self) -> Result<Option<Value>> { Ok(None) }
+    async fn bind_repository(&self, _publication: &Value) -> Result<()> {
+        bail!("durable repository adoption is not supported by this runtime")
+    }
 }
 
 #[derive(Clone)]
@@ -34,6 +40,18 @@ struct Empty {}
 struct Create {
     name: Option<String>,
 }
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PublishRepository {
+    installation_id: i64,
+    name: String,
+    #[serde(default = "private_visibility")]
+    visibility: String,
+    description: Option<String>,
+    commit_message: String,
+    expected_snapshot: String,
+}
+fn private_visibility() -> String { "private".into() }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Read {
@@ -351,6 +369,27 @@ impl ToolExecutor {
     /// Shell is intentionally broad: code can use the workspace's network and secrets.
     pub fn permission(call: &ToolCall) -> Result<Permission> {
         Ok(match call.name.as_str() {
+            "github_installations" | "publication_snapshot" => {
+                let _: Empty = parse(call)?;
+                Permission::Read
+            }
+            "publish_repository" => {
+                let a: PublishRepository = parse(call)?;
+                if a.installation_id <= 0 || a.name.is_empty() || a.name.len() > 100
+                    || !a.name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                    || matches!(a.name.as_str(), "." | "..")
+                    || !matches!(a.visibility.as_str(), "private" | "public") {
+                    bail!("publication requires an installation, valid repository name and private/public visibility");
+                }
+                bounded(&a.commit_message, 4000, "commit_message")?;
+                if a.commit_message.trim().is_empty() { bail!("commit_message is required"); }
+                if let Some(description) = &a.description { bounded(description, 350, "description")?; }
+                if a.expected_snapshot.len() != 64 || !a.expected_snapshot.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+                    bail!("expected_snapshot must be the exact lowercase SHA256 from publication_snapshot");
+                }
+                Permission::RepositoryPublish
+            }
             "workspace_create" => {
                 let a: Create = parse(call)?;
                 if let Some(n) = a.name {
@@ -575,6 +614,9 @@ impl ToolExecutor {
         sink: &dyn RemoteEvents,
     ) -> Result<ToolResult> {
         let permission = Self::permission(call)?;
+        if call.name == "publish_repository" {
+            return self.publish_repository(call, context, cancel, sink).await;
+        }
         let checkpoint = sink.checkpoint_state().await?;
         if let Some(saved) = checkpoint
             .as_ref()
@@ -614,6 +656,10 @@ impl ToolExecutor {
         }
         if cancel.is_cancelled() {
             return Ok(cancelled(None));
+        }
+        if call.name == "github_installations" {
+            let installations = self.client.request("GET", "/api/v1/github/installations", None).await?;
+            return self.finish(call, context.workspace_id, ToolResult::success(installations), sink).await;
         }
         if call.name == "buildr_limits" {
             let limits = self.client.execution_limits().await?;
@@ -798,7 +844,7 @@ impl ToolExecutor {
                 )))?;
                 cloned
             }
-            "read" | "glob" | "grep" | "write" | "edit" => {
+            "read" | "glob" | "grep" | "write" | "edit" | "publication_snapshot" => {
                 let dir = self.repo_dir(id, context).await?;
                 let cmd = helper_command(&dir, &call.name, &call.arguments)?;
                 if mutating {
@@ -821,7 +867,7 @@ impl ToolExecutor {
                     )
                     .into());
                 }
-                let result: Value = match serde_json::from_str(output.trim()) {
+                let result = match parse_helper_output(output) {
                     Ok(value) => value,
                     Err(_) if response["exit_code"] != 0 => return self.finish(call, Some(id), ToolResult::error(format!("remote Python helper failed; system /usr/bin/python3 is required: {}", output.chars().take(1000).collect::<String>())), sink).await,
                     Err(_) => return Err(IndeterminateError("workspace helper output was invalid after execution".into()).into()),
@@ -1150,6 +1196,17 @@ impl ToolExecutor {
     }
 }
 
+/// Buildr exec combines terminal streams; require exactly one framed result.
+pub(crate) fn parse_helper_output(output: &str) -> Result<Value> {
+    let mut results = output.lines()
+        .filter_map(|line| line.strip_prefix("__STARKBOT_HELPER_RESULT__"));
+    let result = results.next().context("workspace helper result frame missing")?;
+    if results.next().is_some() {
+        bail!("workspace helper returned multiple result frames");
+    }
+    serde_json::from_str(result).context("invalid workspace helper result frame")
+}
+
 pub(crate) fn helper_command(dir: &str, operation: &str, args: &Value) -> Result<String> {
     path(dir, false)?;
     if dir.contains('/') {
@@ -1235,6 +1292,19 @@ impl ToolExecutor {
         let hash = json!({"type":"string","description":"Full lowercase SHA256 returned by read; 'missing' only when creating a new file."});
         let path = json!({"type":"string","description":"Checkout-relative path; no absolute paths, parent traversal, symlinks, or .git."});
         vec![
+            definition("github_installations",
+                "Discover connected GitHub installation destinations and grants. Read-only; no workspace required. Choose the user's exact installation; repository_creation:write must be granted and accepted, not assumed.",
+                json!({}), &[]),
+            definition("publication_snapshot",
+                "Inspect an empty project's exact candidate publication manifest (filenames, modes, SHA256 and snapshot digest) using Git ignore rules, without initializing Git. Review .gitignore first. Refresh after any source change; never fabricate the returned digest.",
+                json!({}), &[]),
+            definition("publish_repository",
+                "Publish the approved empty project in place to a NEW GitHub repository. Always requires exact-action approval covering shell + write + publication; provisioning is not consent. Uses this session's workspace/app and owned starkbot/<session-id> branch. Default private; public must be explicitly requested. Prepares one durable commit, uses stable idempotency, verifies upstream SHA, then updates only this session. For partial/blocked outcomes fix the reported dependency and repeat EXACT arguments to resume. Only authoritative status=failed, phase=preflight, repository_id=null permits a newly approved destination while preserving expected_snapshot and commit_message. Unknown creation never qualifies. Never clone/init/push manually.",
+                json!({"installation_id":{"type":"integer","minimum":1},"name":string,
+                    "visibility":{"type":"string","enum":["private","public"],"default":"private"},
+                    "description":string,"commit_message":string,
+                    "expected_snapshot":{"type":"string","description":"Exact snapshot SHA256 from publication_snapshot, bound into approval."}}),
+                &["installation_id","name","commit_message","expected_snapshot"]),
             definition(
                 "buildr_limits",
                 "Read authenticated Buildr execution limits and protocol/resource-selection capabilities before provisioning or long builds. Does not provision or wake a workspace; no billing identifiers are exposed.",

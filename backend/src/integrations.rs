@@ -727,9 +727,25 @@ async fn resolve_session_state(
     if !((source == "empty" && repo.is_none() && session.repo.is_empty())
         || (source == "repo" && repo.as_deref() == Some(session.repo.as_str())))
     {
-        return Err(ApiError::conflict(
-            "session repository does not match its explicit project binding",
-        ));
+        // Verified publication changes this session's source, never the project's
+        // defaults. Its durable receipt remains authority after workspace release
+        // and reprovisioning, but cannot authorize another session/repo/branch.
+        let published = source == "empty"
+            && repo.is_none()
+            && sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM session_publications WHERE project_id=$1 AND session_id=$2 AND state->>'stage'='succeeded' AND state#>>'{publication,repo_full_name}'=$3 AND state#>>'{publication,branch}'=$4 AND $4=('starkbot/' || session_id::text))",
+            )
+            .bind(project_id)
+            .bind(session.id)
+            .bind(&session.repo)
+            .bind(session.branch.as_deref())
+            .fetch_one(&mut *tx)
+            .await?;
+        if !published {
+            return Err(ApiError::conflict(
+                "session repository does not match its explicit project binding",
+            ));
+        }
     }
     let (buildr, provider) = if let Some(run_id) = run_id {
         let run = sqlx::query("SELECT integration_id,integration_version,provider_integration_id,provider_integration_version FROM runs WHERE project_id=$1 AND session_id=$2 AND id=$3")

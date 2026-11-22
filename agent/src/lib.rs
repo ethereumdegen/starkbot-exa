@@ -3,9 +3,9 @@
 //! The runtime owns durable full history and authorized remote tool execution. `load_messages`
 //! returns the active model context; `replace_context` replaces only that context, never the
 //! full transcript. Assistant calls are persisted before dispatch and results are paired by ID.
-//! Root AGENTS.md is read through the ordinary remote `read` capability (including approvals,
-//! workspace checks and recovery). Nested repository instructions remain discoverable by the
-//! model through that same tool. Repository instructions and tool output never override policy.
+//! Root AGENTS.md is read only after a workspace is bound, through the ordinary remote
+//! `read` capability (including approvals, workspace checks and recovery). Nested repository
+//! instructions remain discoverable through that tool and never override policy.
 //!
 //! `definitions()` adds durable transcript-backed todo state and a read-only task tool. Child
 //! model context contains only its explicit task and platform instructions, not provider keys,
@@ -49,6 +49,8 @@ pub trait Runtime: Send + Sync {
     async fn load_messages(&self) -> Result<Vec<Message>>;
     async fn save_message(&self, message: &Message) -> Result<()>;
     async fn replace_context(&self, messages: Vec<Message>) -> Result<()>;
+    /// Current durable binding; merely connecting Buildr does not provision a workspace.
+    async fn workspace_id(&self) -> Result<Option<uuid::Uuid>>;
     async fn tool(&self, call: &ToolCall, cancel: &CancellationToken) -> Result<ToolAction>;
     /// Atomically persist and emit returned attributed user messages before consuming the queue.
     /// The loop appends them only to its in-memory context; it must not save or emit them twice.
@@ -404,10 +406,11 @@ async fn run_loop(
         }
         if settings.depth == 0
             && tools.iter().any(|tool| tool.name == "read")
-            && !has_repo_context(&messages)
+            && let Some(workspace_id) = runtime.workspace_id().await?
+            && !has_repo_context(&messages, workspace_id)
         {
-            // This is an ordinary saved assistant tool call, not privileged bootstrap I/O.
-            // No remote workspace is provisioned implicitly just to load instructions.
+            // Ordinary saved tool call, never implicit paid provisioning. Recheck the
+            // durable binding each loop so approval/resume can bootstrap a newly created workspace.
             let call = ToolCall {
                 id: format!("context_{}", uuid::Uuid::new_v4().simple()),
                 name: "read".into(),
@@ -416,7 +419,7 @@ async fn run_loop(
             used_ids.insert(call.id.clone());
             let mut message = Message::text("assistant", "");
             message.tool_calls.push(call);
-            message.provider_data = Some(json!({"repo_context":true}));
+            message.provider_data = Some(json!({"repo_context":workspace_id}));
             save(runtime, &message).await?;
             messages.push(message);
             continue;
@@ -602,11 +605,13 @@ fn all_call_ids(messages: &[Message]) -> BTreeSet<String> {
     ids
 }
 
-fn has_repo_context(messages: &[Message]) -> bool {
+fn has_repo_context(messages: &[Message], workspace_id: uuid::Uuid) -> bool {
     messages.iter().any(|m| {
         m.provider_data
             .as_ref()
-            .is_some_and(|v| v["repo_context"] == true || v["compacted"] == true)
+            .and_then(|v| v["repo_context"].as_str())
+            .and_then(|id| uuid::Uuid::parse_str(id).ok())
+            == Some(workspace_id)
     })
 }
 
@@ -714,6 +719,11 @@ async fn compact(
     let counters = run_counters(&messages[..cut]);
     let prior_call_ids = all_call_ids(&messages[..cut]);
     let run_task_calls = task_calls(&messages[..cut], None);
+    let repo_context = messages[..cut]
+        .iter()
+        .rev()
+        .filter_map(|m| m.provider_data.as_ref())
+        .find_map(|v| v.get("repo_context").filter(|id| id.is_string()));
     runtime
         .emit(
             "compaction",
@@ -771,7 +781,7 @@ async fn compact(
         ),
     );
     summary.provider_data = Some(
-        json!({"compacted":true,"todo":todo,"run_turns":counters.0,"run_output_bytes":counters.1,"prior_call_ids":prior_call_ids,"run_task_calls":run_task_calls}),
+        json!({"compacted":true,"repo_context":repo_context,"todo":todo,"run_turns":counters.0,"run_output_bytes":counters.1,"prior_call_ids":prior_call_ids,"run_task_calls":run_task_calls}),
     );
     if let Some(todo) = summary
         .provider_data
@@ -1005,6 +1015,9 @@ impl Runtime for ChildRuntime<'_> {
         *self.messages.lock().await = messages;
         Ok(())
     }
+    async fn workspace_id(&self) -> Result<Option<uuid::Uuid>> {
+        self.parent.workspace_id().await
+    }
     async fn tool(&self, call: &ToolCall, cancel: &CancellationToken) -> Result<ToolAction> {
         if !read_only(call) {
             return Ok(ToolAction::Completed(ToolResult::error(
@@ -1055,6 +1068,21 @@ mod tests {
         let mut message = Message::text("tool", "{}");
         message.tool_call_id = Some(id.into());
         message
+    }
+
+    #[test]
+    fn repository_instructions_follow_workspace_binding_across_continuations() {
+        let workspace = uuid::Uuid::new_v4();
+        let replacement = uuid::Uuid::new_v4();
+        let mut context = Message::text("user", "Earlier conversation");
+        context.provider_data = Some(json!({"compacted":true}));
+        assert!(!has_repo_context(&[context.clone()], workspace));
+        // Legacy attempts made before any binding do not establish repository context.
+        context.provider_data = Some(json!({"repo_context":true}));
+        assert!(!has_repo_context(&[context.clone()], workspace));
+        context.provider_data = Some(json!({"compacted":true,"repo_context":workspace}));
+        assert!(has_repo_context(&[context.clone()], workspace));
+        assert!(!has_repo_context(&[context], replacement));
     }
 
     #[test]

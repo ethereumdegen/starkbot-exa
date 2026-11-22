@@ -37,6 +37,96 @@ async fn runtime(f: &Fixture, session: Uuid) -> (RunRuntime, Uuid) {
 
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL TEST_DATABASE_URL with CREATEDB/CREATEROLE"]
+async fn fresh_funded_sessions_chat_without_reads_and_request_provisioning_approval() {
+    let f = Fixture::new().await;
+    for coding in [false, true] {
+        let session = f.session().await;
+        let (runtime, run) = runtime(&f, session).await;
+        runtime
+            .save_message(&Message::text(
+                "user",
+                if coding { "Create an app" } else { "Hello" },
+            ))
+            .await
+            .unwrap();
+        let output = if coding {
+            json!([{"type":"function_call","call_id":"create_app","name":"workspace_create","arguments":"{\"name\":\"App\"}"}])
+        } else {
+            json!([{"type":"message","id":"greeting","role":"assistant","content":[{"type":"output_text","text":"Hello! How can I help?"}]}])
+        };
+        let completion = json!({"type":"response.completed","response":{"status":"completed","output":output,"usage":{"input_tokens":1,"output_tokens":1}}});
+        let provider = axum::Router::new().route(
+            "/responses",
+            axum::routing::post(move || {
+                let completion = completion.clone();
+                async move {
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                        format!("data: {completion}\n\n"),
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, provider).await.unwrap() });
+        let mut provider = runtime.state.config.provider("openai", "test-model").unwrap();
+        provider.base_url = origin;
+        let outcome = starkbot_agent::run(
+            &starkbot_agent::AgentConfig {
+                provider,
+                instructions: "Answer the user or request workspace_create for coding.".into(),
+                max_turns: 4,
+                context_bytes: 262_144,
+            },
+            &runtime,
+            &crate::scheduler::tools_for_run(true),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        server.abort();
+        let _ = server.await;
+        let reads: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM tool_invocations WHERE run_id=$1 AND call->>'name'='read'",
+        )
+        .bind(run)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        assert_eq!(reads, 0, "unbound sessions must not bootstrap repository reads");
+        if coding {
+            assert_eq!(outcome.status, starkbot_core::RunStatus::AwaitingInput);
+            let approval: Value = sqlx::query_scalar(
+                "SELECT tool_call FROM approvals WHERE run_id=$1 AND status='pending'",
+            )
+            .bind(run)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+            assert_eq!(approval["name"], "workspace_create");
+            let workspace: Option<Uuid> =
+                sqlx::query_scalar("SELECT workspace_id FROM sessions WHERE id=$1")
+                    .bind(session)
+                    .fetch_one(&f.pool)
+                    .await
+                    .unwrap();
+            assert_eq!(workspace, None, "approval must precede provisioning");
+        } else {
+            assert_eq!(outcome.status, starkbot_core::RunStatus::Succeeded);
+        }
+        sqlx::query("UPDATE runs SET status=$2 WHERE id=$1")
+            .bind(run)
+            .bind(if coding { "awaiting_input" } else { "succeeded" })
+            .execute(&f.pool)
+            .await
+            .unwrap();
+    }
+    f.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL TEST_DATABASE_URL with CREATEDB/CREATEROLE"]
 async fn member_turn_admission_does_not_deadlock_project_admin_revocation() {
     let f = Fixture::new().await;
     let member = f.actor(f.project_id, "member", "control").await;

@@ -709,6 +709,7 @@ pub async fn approvals(
             run_id: id,
             resolved_by: row.try_get("resolved_by")?,
             tool_call: safe_call,
+            binding: store::sanitize(&row.try_get::<Value,_>("binding")?, &state.config),
             status: if status == "pending" && expires_at < chrono::Utc::now() {
                 "expired".into()
             } else {
@@ -976,6 +977,11 @@ pub async fn release_workspace(
         return Err(ApiError::conflict(
             "workspace cannot be released while any run is queued, running, or awaiting input",
         ));
+    }
+    let publishing: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM session_publications WHERE session_id=$1 AND state->>'stage'<>'succeeded')")
+        .bind(id).fetch_one(&mut *tx).await?;
+    if publishing {
+        return Err(ApiError::conflict("workspace is retained by a durable publication; resume/reconcile that publication before release"));
     }
     if store::has_unresolved(&mut *tx, id, None, None)
         .await

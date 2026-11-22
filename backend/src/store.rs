@@ -573,6 +573,8 @@ pub async fn approval_binding(
     Ok(
         json!({"project_id":row.try_get::<Uuid,_>("project_id")?,"session_id":context.session_id,
         "repo":context.repo,"workspace_id":context.workspace_id,"branch":context.branch,
+        "source_dir":if context.repo.is_empty() {Some("app")} else {None},
+        "owned_publication_branch":format!("starkbot/{}",context.session_id),
         "user_id":row.try_get::<Option<Uuid>,_>("user_id")?,"membership_id":row.try_get::<Option<Uuid>,_>("membership_id")?,
         "membership_version":row.try_get::<Option<i64>,_>("membership_version")?,"credential_id":row.try_get::<Option<Uuid>,_>("credential_id")?,
         "credential_kind":row.try_get::<Option<String>,_>("credential_kind")?,"integration_id":row.try_get::<Option<Uuid>,_>("integration_id")?,
@@ -634,7 +636,13 @@ pub async fn repair_terminal_tools(
         let checkpoint: Option<Value> = origin.try_get("checkpoint")?;
         let saved:Option<Value>=origin.try_get::<Option<Value>,_>("result")?
             .or_else(||checkpoint.as_ref().filter(|v|v["phase"]=="completed").and_then(|v|v.get("result")).filter(|v|v.is_object()).cloned())
-            .or_else(||checkpoint.as_ref().filter(|v|v["phase"]=="created").map(|v|json!({"content":{"workspace_id":v["workspace_id"],"workspace":v["workspace"],"binding_status":"not_bound_on_interruption","message":"The remote workspace was created and retained; ownership/repository binding was not completed. Inspect or bind this exact resource explicitly; it was not deleted or reprovisioned."},"is_error":true,"remote_job_id":null,"disposition":null})));
+            .or_else(||checkpoint.as_ref().filter(|v|v["phase"]=="created").map(|v|json!({"content":{"workspace_id":v["workspace_id"],"workspace":v["workspace"],"binding_status":"not_bound_on_interruption","message":"The remote workspace was created and retained; ownership/repository binding was not completed. Inspect or bind this exact resource explicitly; it was not deleted or reprovisioned."},"is_error":true,"remote_job_id":null,"disposition":null})))
+            .or_else(||checkpoint.as_ref().filter(|v|v["phase"]=="publication").map(|v|json!({
+                "content":{"operation_id":v["operation_id"],"publication":v["publication"],"arguments":v["arguments"],
+                    "message":"The run ended during a durable publication transition. No source identity or remote success is assumed. Start a new turn and approve publish_repository with these exact original arguments to observe/reconcile the same operation. Ordinary source effects stay fenced."},
+                "is_error":true,"remote_job_id":null,"disposition":"blocked_dependency"})))
+            .or_else(||(checkpoint.is_none() && origin.try_get::<Option<String>,_>("permission").ok().flatten().as_deref()==Some("repositorypublish"))
+                .then(||json!({"content":{"message":"Publication stopped before its required durable preparation checkpoint; no preparation or admission was dispatched."},"is_error":true,"remote_job_id":null,"disposition":"cancelled_before_dispatch"})));
         let known = saved.is_some();
         let result = if known {
             serde_json::from_value(saved.unwrap_or(Value::Null))?

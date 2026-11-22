@@ -912,7 +912,7 @@ pub fn unsafe_call(call: &ToolCall, readonly: bool) -> bool {
     }
     matches!(
         permission,
-        Permission::Provision | Permission::Publish | Permission::PublicPreview
+        Permission::Provision | Permission::Publish | Permission::RepositoryPublish | Permission::PublicPreview
     ) || matches!(
         call.name.as_str(),
         "workspace_clone" | "serve" | "serve_stop" | "render" | "fetch"

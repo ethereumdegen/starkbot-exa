@@ -1,5 +1,5 @@
 # Executed only inside the bound Buildr project. Input is base64 JSON, never shell text.
-import base64, fcntl, fnmatch, hashlib, json, os, stat, subprocess, sys, time
+import base64, fcntl, fnmatch, hashlib, json, os, stat, subprocess, sys, tempfile, time
 from urllib.parse import urlsplit
 
 MAX_FILE = 8 * 1024 * 1024
@@ -103,7 +103,7 @@ def walk(root, start, scan):
     finally:
         os.close(startfd)
 
-def git(*args):
+def git(*args, input=None):
     # Hooks, fsmonitor, pagers, and repository Python modules must never execute
     # while verifying a binding or servicing a read-only task.
     env = {'PATH': '/usr/bin:/bin', 'GIT_CONFIG_NOSYSTEM': '1',
@@ -111,7 +111,8 @@ def git(*args):
            'GIT_TERMINAL_PROMPT': '0'}
     return subprocess.run(['/usr/bin/git', '--no-optional-locks', '--no-pager',
                            '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null',
-                           *args], env=env, capture_output=True, text=True, timeout=10)
+                           *args], env=env, input=input, capture_output=True,
+                          text=not isinstance(input, bytes), timeout=10)
 
 def remote_repo(remote):
     if remote.startswith('git@github.com:'):
@@ -163,6 +164,113 @@ def verify(root, a):
         refuse('binding_mismatch', 'actual git branch does not match the session branch')
     return {'root': os.getcwd(), 'repo': repo, 'branch': actual}
 
+def candidate_snapshot(root):
+    # A temporary Git directory supplies real hierarchical ignore semantics without
+    # initializing or inventing a checkout in the candidate source directory.
+    with tempfile.TemporaryDirectory(prefix='starkbot-snapshot-') as temporary:
+        initialized = git('init', '--bare', '--quiet', temporary)
+        if initialized.returncode:
+            refuse('snapshot_failed', 'Git could not inspect candidate ignore rules')
+        listing = git('--git-dir=' + temporary, '--work-tree=.',
+                      'ls-files', '--others', '--exclude-standard', '-z')
+        if listing.returncode:
+            refuse('snapshot_failed', 'Git could not enumerate candidate source')
+        names = sorted(set(listing.stdout.rstrip('\0').split('\0')) - {''})
+    files = []
+    for name in names:
+        if name == '.git' or name.startswith('.git/'):
+            continue
+        # No omitted files, symlink traversal, nested checkout or truncated manifest.
+        components(name)
+        if any(part == '.git' for part in name.split('/')):
+            refuse('nested_checkout', 'candidate contains nested Git metadata')
+        data, info = read_at(root, name)
+        files.append({'path': name, 'sha256': hashlib.sha256(data).hexdigest(),
+                      'mode': '100755' if info.st_mode & stat.S_IXUSR else '100644'})
+        if len(files) > 1000:
+            refuse('snapshot_too_large', 'publication snapshot exceeds 1000 files; review ignore rules')
+    if not files:
+        refuse('empty_source', 'publication requires at least one nonignored source file')
+    encoded = json.dumps(files, sort_keys=True, separators=(',', ':')).encode()
+    return {'snapshot': hashlib.sha256(encoded).hexdigest(), 'files': files}
+
+def publication_prepare(root, a):
+    operation = a['operation_id']
+    if len(operation) != 36 or any(c not in '0123456789abcdef-' for c in operation):
+        refuse('invalid_operation', 'publication operation must be a UUID')
+    branch = a['branch']
+    if git('check-ref-format', '--branch', branch).returncode:
+        refuse('invalid_branch', 'invalid owned publication branch')
+    # Durable journal outside source, so it never becomes an approved source file.
+    journal = os.path.join(os.path.dirname(os.path.realpath('.')), '.starkbot-publication-' + operation)
+    fd = os.open(journal, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid():
+            refuse('unsafe_journal', 'publication journal is not a private regular file')
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        raw = os.read(fd, MAX_FILE)
+        state = json.loads(raw) if raw else None
+        identity = {k: a[k] for k in ('operation_id', 'branch', 'expected_snapshot', 'commit_message')}
+        if state and state['identity'] != identity:
+            refuse('publication_conflict', 'prepared publication does not match approved action')
+        if not state:
+            verify(root, {'repo': ''})
+            if candidate_snapshot(root)['snapshot'] != a['expected_snapshot']:
+                refuse('stale_snapshot', 'source changed; inspect a new snapshot and obtain new approval')
+            state = {'identity': identity, 'timestamp': str(int(time.time())) + ' +0000'}
+            encoded = json.dumps(state).encode()
+            os.write(fd, encoded)
+            os.fsync(fd)
+        if not os.path.lexists('.git'):
+            initialized = git('init', '--quiet', '--initial-branch=' + branch)
+            if initialized.returncode:
+                refuse('prepare_blocked', 'Git initialization did not complete; resume this publication')
+        if not stat.S_ISDIR(os.stat('.git', follow_symlinks=False).st_mode):
+            refuse('binding_mismatch', 'publication requires standalone Git metadata')
+        if git('symbolic-ref', '--quiet', '--short', 'HEAD').stdout.strip() != branch:
+            refuse('binding_mismatch', 'prepared branch differs from the owned publication branch')
+        snapshot = candidate_snapshot(root)
+        if snapshot['snapshot'] != a['expected_snapshot']:
+            refuse('prepared_source_changed', 'prepared source changed; restore approved source before resuming')
+        # A deterministic commit object makes an interrupted write recoverable:
+        # never stage through filters/hooks or make a second timestamped commit.
+        if git('read-tree', '--empty').returncode:
+            refuse('prepare_blocked', 'could not initialize the controlled publication index')
+        for file in snapshot['files']:
+            data, info = read_at(root, file['path'])
+            mode = '100755' if info.st_mode & stat.S_IXUSR else '100644'
+            if hashlib.sha256(data).hexdigest() != file['sha256'] or mode != file['mode']:
+                refuse('prepared_source_changed', 'source changed while preparing the approved commit')
+            blob = git('hash-object', '-w', '--stdin', input=data)
+            if blob.returncode or git('update-index', '--add', '--cacheinfo',
+                                      file['mode'], blob.stdout.decode().strip(), file['path']).returncode:
+                refuse('prepare_blocked', 'could not stage the approved source')
+        tree = git('write-tree')
+        if tree.returncode:
+            refuse('prepare_blocked', 'could not write approved source tree')
+        env = {'PATH': '/usr/bin:/bin', 'GIT_CONFIG_NOSYSTEM': '1',
+               'GIT_CONFIG_GLOBAL': '/dev/null', 'GIT_AUTHOR_NAME': 'Starkbot',
+               'GIT_AUTHOR_EMAIL': 'starkbot@users.noreply.github.com',
+               'GIT_COMMITTER_NAME': 'Starkbot',
+               'GIT_COMMITTER_EMAIL': 'starkbot@users.noreply.github.com',
+               'GIT_AUTHOR_DATE': state['timestamp'], 'GIT_COMMITTER_DATE': state['timestamp']}
+        commit = subprocess.run(['/usr/bin/git', '-c', 'core.hooksPath=/dev/null',
+                                 'commit-tree', tree.stdout.strip()],
+                                input=a['commit_message'] + '\n', text=True, capture_output=True,
+                                env=env, timeout=10)
+        if commit.returncode:
+            refuse('prepare_blocked', 'could not construct the approved commit')
+        sha = commit.stdout.strip()
+        head = git('rev-parse', '--verify', 'HEAD')
+        if head.returncode == 0 and head.stdout.strip() != sha:
+            refuse('binding_mismatch', 'existing history differs; publication never resets history')
+        if head.returncode and git('update-ref', 'refs/heads/' + branch, sha, '0' * 40).returncode:
+            refuse('prepare_blocked', 'could not install the prepared commit; resume to inspect it')
+        return {'expected_head': sha, 'branch': branch, 'snapshot': a['expected_snapshot']}
+    finally:
+        os.close(fd)
+
 def run(q):
     expected = q['root']
     if os.getcwd() != expected or not expected.startswith('/workspace/') or len(expected.split('/')) != 3:
@@ -170,6 +278,11 @@ def run(q):
     root = os.open('.', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     a, op = q['args'], q['op']
     try:
+        if op == 'publication_snapshot':
+            verify(root, {'repo': ''})
+            return candidate_snapshot(root)
+        if op == 'publication_prepare':
+            return publication_prepare(root, a)
         if op in ('verify', 'bind_branch'):
             result = verify(root, a if op == 'verify' else {'repo': a['repo']})
             if op == 'bind_branch':
@@ -333,7 +446,7 @@ def main():
     output = json.dumps(result, ensure_ascii=True)
     if len(output) > 64000:
         output = json.dumps({'ok': False, 'code': 'output_limit', 'error': 'result exceeded 64 KB; narrow the request'})
-    print(output)
+    print('\n__STARKBOT_HELPER_RESULT__' + output)
 
 if __name__ == '__main__':
     main()

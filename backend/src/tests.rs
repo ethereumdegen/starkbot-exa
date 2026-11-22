@@ -13,6 +13,8 @@ mod project_schema_tests;
 mod realtime_tests;
 #[path = "test_support.rs"]
 mod test_support;
+#[path = "publication_tests.rs"]
+mod publication_tests;
 use crate::store::{self, Fence};
 use axum::{
     Router,
@@ -737,7 +739,7 @@ async fn reconciliation_case(no_start: bool) {
         .route("/api/v1/whoami",get(move||async move{Json(json!({"sub":remote_owner}))}))
         .route(&format!("/api/v1/workspaces/{workspace}"),get(move||async move{Json(json!({"id":workspace,"user_id":remote_owner,"status":"ready","repo_full_name":"test/app"}))}))
         .route(&format!("/api/v1/workspaces/{workspace}/repos"),get(||async{Json(json!([{"repo_full_name":"test/app","dir":"repo"}]))}))
-        .route(&format!("/api/v1/workspaces/{workspace}/exec"),axum::routing::post(||async{Json(json!({"exit_code":0,"output":json!({"ok":true,"data":{"root":"/workspace/repo","repo":"test/app","branch":"starkbot/fixture"}}).to_string()}))}))
+        .route(&format!("/api/v1/workspaces/{workspace}/exec"),axum::routing::post(||async{Json(json!({"exit_code":0,"output":format!("\n__STARKBOT_HELPER_RESULT__{}\n",json!({"ok":true,"data":{"root":"/workspace/repo","repo":"test/app","branch":"starkbot/fixture"}}))}))}))
         .route(&format!("/api/v1/workspaces/{workspace}/runs/{job}"),get(move||{let observed=observed.clone();async move{let code=observed.load(Ordering::SeqCst);Json(json!({"id":job,"workspace_id":workspace,"status":if code==0{"succeeded"}else{"failed"},"exit_code":if code==256{None}else{Some(code)},"disposition":if code==0{"process_exited"}else if code==256{"not_started"}else{"indeterminate"},"tracking_state":if code==0||code==256{"complete"}else{"stopped"},"stdout":"independent observed output"}))}}));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();

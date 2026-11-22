@@ -1,3 +1,5 @@
+#[path = "publication_tests.rs"]
+mod publication_tests;
 use super::*;
 use async_trait::async_trait;
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -533,9 +535,9 @@ async fn cloning_an_existing_repo_preserves_uncommitted_files_and_never_posts_cl
         let workspace =
             json!({"id":id,"user_id":owner,"status":"ready","repo_full_name":"owner/repo"});
         let repos = json!([{"workspace_id":id,"dir":"app","repo_full_name":"OWNER/REPO"}]);
-        let inspected = json!({"exit_code":0,"output":json!({
+        let inspected = json!({"exit_code":0,"output":format!("\n__STARKBOT_HELPER_RESULT__{}\n",json!({
             "ok":true,"data":{"root":"/workspace/app","repo":"owner/repo","branch":"main"}
-        }).to_string()});
+        }))});
         for (path, response) in [
             ("/api/v1/whoami".to_owned(), json!({"sub":owner})),
             (format!("/api/v1/workspaces/{id}"), workspace.clone()),
@@ -1141,4 +1143,61 @@ fn reservations_require_matching_intent_including_explicit_empty_project() {
         )
         .is_err()
     );
+}
+
+#[tokio::test]
+async fn workspace_verification_accepts_helper_results_with_login_shell_noise() {
+    let root = Scratch::new();
+    let loader = format!(
+        "import base64\nns={{'__name__':'helper_test'}}\nexec(base64.b64decode('{}'),ns)\nns['os'].getcwd=lambda:'/workspace/app'\nns['main']()",
+        STANDARD.encode(include_str!("helper.py"))
+    );
+    let args = STANDARD.encode(serde_json::to_vec(&json!({
+        "root":"/workspace/app","op":"verify","args":{"repo":"","branch":null}
+    })).unwrap());
+    let command = crate::tools::python_command(&loader, &args);
+    let output = std::process::Command::new("/bin/sh")
+        .args(["-c", &format!("{{ printf '%s\\n' 'login diagnostic' >&2; {command}; }} 2>&1")])
+        .current_dir(&root.0).output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let inspected = json!({"exit_code":0,"output":String::from_utf8(output.stdout).unwrap()});
+    let workspace = Uuid::new_v4();
+    let owner = Uuid::new_v4();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        for (path, body) in [
+            ("/api/v1/whoami".to_owned(), json!({"sub":owner})),
+            (format!("/api/v1/workspaces/{workspace}"), json!({
+                "id":workspace,"user_id":owner,"status":"ready","repo_full_name":null
+            })),
+            (format!("/api/v1/workspaces/{workspace}/repos"), json!([])),
+            (format!("/api/v1/workspaces/{workspace}/exec"), inspected),
+        ] {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let request = read_http_request(&mut socket).await;
+            assert!(request.lines().next().unwrap().contains(&path));
+            let body = body.to_string();
+            socket.write_all(format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ).as_bytes()).await.unwrap();
+        }
+    });
+    let client = BuildrClient::new(&format!("http://{address}"), "test-key").unwrap();
+    let verified = client.verify_workspace(workspace, "").await.unwrap();
+    assert_eq!(verified["id"], json!(workspace));
+    assert!(!root.0.join(".git").exists());
+    server.await.unwrap();
+}
+
+#[test]
+fn helper_results_require_one_unambiguous_frame() {
+    for output in [
+        r#"{"ok":true,"data":{}}"#,
+        "__STARKBOT_HELPER_RESULT__{\"ok\":true}\n__STARKBOT_HELPER_RESULT__{\"ok\":false}\n",
+        "__STARKBOT_HELPER_RESULT__not-json\n",
+    ] {
+        assert!(crate::tools::parse_helper_output(output).is_err());
+    }
 }

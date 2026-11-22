@@ -71,20 +71,16 @@ impl RunRuntime {
         tx.commit().await?;
         Ok(())
     }
-    async fn binding(&self) -> Result<ToolContext> {
+    pub(crate) async fn binding(&self) -> Result<ToolContext> {
         let mut tx = self.fence.transaction().await?;
-        let workspace_id =
-            sqlx::query_scalar("SELECT workspace_id FROM sessions WHERE id=$1 AND project_id=$2")
-                .bind(self.session.id)
-                .bind(self.session.project_id)
-                .fetch_one(&mut *tx)
-                .await?;
+        let row = sqlx::query("SELECT repo,workspace_id,branch FROM sessions WHERE id=$1")
+            .bind(self.session.id).fetch_one(&mut *tx).await?;
         Ok(ToolContext {
             session_id: self.session.id,
             run_id: self.fence.run_id,
-            repo: self.session.repo.clone(),
-            workspace_id,
-            branch: self.session.branch.clone(),
+            repo: row.try_get("repo")?,
+            workspace_id: row.try_get("workspace_id")?,
+            branch: row.try_get("branch")?,
         })
     }
     async fn complete(&self, call: &ToolCall, mut result: ToolResult) -> Result<ToolAction> {
@@ -152,6 +148,14 @@ impl RunRuntime {
 impl Runtime for RunRuntime {
     async fn authorize_effect(&self) -> Result<()> {
         self.fence.effect_check().await
+    }
+    async fn workspace_id(&self) -> Result<Option<Uuid>> {
+        let mut tx = self.fence.transaction().await?;
+        Ok(sqlx::query_scalar("SELECT workspace_id FROM sessions WHERE id=$1 AND project_id=$2")
+            .bind(self.session.id)
+            .bind(self.session.project_id)
+            .fetch_one(&mut *tx)
+            .await?)
     }
     async fn emit(&self, kind: &str, data: Value) -> Result<()> {
         if kind == "text_delta" {
@@ -347,6 +351,15 @@ impl Runtime for RunRuntime {
         let context = self.binding().await?;
         let digest = store::digest(&serde_json::to_value(call)?)?;
         let mut tx = self.fence.transaction().await?;
+        let transition: Option<Value> = sqlx::query_scalar(
+            "SELECT state FROM session_publications WHERE session_id=$1 AND state->>'stage'<>'succeeded'")
+            .bind(self.session.id).fetch_optional(&mut *tx).await?;
+        if transition.is_some() && !matches!(call.name.as_str(),
+            "publish_repository" | "github_installations" | "workspace_status" | "workspace_wake" | "buildr_limits") {
+            tx.commit().await?;
+            return self.complete(call, ToolResult::error(
+                "An empty-to-repository publication is unresolved. Ordinary source tools are fenced. Resolve the reported dependency and call publish_repository with its exact saved arguments to observe/resume; do not initialize Git or clone manually.")).await;
+        }
         if store::has_unresolved(
             &mut *tx,
             self.session.id,
@@ -376,11 +389,15 @@ impl Runtime for RunRuntime {
             }
             if state == "started" {
                 let checkpoint: Option<Value> = row.try_get("checkpoint")?;
-                recovering = checkpoint.as_ref().is_some_and(|v| {
+                // Publication cannot prepare or admit before its independent
+                // durable transition checkpoint. With no checkpoint it is safe
+                // to revalidate; with one it reconciles that same operation.
+                recovering = call.name == "publish_repository" || checkpoint.as_ref().is_some_and(|v| {
                     v.get("job_id").and_then(Value::as_str).is_some()
                         || matches!(
                             v.get("phase").and_then(Value::as_str),
                             Some("completed" | "created")
+                            | Some("publication")
                         )
                 });
                 if permission != Permission::Read && !recovering {
@@ -408,7 +425,7 @@ impl Runtime for RunRuntime {
             .await
             .map_err(|e| anyhow::anyhow!("{}", e.2))?;
         let policy = store::intersect_policy(&self.session.policy, &project_policy);
-        if !policy.allows(&permission) && !recovering {
+        if (!policy.allows(&permission) || permission == Permission::RepositoryPublish) && !recovering {
             let binding = store::approval_binding(&mut tx, self.fence.run_id, &context).await?;
             let approval_digest = store::digest(&json!({"call":call,"binding":binding}))?;
             let approval =
@@ -521,6 +538,13 @@ impl Runtime for RunRuntime {
             Err(error) => {
                 let saved = sink.checkpoint_state().await?;
                 let created = saved.as_ref().is_some_and(|v| v["phase"] == "created");
+                if call.name == "publish_repository" && saved.as_ref().is_some_and(|v| v["phase"] == "publication") {
+                    let mut result = ToolResult::error(format!(
+                        "Publication is durably paused: {}. Resolve the reported grant/access/source issue, then repeat publish_repository with exactly the same arguments; preparation and upstream creation will be reconciled, not blindly repeated.",
+                        store::redact_text(&error.to_string(), &self.state.config)));
+                    result.disposition = Some("blocked_dependency".into());
+                    return self.complete(call, result).await;
+                }
                 let polling = saved
                     .as_ref()
                     .is_some_and(|v| v["phase"] == "polling" && v["job_id"].is_string());
@@ -565,12 +589,13 @@ impl RemoteEvents for ToolSink<'_> {
     async fn bind_workspace(&self, id: Uuid) -> Result<()> {
         let runtime = self.runtime;
         runtime.fence.check().await?;
+        let context = runtime.binding().await?;
         runtime
             .state
             .buildr
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("Buildr is not configured"))?
-            .verify_workspace_reservation(id, &runtime.session.repo)
+            .verify_workspace_reservation(id, &context.repo)
             .await?;
         let mut tx = runtime.fence.transaction().await?;
         let changed=sqlx::query("UPDATE sessions SET workspace_id=$2 WHERE id=$1 AND (workspace_id IS NULL OR workspace_id=$2)").bind(runtime.session.id).bind(id).execute(&mut *tx).await?.rows_affected();
@@ -589,7 +614,7 @@ impl RemoteEvents for ToolSink<'_> {
     }
     async fn checkpoint(&self, state: Value) -> Result<()> {
         let mut tx = self.runtime.fence.transaction().await?;
-        if state["phase"] == "dispatching" {
+        if state["phase"] == "dispatching" || state["effect"] == true {
             if !store::run_authorized(&mut tx, self.runtime.fence.run_id).await? {
                 bail!("initiating authority or connection revoked before remote effect");
             }
@@ -610,9 +635,9 @@ impl RemoteEvents for ToolSink<'_> {
                     .await
                     .map_err(|e| anyhow::anyhow!("{}", e.2))?;
             if !store::intersect_policy(&self.runtime.session.policy, &allowed).allows(&permission)
-            {
+                || permission == Permission::RepositoryPublish {
                 let approval = sqlx::query(
-                    "SELECT digest,status,expires_at FROM approvals WHERE run_id=$1 AND call_id=$2",
+                    "SELECT * FROM approvals WHERE run_id=$1 AND call_id=$2",
                 )
                 .bind(self.runtime.fence.run_id)
                 .bind(&self.call_id)
@@ -621,17 +646,20 @@ impl RemoteEvents for ToolSink<'_> {
                 let Some(approval) = approval else {
                     bail!("project policy changed; exact-action approval is now required");
                 };
-                let workspace_id =
-                    sqlx::query_scalar("SELECT workspace_id FROM sessions WHERE id=$1")
-                        .bind(self.runtime.session.id)
-                        .fetch_one(&mut *tx)
-                        .await?;
+                if !store::actor_authorized(&mut tx, self.runtime.session.project_id,
+                    approval.try_get("resolved_by")?, approval.try_get("approver_membership_id")?,
+                    approval.try_get("approver_membership_version")?, approval.try_get("approver_credential_id")?,
+                    approval.try_get::<Option<String>,_>("approver_credential_kind")?.as_deref()).await? {
+                    bail!("exact-action approver authority was revoked before dispatch");
+                }
+                let row = sqlx::query("SELECT repo,workspace_id,branch FROM sessions WHERE id=$1")
+                    .bind(self.runtime.session.id).fetch_one(&mut *tx).await?;
                 let context = ToolContext {
                     session_id: self.runtime.session.id,
                     run_id: self.runtime.fence.run_id,
-                    repo: self.runtime.session.repo.clone(),
-                    workspace_id,
-                    branch: self.runtime.session.branch.clone(),
+                    repo: row.try_get("repo")?,
+                    workspace_id: row.try_get("workspace_id")?,
+                    branch: row.try_get("branch")?,
                 };
                 let binding =
                     store::approval_binding(&mut tx, self.runtime.fence.run_id, &context).await?;
@@ -653,6 +681,27 @@ impl RemoteEvents for ToolSink<'_> {
                 bail!("cancelled before new remote effect");
             }
         }
+        if state["phase"] == "publication" && state["stage"] == "abandoned" {
+            // Only a positively observed pre-init stale-source refusal may clear
+            // the transition. Unknown preparation outcomes never take this path.
+            let operation: Uuid = serde_json::from_value(state["operation_id"].clone())?;
+            let changed = sqlx::query("DELETE FROM session_publications WHERE session_id=$1 AND operation_id=$2 AND state->>'stage'='preparing' AND state->>'expected_head' IS NULL")
+                .bind(self.runtime.session.id).bind(operation).execute(&mut *tx).await?.rows_affected();
+            if changed != 1 { bail!("cannot abandon a prepared publication"); }
+        } else if state["phase"] == "publication" {
+            let operation: Uuid = serde_json::from_value(state["operation_id"].clone())?;
+            let workspace: Uuid = serde_json::from_value(state["workspace_id"].clone())?;
+            let run = sqlx::query("SELECT integration_id,integration_version FROM runs WHERE id=$1")
+                .bind(self.runtime.fence.run_id).fetch_one(&mut *tx).await?;
+            let integration: Uuid = run.try_get("integration_id")?;
+            let version: i64 = run.try_get("integration_version")?;
+            let changed = sqlx::query(
+                "INSERT INTO session_publications(project_id,session_id,workspace_id,operation_id,integration_id,integration_version,state) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(session_id) DO UPDATE SET operation_id=EXCLUDED.operation_id,state=EXCLUDED.state,updated_at=clock_timestamp() WHERE session_publications.workspace_id=EXCLUDED.workspace_id AND session_publications.integration_id=EXCLUDED.integration_id AND session_publications.integration_version=EXCLUDED.integration_version AND ((session_publications.operation_id=EXCLUDED.operation_id AND session_publications.state->'arguments'=EXCLUDED.state->'arguments') OR (session_publications.state#>>'{publication,status}'='failed' AND session_publications.state#>>'{publication,phase}'='preflight' AND session_publications.state#>'{publication,repository_id}'='null'::jsonb AND EXCLUDED.state->>'stage'='prepared' AND EXCLUDED.state->'previous_operation_id'=to_jsonb(session_publications.operation_id) AND EXCLUDED.state->'expected_head'=session_publications.state->'expected_head' AND EXCLUDED.state#>'{arguments,expected_snapshot}'=session_publications.state#>'{arguments,expected_snapshot}' AND EXCLUDED.state#>'{arguments,commit_message}'=session_publications.state#>'{arguments,commit_message}'))")
+                .bind(self.runtime.session.project_id).bind(self.runtime.session.id)
+                .bind(workspace).bind(operation).bind(integration).bind(version).bind(&state)
+                .execute(&mut *tx).await?.rows_affected();
+            if changed != 1 { bail!("publication binding or pinned Buildr funding changed; reconcile the original operation"); }
+        }
         sqlx::query("UPDATE tool_invocations SET checkpoint=$3 WHERE run_id=$1 AND call_id=$2")
             .bind(self.runtime.fence.run_id)
             .bind(&self.call_id)
@@ -673,6 +722,53 @@ impl RemoteEvents for ToolSink<'_> {
                 .execute(&mut *tx)
                 .await?;
         }
+        tx.commit().await?;
+        Ok(())
+    }
+    async fn publication_state(&self) -> Result<Option<Value>> {
+        let mut tx = self.runtime.fence.transaction().await?;
+        let row = sqlx::query("SELECT p.state,p.integration_id,p.integration_version,r.integration_id AS run_integration,r.integration_version AS run_version FROM session_publications p JOIN runs r ON r.id=$2 WHERE p.session_id=$1")
+            .bind(self.runtime.session.id).bind(self.runtime.fence.run_id)
+            .fetch_optional(&mut *tx).await?;
+        let Some(row) = row else { return Ok(None); };
+        if row.try_get::<Uuid,_>("integration_id")? != row.try_get::<Uuid,_>("run_integration")?
+            || row.try_get::<i64,_>("integration_version")? != row.try_get::<i64,_>("run_version")? {
+            bail!("resume publication using its original pinned Buildr connection; do not switch funding");
+        }
+        Ok(Some(row.try_get("state")?))
+    }
+    async fn bind_repository(&self, publication: &Value) -> Result<()> {
+        let context = self.runtime.binding().await?;
+        let id = context.workspace_id.ok_or_else(|| anyhow::anyhow!("publication workspace binding missing"))?;
+        let branch = format!("starkbot/{}", self.runtime.session.id);
+        let repo = publication["repo_full_name"].as_str().ok_or_else(|| anyhow::anyhow!("publication omitted repository"))?;
+        if publication["status"] != "succeeded" || publication["workspace_id"] != json!(id)
+            || publication["dir"] != "app" || publication["branch"] != branch
+            || publication["repository_id"].as_i64().is_none_or(|id| id <= 0)
+            || !publication["expected_head"].is_string()
+            || publication["observed_remote_sha"] != publication["expected_head"]
+            || publication["html_url"] != format!("https://github.com/{repo}") {
+            bail!("publication has not proven authoritative repository identity and remote SHA");
+        }
+        // Verify the real adopted checkout, not a client-created identity or URL.
+        self.runtime.state.buildr.as_ref().ok_or_else(|| anyhow::anyhow!("Buildr missing"))?
+            .verify_workspace_branch(id, repo, &branch).await?;
+        let mut tx = self.runtime.fence.transaction().await?;
+        let state: Value = sqlx::query_scalar("SELECT state FROM session_publications WHERE session_id=$1 FOR UPDATE")
+            .bind(self.runtime.session.id).fetch_one(&mut *tx).await?;
+        if state["publication"] != *publication || state["expected_head"] != publication["expected_head"]
+            || state["workspace_id"] != json!(id) || state["branch"] != branch {
+            bail!("publication differs from the durable approved transition");
+        }
+        let changed = sqlx::query("UPDATE sessions SET repo=$3,branch=$4 WHERE id=$1 AND workspace_id=$2 AND ((repo='' AND branch IS NULL) OR (repo=$3 AND branch=$4))")
+            .bind(self.runtime.session.id).bind(id).bind(repo).bind(&branch)
+            .execute(&mut *tx).await?.rows_affected();
+        if changed != 1 { bail!("session source binding changed during publication"); }
+        // Session identity and transition success become visible atomically.
+        sqlx::query("UPDATE session_publications SET state=jsonb_set(state,'{stage}','\"succeeded\"'::jsonb),updated_at=clock_timestamp() WHERE session_id=$1")
+            .bind(self.runtime.session.id).execute(&mut *tx).await?;
+        store::append_event(&mut tx,self.runtime.fence.run_id,"repository_bound",
+            json!({"workspace_id":id,"repo":repo,"branch":branch,"publication_id":publication["id"],"repository_id":publication["repository_id"],"observed_remote_sha":publication["observed_remote_sha"]})).await?;
         tx.commit().await?;
         Ok(())
     }

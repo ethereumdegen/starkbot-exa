@@ -120,6 +120,17 @@ impl BuildrClient {
         body: Option<&Value>,
         mutation: bool,
     ) -> Result<Value> {
+        self.request_keyed(method, path, body, mutation, None).await
+    }
+    pub async fn request_idempotent(
+        &self, method: &str, path: &str, body: &Value, key: Uuid,
+    ) -> Result<Value> {
+        self.request_keyed(method, path, Some(body), true, Some(key)).await
+    }
+    async fn request_keyed(
+        &self, method: &str, path: &str, body: Option<&Value>,
+        mutation: bool, key: Option<Uuid>,
+    ) -> Result<Value> {
         let method = Method::from_bytes(method.as_bytes())?;
         let mutation = mutation || (method != Method::GET && method != Method::HEAD);
         // Paths come only from typed adapter code; reject URL parser escapes here
@@ -142,6 +153,9 @@ impl BuildrClient {
             bail!("Buildr request crossed origin");
         }
         let mut request = self.http.request(method, url).bearer_auth(&self.token);
+        if let Some(key) = key {
+            request = request.header("Idempotency-Key", key.to_string());
+        }
         if let Some(body) = body {
             request = request.json(body);
         }
@@ -353,11 +367,10 @@ impl BuildrClient {
                 create_branch,
             )
             .await?;
-        let result: Value = serde_json::from_str(
+        let result = tools::parse_helper_output(
             response["output"]
                 .as_str()
-                .context("workspace verification output missing")?
-                .trim(),
+                .context("workspace verification output missing")?,
         )
         .context("invalid workspace verification output")?;
         if response["exit_code"] != 0 || result["ok"] != true {
