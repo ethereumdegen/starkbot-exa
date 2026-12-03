@@ -1,4 +1,18 @@
 .agent-workspace { overflow: hidden; background: var(--bg); }
+.agent-settings-route .agent-conversation-region,.agent-settings-route .agent-bottom{display:none}
+.agent-session-settings{flex:1;min-height:0;overflow:auto;padding:clamp(1.25rem,3vw,3rem);background:var(--bg)}
+.agent-settings-page-header{max-width:760px;margin:0 auto 1.5rem}
+.agent-back-link{display:inline-flex;margin-bottom:1.5rem;font-size:.78rem;color:var(--muted)}
+.agent-session-settings h1{margin:.3rem 0 .45rem;font-size:clamp(1.45rem,3vw,2.2rem);letter-spacing:-.04em}
+.agent-settings-card{max-width:760px;margin:0 auto 1rem;padding:1.25rem;border:1px solid var(--line);border-radius:16px;background:var(--panel)}
+.agent-settings-card .model-selection{padding:0;background:transparent}
+.agent-settings-card .model-selection h2{margin-top:0;font-size:1rem}
+.agent-settings-card>details{border:0}
+.agent-settings-card>details>summary{font-size:1rem;font-weight:650}
+.agent-settings-card .agent-workspace-settings{padding:0}
+.agent-settings-card .agent-workspace-settings h2{font-size:1rem;margin-top:0}
+.agent-composer-link{padding:0;border:0;background:transparent;color:var(--muted);font-size:.63rem}
+@media(max-width:700px){.agent-session-settings{padding:1rem}.agent-settings-card{padding:1rem}.agent-settings-page-header{margin-bottom:1rem}}
 .agent-workspace .secondary-sidebar { flex-basis: 246px; }
 .agent-workspace .sidebar .section-title { gap: .5rem; align-items: flex-start; }
 .agent-workspace .sidebar .section-title h2 { line-height: 1.7; }

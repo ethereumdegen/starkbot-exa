@@ -51,8 +51,8 @@ function Keys() {
   </>;
 }
 export function AdminDashboard() {
-  const {admin,projectId}=useProjectScope();
-  return <main className="workspace project-picker settings-page"><header className="page-header"><div><h1>Admin dashboard</h1><p>Provider credentials and remote compute for this project.</p></div><Link to={`/projects/${projectId}/settings`}>Project settings</Link></header>{admin?<Integrations dashboard/>:<section className="notice"><h2>Project admin access required</h2><p>Ask a project admin to connect or revoke provider credentials. Your project role does not allow credential changes.</p></section>}</main>;
+  const {admin,projectId,root}=useProjectScope();const botMode=root.startsWith('/bots/');
+  return <main className="workspace project-picker settings-page"><header className="page-header"><div><div className="eyebrow">{botMode?'Bot connections':'Project admin'}</div><h1>{botMode?'Connections':'Admin dashboard'}</h1><p>{botMode?'Connect the provider this bot uses for its agent.':'Provider credentials and remote compute for this project.'}</p></div><Link to={botMode?`${root}/projects`:`/projects/${projectId}/settings`}>{botMode?'Back to projects':'Project settings'}</Link></header>{admin?<Integrations dashboard/>:<section className="notice"><h2>Project admin access required</h2><p>Ask a project admin to connect or revoke provider credentials. Your project role does not allow credential changes.</p></section>}</main>;
 }
 function Integrations({dashboard=false}:{dashboard?:boolean}) {
   const {base,admin,projectId}=useProjectScope();const integrations=useResource(`${base}/integrations`,integrationsSchema);

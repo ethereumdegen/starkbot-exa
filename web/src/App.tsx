@@ -64,7 +64,7 @@ function ProjectRoute({me,logout,refresh}:{me:Me;logout:()=>Promise<void>;refres
   if(project.error)return <Shell me={me} logout={logout}><main className="workspace project-picker"><h1>Project unavailable</h1><ErrorNotice message={project.error}/><p>This project may have been deleted or your access changed.</p><button onClick={()=>void project.refresh().catch(()=>{})}>Try again</button><Link className="button" to="/projects">Choose a project</Link></main></Shell>;
   if(!valid)return <Shell me={me} logout={logout}><Loading loading/></Shell>;
   return <ProjectProvider key={`${me.user.id}:${valid.id}:${valid.role}`} me={me} projectId={valid.id} role={valid.role} refreshAuthority={async()=>{await Promise.all([refresh(),project.refresh()]);}}><ProjectWorkspace project={valid}><Shell me={me} project={valid} logout={logout}><Routes>
-    <Route index element={<Navigate to={{pathname:"agent",search:location.search,hash:location.hash}} replace/>}/>
+    <Route path="agent/:sessionId/settings" element={<AgentPage/>}/>
     <Route path="agent/:sessionId?" element={<AgentPage/>}/>
     <Route path="tasks/:boardId?" element={<BoardsPage/>}/>
     <Route path="chat/:channelId?" element={<ChatPage/>}/>
@@ -80,9 +80,9 @@ function BotRoute({me,logout,refresh}:{me:Me;logout:()=>Promise<void>;refresh:()
   const valid=bot.data;
   const root=`/bots/${valid.id}`;
   return <ProjectProvider key={`${me.user.id}:${valid.id}:${valid.role}`} me={me} projectId={valid.agent_project.id} role={valid.role} root={root} refreshAuthority={async()=>{await Promise.all([refresh(),bot.refresh()]);}}><ProjectWorkspace project={valid.agent_project}><Shell me={me} project={valid.agent_project} bot={valid} rootPath={root} logout={logout}><Routes>
-    <Route index element={<Navigate to="agent" replace/>}/>
+    <Route path="agent/:sessionId/settings" element={<AgentPage/>}/>
     <Route path="agent/:sessionId?" element={<AgentPage/>}/>
-    <Route path="projects" element={<BotProjects bot={valid}/>}/>
+    <Route path="connections" element={<AdminDashboard/>}/>
     <Route path="*" element={<main className="workspace project-picker"><h1>Page not found</h1><Link to={`${root}/agent`}>Open Agent Chat</Link></main>}/>
   </Routes></Shell></ProjectWorkspace></ProjectProvider>;
 }
@@ -95,13 +95,12 @@ function Shell({me,project,bot,rootPath,logout,children}:{me:Me;project?:z.infer
   useEffect(()=>{try{localStorage.setItem('starkbot-sidebar-collapsed',String(collapsed));}catch{}},[collapsed]);
   useEffect(()=>{document.documentElement.dataset.theme=theme;try{localStorage.setItem('starkbot-theme',theme);}catch{}},[theme]);
   const root=project?(rootPath||`/projects/${project.id}`):null;const home=bot?`/bots/${bot.id}`:'/bots';const title=bot?.name||project?.name||'Your bots';
-  const areas=bot?([['agent','Agent Chat','agent'],['projects','Projects','project']] as const):([['agent','Agent Chat','agent'],['tasks','Tasks','tasks'],['chat','Chat','chat']] as const);
+  const areas=bot?([['agent','Agent Chat','agent'],['projects','Projects','project'],['connections','Connections','settings']] as const):([['agent','Agent Chat','agent'],['tasks','Tasks','tasks'],['chat','Chat','chat']] as const);
   return <div className={`app-shell${collapsed?' primary-collapsed':''}${navigationOpen?' mobile-navigation-open':''}`}>
     <header className="mobile-shell-header" inert={mobile&&navigationOpen}>
       <button id="mobile-navigation-toggle" aria-label="Open navigation" aria-controls="primary-navigation" aria-expanded={navigationOpen} aria-haspopup="dialog" onClick={()=>setNavigationOpen(true)}><NavIcon name="menu"/><span>Menu</span></button>
       <Link className="mobile-project-link" to={home} aria-label={title}><span className="mobile-project-caption">{bot?'Bot':'Workspace'}</span><strong>{title}</strong></Link>
     </header>
-    {mobile&&navigationOpen&&<div className="primary-backdrop" aria-hidden="true" onClick={()=>setNavigationOpen(false)}/>}
     <aside id="primary-navigation" ref={navigation} className="primary-sidebar" aria-label="Main navigation" role={mobile&&navigationOpen?'dialog':undefined} aria-modal={mobile&&navigationOpen?true:undefined} tabIndex={-1} onClick={event=>{if(mobile&&event.target instanceof Element&&event.target.closest('a[href]'))setNavigationOpen(false);}}>
     <Link className="brand" to={home} aria-label="starkbot bots">S<span>starkbot</span></Link>
     <button className="mobile-nav-close" onClick={()=>setNavigationOpen(false)}>Close navigation <span aria-hidden="true">×</span></button>

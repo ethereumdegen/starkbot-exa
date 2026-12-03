@@ -13,7 +13,7 @@ const taskBoardSchema=z.object({note:z.object({board_id:z.string()})}),linkedBoa
 export function AgentPage(){
  const {base,root,projectId,canWrite}=useProjectScope();const project=useProject();const {sessionId}=useParams();const navigate=useProjectNavigate();const location=useLocation();const context=contextSchema.safeParse(location.state);
  const mobile=useMobileNavigation();
- const rootPath=`${root}/agent`;const botMode=root.startsWith('/bots/');
+ const rootPath=`${root}/agent`;const botMode=root.startsWith('/bots/');const settingsPage=location.pathname.endsWith('/settings');
  const sessions=useResource(`${base}/sessions?limit=100`,sessionsSchema,'project',projectId,'id');
  const reads=useResource(`${base}/sessions/read-state?limit=100`,readSchema,'project',projectId,'read-state');
  const session=useResource(sessionId?`${base}/sessions/${sessionId}`:null,sessionSchema,'session',sessionId);
@@ -29,14 +29,13 @@ export function AgentPage(){
  useEffect(()=>setServerLocked(false),[sessionId]);
  useEffect(()=>{setProvider(session.data?.provider||catalog.data?.default_provider||'');setModel(session.data?.model||catalog.data?.default_model||'');},[session.data?.id,session.data?.provider,session.data?.model,catalog.data?.default_provider,catalog.data?.default_model]);
  const [search,setSearch]=useState(''),[archived,setArchived]=useState(false),[message,setMessage]=useState(''),[mode,setMode]=useState('turn'),[evidence,setEvidence]=useState(false),[selectedRun,setSelectedRun]=useState(''),[diff,setDiff]=useState<unknown>();const action=useAction();const inputId=useRef(uuid());
- const [settingsOpen,setSettingsOpen]=useState(false),[sending,setSending]=useState(false),[atBottom,setAtBottom]=useState(true);
+ const [sending,setSending]=useState(false),[atBottom,setAtBottom]=useState(true);
  const [reviewingApprovals,setReviewingApprovals]=useState(false);
  const approvalRegion=useDialogFocus(mobile&&reviewingApprovals,()=>setReviewingApprovals(false),'agent-review-approvals');
  useEffect(()=>{setReviewingApprovals(false);},[sessionId,project.id,mobile]);
- const settingsDialog=useRef<HTMLDialogElement>(null),textarea=useRef<HTMLTextAreaElement>(null),conversation=useRef<HTMLDivElement>(null);
+ const textarea=useRef<HTMLTextAreaElement>(null),conversation=useRef<HTMLDivElement>(null);
  const compositionActive=useRef(false),sendingInput=useRef(false),followConversation=useRef(true),historyScroll=useRef<{height:number;top:number}|null>(null);
- useEffect(()=>{setSettingsOpen(false);followConversation.current=true;historyScroll.current=null;setAtBottom(true);compositionActive.current=false;},[sessionId,project.id]);
- useEffect(()=>{const dialog=settingsDialog.current;if(settingsOpen&&dialog&&!dialog.open)dialog.showModal();else if(!settingsOpen&&dialog?.open)dialog.close();},[settingsOpen,valid]);
+ useEffect(()=>{followConversation.current=true;historyScroll.current=null;setAtBottom(true);compositionActive.current=false;},[sessionId,project.id]);
  useLayoutEffect(()=>{const field=textarea.current;if(field){field.style.height='auto';field.style.height=`${Math.min(field.scrollHeight+2,200)}px`;}},[message,valid,canWrite]);
  const latest=runs.data?.slice().sort((a,b)=>a.created_at.localeCompare(b.created_at)).at(-1);const active=latest&&['queued','running','awaiting_input'].includes(latest.status)?latest:undefined;const runId=selectedRun||latest?.id;
  const approvals=useResource(resourceId&&runId?`${base}/runs/${runId}/approvals?limit=100`:null,approvalsSchema,'session',resourceId,'id');const trace=useResource(evidence&&resourceId&&runId?`${base}/runs/${runId}/trace?limit=100`:null,traceSchema,'session',resourceId,'id');
@@ -89,7 +88,7 @@ export function AgentPage(){
  };
  const searchTerm=search.trim().toLowerCase();
  if (session.data && session.data.id === sessionId && session.data.project_id && session.data.project_id !== project.id) return <Navigate replace to={{pathname:`/projects/${session.data.project_id}/agent/${sessionId}`,search:location.search,hash:location.hash}}/>;
- return <main className="workspace split agent-workspace">
+ return <main className={`workspace split agent-workspace${settingsPage?' agent-settings-route':''}`}>
   <SecondarySidebar label="Agent sessions">
    <div className="section-title"><h2>{botMode?'Agent context':'Agent sessions'}</h2>{canWrite&&!botMode&&<button disabled={action.busy} onClick={create}>New session</button>}</div>
    <label>Search<input value={search} placeholder="Sessions or task IDs…" onChange={e=>setSearch(e.target.value)}/></label>
@@ -102,19 +101,9 @@ export function AgentPage(){
    {valid&&session.data?<>
     <header className="agent-header">
      <div className="agent-heading"><h1>{session.data.title||'New session'}</h1><div className="agent-header-meta"><span>{session.data.archived?'Archived conversation':'Agent conversation'}</span>{session.data.task_id&&<TaskLink taskId={session.data.task_id}/>}</div></div>
-     <button className="agent-settings-trigger" aria-label="Session settings" aria-haspopup="dialog" aria-expanded={settingsOpen} aria-controls="agent-settings" onClick={()=>setSettingsOpen(true)}><span className="agent-model-summary">{model||'Loading model…'}</span><span>Settings</span></button>
+     <Link className="agent-settings-trigger" aria-label="Session settings" to={`${rootPath}/${sessionId}/settings`}><span className="agent-model-summary">{model||'Loading model…'}</span><span>Settings</span></Link>
     </header>
-    <dialog id="agent-settings" className="agent-settings-dialog" ref={settingsDialog} aria-labelledby="agent-settings-title" onClose={()=>setSettingsOpen(false)} onCancel={()=>setSettingsOpen(false)}>
-     <header className="agent-settings-header"><div><h2 id="agent-settings-title">Session settings</h2><p className="muted">Model, execution permissions, and workspace</p></div><button autoFocus onClick={()=>setSettingsOpen(false)}>Close settings</button></header>
-     <div className="agent-settings-body">
-      <ErrorNotice message={action.error}/>
-      <ModelSelection session={session.data} catalog={catalog.data} loading={catalog.loading} error={catalog.error} retry={()=>void action.run(catalog.refresh)} provider={provider} model={model} locked={modelLocked} checking={modelChecking} busy={action.busy} changed={modelChanged} changeProvider={value=>{setProvider(value);setModel(catalog.data&&value===catalog.data.default_provider?catalog.data.default_model:catalog.data?.providers.find(item=>item.id===value)?.models[0]?.id||'');}} changeModel={setModel} save={()=>void action.run(async()=>{await saveModel();await refresh();})}/>
-      <PermissionSettings key={`${session.data.id}:${JSON.stringify(session.data.policy)}`} session={session.data} saved={refresh}/>
-      <section className="agent-workspace-settings"><h3>Workspace &amp; usage</h3><dl><dt>Repository</dt><dd>{session.data.repo||'Empty project'}</dd><dt>Workspace</dt><dd>{session.data.workspace_id||'Not provisioned'}</dd></dl><p className="muted">Uses this project's provider credentials and may incur costs. Coding tools execute remotely only; Buildr credentials are needed when remote coding starts. Adding compute applies to a new turn, not an existing run.</p>
-       {canWrite&&<div className="inline-actions"><button disabled={action.busy} onClick={()=>{const title=prompt('Session title',session.data?.title);if(title)void action.run(async()=>{await api(`${base}/sessions/${sessionId}`,'PATCH',{title});await refresh();});}}>Rename session</button><button disabled={action.busy} onClick={()=>void action.run(async()=>{await api(`${base}/sessions/${sessionId}`,'PATCH',{archived:!session.data?.archived});await refresh();})}>{session.data.archived?'Reopen session':'Archive session'}</button><button disabled={action.busy} onClick={()=>{if(confirm('Release the workspace binding? This does not stop or delete the remote machine.'))void action.run(async()=>{await api(`${base}/sessions/${sessionId}/release-workspace`,'POST',{});await refresh();});}}>Release workspace</button></div>}
-      </section>
-     </div>
-    </dialog>
+    {settingsPage&&valid&&session.data&&<SessionSettings base={base} session={session.data} catalog={catalog.data} loading={catalog.loading} error={catalog.error} retry={()=>void action.run(catalog.refresh)} provider={provider} model={model} locked={modelLocked} checking={modelChecking} busy={action.busy} changed={modelChanged} changeProvider={value=>{setProvider(value);setModel(catalog.data&&value===catalog.data.default_provider?catalog.data.default_model:catalog.data?.providers.find(item=>item.id===value)?.models[0]?.id||'');}} changeModel={setModel} saveModel={saveModel} refresh={refresh}/>}
     <div className="agent-conversation-region">
      <div className="agent-conversation" ref={conversation} tabIndex={0} aria-label="Agent conversation" onScroll={e=>{const region=e.currentTarget;const nearBottom=region.scrollHeight-region.scrollTop-region.clientHeight<80;followConversation.current=nearBottom;setAtBottom(nearBottom);}}>
       <div className="agent-conversation-column">
@@ -142,13 +131,13 @@ export function AgentPage(){
      {!!pendingApprovals.length&&<div className="agent-approval-alert" role="status"><span>{pendingApprovals.length===1?'An action needs your approval':`${pendingApprovals.length} actions need approval`}</span><button id="agent-review-approvals" onClick={()=>{followConversation.current=false;if(mobile)setReviewingApprovals(true);else{approvalRegion.current?.scrollIntoView({block:'start'});approvalRegion.current?.focus({preventScroll:true});}}}>Review {pendingApprovals.length===1?'approval':'approvals'}</button></div>}
      {canWrite?<form className="agent-composer" onSubmit={e=>{e.preventDefault();submit();}}>
       <ErrorNotice message={action.error}/>
-      {mode==='turn'&&selectedProvider?.configured===false&&<p className="agent-composer-guidance">{selectedProvider.name} needs an API key before starting a turn. <button type="button" onClick={()=>setSettingsOpen(true)}>View connection guidance</button></p>}
+      {mode==='turn'&&selectedProvider?.configured===false&&<p className="agent-composer-guidance">{selectedProvider.name} needs an API key before starting a turn. <Link to={`${rootPath}/${sessionId}/settings`}>Open session settings</Link></p>}
       <div className="agent-composer-box">
        <label className="sr-only" htmlFor="agent-input">Message the agent</label>
        <textarea id="agent-input" ref={textarea} rows={2} required maxLength={64000} value={message} readOnly={sending} placeholder={mode==='steer'?'Guide the current run…':mode==='queue'?'Add a message for the next turn…':'Message your agent…'} aria-describedby="agent-composer-hint" onCompositionStart={()=>{compositionActive.current=true;}} onCompositionEnd={()=>{compositionActive.current=false;}} onChange={e=>{setMessage(e.target.value);inputId.current=uuid();}} onKeyDown={e=>{if(compositionActive.current||e.nativeEvent.isComposing||e.nativeEvent.keyCode===229)return;if(e.key==='Enter'&&!e.shiftKey&&!mobile){e.preventDefault();if(!e.repeat)e.currentTarget.form?.requestSubmit();}}}/>
        <div className="agent-composer-controls"><label className="agent-mode-control"><span className="sr-only">Input mode</span><select aria-label="Input mode" value={mode} disabled={action.busy||sending} onChange={e=>setMode(e.target.value)}>{!active&&<option value="turn">New turn</option>}<option value="queue">Queue for next turn</option>{active&&<option value="steer">Steer current run</option>}</select></label><button className="primary agent-send" type="submit" disabled={sendDisabled}>{sending?'Sending…':mode==='steer'?'Send steering':mode==='queue'?'Queue message':'Send message'}<span aria-hidden="true">↑</span></button></div>
       </div>
-      <div className="agent-composer-footer"><p id="agent-composer-hint"><span className="agent-desktop-input-hint">Enter to send · Shift+Enter for a new line</span><span className="agent-touch-input-hint">Enter for a new line · Use the send button to send</span></p><button type="button" onClick={()=>setSettingsOpen(true)}>Costs &amp; remote execution</button></div>
+      <div className="agent-composer-footer"><p id="agent-composer-hint"><span className="agent-desktop-input-hint">Enter to send · Shift+Enter for a new line</span><span className="agent-touch-input-hint">Enter for a new line · Use the send button to send</span></p><Link className="agent-composer-link" to={`${rootPath}/${sessionId}/settings`}>Costs &amp; remote execution</Link></div>
       {!modelLocked&&modelChanged&&<p className="agent-model-save-hint">Your selected model will be saved when you send.</p>}
      </form>:<p className="agent-readonly">You have view-only access to this conversation. Model and execution details are available in Settings.</p>}
     </div>
@@ -156,8 +145,18 @@ export function AgentPage(){
   </section>
  </main>;
 }
+function SessionSettings({base,session,catalog,loading,error,retry,provider,model,locked,checking,busy,changed,changeProvider,changeModel,saveModel,refresh}:{base:string;session:Session;catalog?:ModelCatalog;loading:boolean;error:string;retry:()=>void;provider:string;model:string;locked:boolean;checking:boolean;busy:boolean;changed:boolean;changeProvider:(value:string)=>void;changeModel:(value:string)=>void;saveModel:()=>Promise<void>;refresh:()=>Promise<void>}) {
+ const {root,canWrite}=useProjectScope();const action=useAction();
+ return <section className="agent-session-settings">
+   <header className="agent-settings-page-header"><div><Link className="agent-back-link" to={`${root}/agent/${session.id}`}>← Back to agent chat</Link><div className="eyebrow">Session settings</div><h1>{session.title||'New session'}</h1><p className="muted">Choose the model and execution permissions for this conversation.</p></div></header>
+   <ErrorNotice message={action.error}/>
+   <div className="agent-settings-card"><ModelSelection session={session} catalog={catalog} loading={loading} error={error} retry={retry} provider={provider} model={model} locked={locked} checking={checking} busy={busy||action.busy} changed={changed} changeProvider={changeProvider} changeModel={changeModel} save={()=>void action.run(async()=>{await saveModel();await refresh();})}/></div>
+   <div className="agent-settings-card"><PermissionSettings key={`${session.id}:${JSON.stringify(session.policy)}`} session={session} saved={refresh}/></div>
+   <section className="agent-settings-card agent-workspace-settings"><h2>Workspace</h2><dl><dt>Repository</dt><dd>{session.repo||'Empty project'}</dd><dt>Workspace</dt><dd>{session.workspace_id||'Not provisioned'}</dd></dl><p className="muted">Remote coding requires a Buildr connection. Conversational inference only needs the selected provider.</p>{canWrite&&<div className="inline-actions"><button disabled={action.busy} onClick={()=>{const title=prompt('Session title',session.title);if(title)void action.run(async()=>{await api(`${base}/sessions/${session.id}`,'PATCH',{title});await refresh();});}}>Rename session</button><button disabled={action.busy} onClick={()=>void action.run(async()=>{await api(`${base}/sessions/${session.id}`,'PATCH',{archived:!session.archived});await refresh();})}>{session.archived?'Reopen session':'Archive session'}</button></div>}</section>
+ </section>;
+}
 function ModelSelection({session,catalog,loading,error,retry,provider,model,locked,checking,busy,changed,changeProvider,changeModel,save}:{session:Session;catalog?:ModelCatalog;loading:boolean;error:string;retry:()=>void;provider:string;model:string;locked:boolean;checking:boolean;busy:boolean;changed:boolean;changeProvider:(value:string)=>void;changeModel:(value:string)=>void;save:()=>void}) {
- const {projectId,canWrite,admin}=useProjectScope();const selected=catalog?.providers.find(item=>item.id===provider);
+ const {projectId,root,canWrite,admin}=useProjectScope();const selected=catalog?.providers.find(item=>item.id===provider);
  return <section className="model-selection" aria-labelledby="model-selection-heading">
   <h2 id="model-selection-heading">Session model</h2>
   {loading&&<p role="status" className="muted">Loading provider and model choices…</p>}
@@ -167,7 +166,7 @@ function ModelSelection({session,catalog,loading,error,retry,provider,model,lock
    <label>Model<select value={model} disabled={!canWrite||locked||checking||busy||!catalog} onChange={e=>changeModel(e.target.value)}>{!model&&<option value="">Loading models…</option>}{model&&!selected?.models.some(item=>item.id===model)&&<option value={model}>{model}{session.model===model?' (current)':''}</option>}{selected?.models.map(item=><option key={item.id} value={item.id}>{item.name}</option>)}</select></label>
   </div>
   {locked?<p className="muted">Model locked: this session has started. Use New session in the sidebar to choose another provider or model.</p>:<><p className="muted">You can change this selection until the first run or consumed provider context. Model availability depends on your provider account.</p>{checking&&<p role="status" className="muted">Checking whether this session has started…</p>}{canWrite&&<button disabled={busy||checking||!catalog||!provider||!model||!changed} onClick={save}>Save model</button>}</>}
-  {selected&&<p role="status" className={selected.configured?'muted':'notice'}>{selected.configured?`${selected.name} connected. This does not guarantee access to every listed model.`:<>{selected.name} API key is not connected. {admin?native?<a href={`${serverOrigin()}/projects/${projectId}/admin`} target="_blank" rel="noreferrer">Open Admin dashboard in your browser</a>:<Link to={`/projects/${projectId}/admin`}>Connect it in Admin dashboard</Link>:<>Ask a project admin to connect it in the Admin dashboard.</>} You can save this session without a key; starting inference requires a connected provider.</>}</p>}
+  {selected&&<p role="status" className={selected.configured?'muted':'notice'}>{selected.configured?`${selected.name} connected. This does not guarantee access to every listed model.`:<>{selected.name} API key is not connected. {admin?native?<a href={`${serverOrigin()}/projects/${projectId}/admin`} target="_blank" rel="noreferrer">Open connection settings in your browser</a>:<Link to={root.startsWith('/bots/')?`${root}/connections`:`/projects/${projectId}/admin`}>Open connection settings</Link>:<>Ask a project admin to connect this provider.</>} You can save this session without a key; starting inference requires a connected provider.</>}</p>}
   <p className="muted">Conversational inference does not require Buildr. Remote coding tools require an active Buildr connection.</p>
  </section>;
 }
