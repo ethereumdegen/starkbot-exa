@@ -2,6 +2,7 @@
 //! scheduler. Missing external configuration is represented as HTTP 503, never in-memory state.
 mod api;
 pub mod auth;
+mod bots;
 mod collaboration;
 pub mod config;
 mod identity;
@@ -172,7 +173,7 @@ fn routes(state: AppState) -> Router {
         .unwrap_or_else(|_| header::HeaderValue::from_static("default-src 'self'; object-src 'none'; frame-ancestors 'none'"));
     Router::new()
         .merge(identity::router())
-        .merge(projects::router())
+        .merge(bots::router())
         .merge(collaboration::router())
         .merge(realtime::router())
         .nest("/api/v2/projects/{project_id}", api::router().merge(integrations::router()))

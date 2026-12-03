@@ -32,6 +32,8 @@ services:
         sync: false
       - key: INTEGRATION_ENCRYPTION_KEY
         generateValue: true
+      - key: SECRET_STORE_ENCRYPTION_KEY
+        generateValue: true
       - key: HOST
         value: 0.0.0.0
       - key: RUST_LOG

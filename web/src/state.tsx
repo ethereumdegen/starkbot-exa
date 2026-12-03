@@ -3,13 +3,14 @@ import { useLocation, useNavigate, type NavigateOptions, type To } from 'react-r
 import { z } from 'zod';
 import { api, ApiError, errorText, Realtime, uuid, type Stream, type Data } from './transport';
 import { commandResult, type Me } from './models';
-interface ProjectState { projectId:string; me:Me; realtime:Realtime | null; status:string; base:string; canWrite:boolean; admin:boolean; refreshAuthority:()=>Promise<void>; command:(operation:string,resource_id:string,payload:Data,id?:string)=>Promise<z.infer<typeof commandResult>> }
+interface ProjectState { projectId:string; me:Me; realtime:Realtime | null; status:string; base:string; root:string; canWrite:boolean; admin:boolean; refreshAuthority:()=>Promise<void>; command:(operation:string,resource_id:string,payload:Data,id?:string)=>Promise<z.infer<typeof commandResult>> }
 const ProjectScopeContext = createContext<ProjectState | null>(null);
-export function ProjectProvider({projectId,role,me,refreshAuthority,children}:{projectId:string;role:'admin'|'member'|'viewer';me:Me;refreshAuthority:()=>Promise<void>;children:ReactNode}) {
+export function ProjectProvider({projectId,role,me,root,refreshAuthority,children}:{projectId:string;role:'admin'|'member'|'viewer';me:Me;root?:string;refreshAuthority:()=>Promise<void>;children:ReactNode}) {
   const [status,setStatus] = useState('Connecting');
   const [realtime,setRealtime] = useState<Realtime|null>(null);
   const unresolved=useRef(new Map<string,string>());
   const base = `/api/v2/projects/${projectId}`;
+  const workspaceRoot = root || `/projects/${projectId}`;
   useEffect(() => { const connection = new Realtime(projectId,setStatus); setRealtime(connection); return () => { connection.close(); }; },[projectId]);
   const command = useCallback(async(operation:string,resource_id:string,payload:Data,id?:string)=>{
     const fingerprint=JSON.stringify([operation,resource_id,payload]);
@@ -20,7 +21,7 @@ export function ProjectProvider({projectId,role,me,refreshAuthority,children}:{p
     try{const result=await api(`${base}/commands`,'POST',{id:commandId,operation,resource_id,payload},undefined,commandResult);unresolved.current.delete(fingerprint);return result;}
     catch(reason){if(reason instanceof ApiError&&reason.status>=400&&reason.status<500)unresolved.current.delete(fingerprint);throw reason;}
   },[base]);
-  return <ProjectScopeContext.Provider value={{projectId,me,realtime,status,base,canWrite:role !== 'viewer',admin:role === 'admin',refreshAuthority,command}}>{children}</ProjectScopeContext.Provider>;
+  return <ProjectScopeContext.Provider value={{projectId,me,realtime,status,base,root:workspaceRoot,canWrite:role !== 'viewer',admin:role === 'admin',refreshAuthority,command}}>{children}</ProjectScopeContext.Provider>;
 }
 export function useProjectScope() { const project = useContext(ProjectScopeContext); if (!project) throw new Error('Project context missing'); return project; }
 export function ProjectConnection() {

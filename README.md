@@ -39,7 +39,7 @@ Buildr/provider connections are project-owned AES-256-GCM encrypted values bound
 
 ## Fresh setup
 
-The project-tenancy baseline is `backend/migrations/0001_project_tenancy.sql`. Later changes use forward migrations, including `0002_session_publications.sql`; run the migration binary against existing project-tenancy databases without resetting data. Earlier pre-project schema conversion remains unsupported. A past explicitly authorized local reset does not authorize any further local or production reset.
+The project-tenancy baseline is `backend/migrations/0001_project_tenancy.sql`. Later changes use forward migrations, including `0002_session_publications.sql` and `0003_bots_secrets.sql`; run the migration binary against existing project-tenancy databases without resetting data. Earlier pre-project schema conversion remains unsupported. A past explicitly authorized local reset does not authorize any further local or production reset.
 
 Requirements: Rust **1.91.0**, Node **22.12+**, Postgres 17+, Redis/Valkey and a Google OAuth web client. Inference needs a genuine model connection; remote coding additionally needs a genuine Buildr write-scoped PAT/quota. Private GitHub repositories need the appropriate Buildr GitHub App access. Remote checkout requires `/usr/bin/python3` on Buildr.
 
@@ -52,10 +52,11 @@ Copy `.env.example` into a private environment file:
 | `PUBLIC_URL` | Exact external origin; otherwise Render origin, then local loopback |
 | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | Genuine OAuth web-client credentials |
 | `REDIS_URL` | Private Redis/Valkey for fanout and presence |
-| `INTEGRATION_ENCRYPTION_KEY` | Base64-encoded **32 random bytes**, stable and privately backed up |
+| `INTEGRATION_ENCRYPTION_KEY` | Base64-encoded **32 random bytes**, stable and privately backed up for project integrations |
+| `SECRET_STORE_ENCRYPTION_KEY` | Separate base64-encoded **32 random bytes** for user Secrets Store values |
 | `WEB_ASSETS_DIR` | Defaults to `web/dist`; packaged image uses `/opt/starkbot/web` |
 
-Generate the encryption key with a secret manager or `openssl rand -base64 32`. Never commit it or provider credentials. Losing/changing it makes existing connections undecryptable. A new Render Blueprint generates a correctly encoded key.
+Generate both encryption keys with a secret manager or `openssl rand -base64 32`. Never commit them or provider credentials. Losing/changing either key makes its existing ciphertext undecryptable. A new Render Blueprint generates correctly encoded values.
 
 Register **`PUBLIC_URL/auth/google/callback`** as Google's exact redirect URI. For the running local app, use **`http://localhost:8080/auth/google/callback`** with `PUBLIC_URL=http://localhost:8080`. `localhost` and `127.0.0.1` are different origins; use the configured one consistently. Configure Google consent/test users appropriately.
 
@@ -77,7 +78,7 @@ unset MIGRATION_DATABASE_URL
 cargo run --locked -p starkbot-backend --bin web
 ```
 
-Sign in, create a project with only its name, and invite teammates. No model/Buildr credentials are needed to create projects, chat, tasks or saved sessions. New sessions default to OpenAI / GPT-6 Luna. Connect an OpenAI API key in that project's **Admin dashboard** before inference, or choose another provider/model from the dropdown and connect its key. Buildr remains separate and is needed for remote coding.
+Sign in and create a bot with a name and color. Each bot owns one persistent Agent Chat and can create child projects. No model/Buildr credentials are needed to create bots, projects, chat, tasks or saved sessions. New sessions default to OpenAI / GPT-6 Luna. Connect an OpenAI API key in the agent project's **Admin dashboard** before inference, or choose another provider/model from the dropdown and connect its key. Buildr remains separate and is needed for remote coding. The encrypted Secrets Store requires an explicit bot grant and `SECRET_STORE_ENCRYPTION_KEY`.
 
 - `/health/live`: process liveness, not acceptance.
 - `/health/ready`: database/schema and required Google configuration presence; not authentication/quota/capacity proof.

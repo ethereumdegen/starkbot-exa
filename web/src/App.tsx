@@ -2,14 +2,15 @@ import { useCallback, useEffect, useState, type ReactNode } from 'react';
 import { BrowserRouter, Link, Navigate, NavLink, Route, Routes, useLocation, useParams } from 'react-router-dom';
 import { z } from 'zod';
 import { ApiError, api, disconnect, errorText, native, nativeConnect, setCsrf } from './transport';
-import { meSchema, projectSchema, type Me } from './models';
+import { meSchema, projectSchema, botSchema, type Me } from './models';
 import { ErrorNotice, Loading, ProjectConnection, ProjectProvider, useAction, useDialogFocus, useMobileNavigation, useResource } from './state';
 import { ChatPage } from './Chat';
 import { AgentPage } from './Agent';
 import { BoardsPage } from './Boards';
 import { AdminDashboard, SettingsPage } from './Settings';
 import { ProjectPicker, ProjectWorkspace } from './Projects';
-
+import { BotPicker, BotProjects, BotUnavailable } from './Bots';
+import { SecretsPage } from './Secrets';
 export function App() { return <BrowserRouter><IdentityApp/></BrowserRouter>; }
 function IdentityApp() {
   const [me,setMe]=useState<Me|null>(null);const [loading,setLoading]=useState(true);const [error,setError]=useState('');
@@ -31,15 +32,18 @@ function IdentityApp() {
   if(loading)return <main className="welcome" role="status">Connecting to your workspace…</main>;
   const login=<Login error={error} connected={refresh} returnPath={location.pathname+location.search+location.hash}/>;
   return <Routes>
-    <Route path="/login" element={me?<Navigate to="/projects" replace/>:<Login error={error} connected={refresh}/>}/>
+    <Route path="/login" element={me?<Navigate to="/bots" replace/>:<Login error={error} connected={refresh}/>}/>
     <Route path="/invites/:token" element={<Invite me={me} refresh={refresh}/>}/>
-    <Route path="/device" element={me?(native?<main className="welcome"><h1>Approve in your browser</h1><p>Open the device verification URL in a browser signed in with Google. API keys cannot approve new credentials.</p></main>:<Device me={me}/>):login}/>
-    <Route path="/projects" element={me?<Shell me={me} logout={logout}><ProjectPicker me={me} refresh={refresh}/></Shell>:login}/>
+    <Route path="/device" element={me?(native?<main className="welcome"><h1>Approve in your browser</h1><p>Open the device verification URL in a browser signed in to Google. API keys cannot approve new credentials.</p></main>:<Device me={me}/>):login}/>
+    <Route path="/bots" element={me?<Shell me={me} logout={logout}><BotPicker me={me} refresh={refresh}/></Shell>:login}/>
+    <Route path="/bots/:botId/*" element={me?<BotRoute key={me.user.id} me={me} logout={logout} refresh={refresh}/>:login}/>
+    <Route path="/secrets" element={me?<Shell me={me} logout={logout}><SecretsPage/></Shell>:login}/>
+    <Route path="/projects" element={<Navigate to="/bots" replace/>}/>
     <Route path="/projects/:projectId/*" element={me?<ProjectRoute key={me.user.id} me={me} logout={logout} refresh={refresh}/>:login}/>
-    <Route path="*" element={<Navigate to={me?'/projects':'/login'} replace/>}/>
+    <Route path="*" element={<Navigate to={me?'/bots':'/login'} replace/>}/>
   </Routes>;
 }
-function Login({error,connected,returnPath='/projects'}:{error:string;connected:()=>Promise<void>;returnPath?:string}) {
+function Login({error,connected,returnPath='/bots'}:{error:string;connected:()=>Promise<void>;returnPath?:string}) {
   const action=useAction();const [baseUrl,setBaseUrl]=useState('https://');const [key,setKey]=useState('');
   return <main className="welcome"><div className="brand">S<span>starkbot</span></div><h1>Your team, in sync.</h1><p className="muted">Shared conversations, remote coding agents, and living task boards.</p><ErrorNotice message={error||action.error}/>{native?<form onSubmit={event=>{event.preventDefault();void action.run(async()=>{await nativeConnect(baseUrl,key);setKey('');await connected();});}}><label>Server origin<input type="url" required value={baseUrl} onChange={e=>setBaseUrl(e.target.value)} placeholder="https://your-workspace.example"/></label><label>Project API key<input type="password" required autoComplete="off" value={key} onChange={e=>setKey(e.target.value)}/></label><button className="primary" disabled={action.busy}>Connect securely</button><p className="muted">Create a scoped key in browser project settings. Credentials stay in the operating system keychain.</p></form>:<a className="button primary" href={`/auth/google/start?return_to=${encodeURIComponent(returnPath)}`}>Continue with Google</a>}</main>;
 }
@@ -69,29 +73,44 @@ function ProjectRoute({me,logout,refresh}:{me:Me;logout:()=>Promise<void>;refres
     <Route path="*" element={<main className="workspace project-picker"><h1>Page not found</h1><Link to={`/projects/${valid.id}/agent`}>Open Agent Chat</Link></main>}/>
   </Routes></Shell></ProjectWorkspace></ProjectProvider>;
 }
+function BotRoute({me,logout,refresh}:{me:Me;logout:()=>Promise<void>;refresh:()=>Promise<void>}) {
+  const {botId}=useParams();const bot=useResource(botId?`/api/v2/bots/${encodeURIComponent(botId)}`:null,botSchema);
+  if(bot.error)return <Shell me={me} logout={logout}><BotUnavailable error={bot.error}/></Shell>;
+  if(!bot.data)return <Shell me={me} logout={logout}><Loading loading/></Shell>;
+  const valid=bot.data;
+  const root=`/bots/${valid.id}`;
+  return <ProjectProvider key={`${me.user.id}:${valid.id}:${valid.role}`} me={me} projectId={valid.agent_project.id} role={valid.role} root={root} refreshAuthority={async()=>{await Promise.all([refresh(),bot.refresh()]);}}><ProjectWorkspace project={valid.agent_project}><Shell me={me} project={valid.agent_project} bot={valid} rootPath={root} logout={logout}><Routes>
+    <Route index element={<Navigate to="agent" replace/>}/>
+    <Route path="agent/:sessionId?" element={<AgentPage/>}/>
+    <Route path="projects" element={<BotProjects bot={valid}/>}/>
+    <Route path="*" element={<main className="workspace project-picker"><h1>Page not found</h1><Link to={`${root}/agent`}>Open Agent Chat</Link></main>}/>
+  </Routes></Shell></ProjectWorkspace></ProjectProvider>;
+}
 function preference(key:string,fallback:string){try{return localStorage.getItem(key)||fallback;}catch{return fallback;}}
-function Shell({me,project,logout,children}:{me:Me;project?:z.infer<typeof projectSchema>;logout:()=>Promise<void>;children:ReactNode}) {
+function Shell({me,project,bot,rootPath,logout,children}:{me:Me;project?:z.infer<typeof projectSchema>;bot?:z.infer<typeof botSchema>;rootPath?:string;logout:()=>Promise<void>;children:ReactNode}) {
   const action=useAction();const [collapsed,setCollapsed]=useState(()=>preference('starkbot-sidebar-collapsed',window.matchMedia('(max-width:700px)').matches?'true':'false')==='true');const [theme,setTheme]=useState(()=>preference('starkbot-theme','dark'));
   const mobile=useMobileNavigation();const [navigationOpen,setNavigationOpen]=useState(false);const location=useLocation();
   const navigation=useDialogFocus(mobile&&navigationOpen,()=>setNavigationOpen(false),'mobile-navigation-toggle');
   useEffect(()=>{setNavigationOpen(false);},[location.pathname,location.search,mobile]);
   useEffect(()=>{try{localStorage.setItem('starkbot-sidebar-collapsed',String(collapsed));}catch{}},[collapsed]);
   useEffect(()=>{document.documentElement.dataset.theme=theme;try{localStorage.setItem('starkbot-theme',theme);}catch{}},[theme]);
-  const root=project?`/projects/${project.id}`:null;
+  const root=project?(rootPath||`/projects/${project.id}`):null;const home=bot?`/bots/${bot.id}`:'/bots';const title=bot?.name||project?.name||'Your bots';
+  const areas=bot?([['agent','Agent Chat','agent'],['projects','Projects','project']] as const):([['agent','Agent Chat','agent'],['tasks','Tasks','tasks'],['chat','Chat','chat']] as const);
   return <div className={`app-shell${collapsed?' primary-collapsed':''}${navigationOpen?' mobile-navigation-open':''}`}>
     <header className="mobile-shell-header" inert={mobile&&navigationOpen}>
       <button id="mobile-navigation-toggle" aria-label="Open navigation" aria-controls="primary-navigation" aria-expanded={navigationOpen} aria-haspopup="dialog" onClick={()=>setNavigationOpen(true)}><NavIcon name="menu"/><span>Menu</span></button>
-      <Link className="mobile-project-link" to="/projects" aria-label={project?`${project.name}: select or create a project`:'Select or create a project'}><span className="mobile-project-caption">Project</span><strong>{project?.name||'Select a project'}</strong></Link>
+      <Link className="mobile-project-link" to={home} aria-label={title}><span className="mobile-project-caption">{bot?'Bot':'Workspace'}</span><strong>{title}</strong></Link>
     </header>
     {mobile&&navigationOpen&&<div className="primary-backdrop" aria-hidden="true" onClick={()=>setNavigationOpen(false)}/>}
     <aside id="primary-navigation" ref={navigation} className="primary-sidebar" aria-label="Main navigation" role={mobile&&navigationOpen?'dialog':undefined} aria-modal={mobile&&navigationOpen?true:undefined} tabIndex={-1} onClick={event=>{if(mobile&&event.target instanceof Element&&event.target.closest('a[href]'))setNavigationOpen(false);}}>
-    <Link className="brand" to="/projects" aria-label="starkbot projects">S<span>starkbot</span></Link>
+    <Link className="brand" to={home} aria-label="starkbot bots">S<span>starkbot</span></Link>
     <button className="mobile-nav-close" onClick={()=>setNavigationOpen(false)}>Close navigation <span aria-hidden="true">×</span></button>
     <button className="sidebar-collapse" aria-label={collapsed?'Expand navigation':'Collapse navigation'} aria-expanded={!collapsed} aria-controls="primary-links" onClick={()=>setCollapsed(value=>!value)}><span aria-hidden="true">{collapsed?'»':'«'}</span><span className="primary-label">Collapse</span></button>
-    <nav id="primary-links"><Link className="primary-pill project-pill" to="/projects" title={project?.name||'Select a project'} aria-label={project?`${project.name}: select or create a project`:'Select or create a project'}><NavIcon name="project"/><span className="primary-label">{project?.name||'Select project'}</span></Link>
-      {([['agent','Agent Chat'],['tasks','Tasks'],['chat','Chat']] as const).map(([area,label])=>root?<NavLink key={area} className={({isActive})=>`primary-pill${isActive?' active':''}`} to={`${root}/${area}`} title={label} aria-label={label}><NavIcon name={area}/><span className="primary-label">{label}</span></NavLink>:<span className="primary-pill disabled" key={area} aria-disabled="true" aria-label={`${label}: select a project first`} title="Select a project first"><NavIcon name={area}/><span className="primary-label">{label}</span></span>)}
-      {root&&project?.role==='admin'&&<NavLink className="primary-pill" to={`${root}/admin`} title="Admin dashboard" aria-label="Admin dashboard"><NavIcon name="settings"/><span className="primary-label">Admin dashboard</span></NavLink>}
-    </nav><div className="primary-bottom">{root&&<NavLink className="primary-pill" to={`${root}/settings`} title="Project settings" aria-label="Project settings"><NavIcon name="settings"/><span className="primary-label">Settings</span></NavLink>}
+    <nav id="primary-links"><Link className="primary-pill project-pill" to={home} title={title} aria-label={title}><NavIcon name="project"/><span className="primary-label">{title}</span></Link>
+      {areas.map(([area,label,icon])=>root?<NavLink key={area} className={({isActive})=>`primary-pill${isActive?' active':''}`} to={`${root}/${area}`} title={label} aria-label={label}><NavIcon name={icon}/><span className="primary-label">{label}</span></NavLink>:null)}
+      {root&&!bot&&project?.role==='admin'&&<NavLink className="primary-pill" to={`${root}/admin`} title="Admin dashboard" aria-label="Admin dashboard"><NavIcon name="settings"/><span className="primary-label">Admin dashboard</span></NavLink>}
+    </nav><div className="primary-bottom">{root&&!bot&&<NavLink className="primary-pill" to={`${root}/settings`} title="Project settings" aria-label="Project settings"><NavIcon name="settings"/><span className="primary-label">Settings</span></NavLink>}
+      <Link className="primary-pill" to="/secrets" title="Secrets Store" aria-label="Secrets Store"><NavIcon name="settings"/><span className="primary-label">Secrets</span></Link>
       <span className="primary-account" title={`${me.user.display_name} (${me.user.email})`}>{me.user.display_name}</span>
       {project&&<ProjectConnection/>}
       <button className="primary-pill" aria-label={`Switch to ${theme==='dark'?'light':'dark'} theme`} title="Switch theme" onClick={()=>setTheme(theme==='dark'?'light':'dark')}><NavIcon name="theme"/><span className="primary-label">{theme==='dark'?'Light':'Dark'}</span></button>

@@ -11,9 +11,9 @@ const traceSchema=z.array(z.object({id:z.number().or(z.string()),kind:z.string()
 const contextSchema=z.object({context:z.string().optional(),chatMessage:z.string().optional()});
 const taskBoardSchema=z.object({note:z.object({board_id:z.string()})}),linkedBoardSchema=z.object({board:boardSchema});
 export function AgentPage(){
- const {base,projectId,canWrite}=useProjectScope();const project=useProject();const {sessionId}=useParams();const navigate=useProjectNavigate();const location=useLocation();const context=contextSchema.safeParse(location.state);
+ const {base,root,projectId,canWrite}=useProjectScope();const project=useProject();const {sessionId}=useParams();const navigate=useProjectNavigate();const location=useLocation();const context=contextSchema.safeParse(location.state);
  const mobile=useMobileNavigation();
- const root=`/projects/${project.id}/agent`;
+ const rootPath=`${root}/agent`;const botMode=root.startsWith('/bots/');
  const sessions=useResource(`${base}/sessions?limit=100`,sessionsSchema,'project',projectId,'id');
  const reads=useResource(`${base}/sessions/read-state?limit=100`,readSchema,'project',projectId,'read-state');
  const session=useResource(sessionId?`${base}/sessions/${sessionId}`:null,sessionSchema,'session',sessionId);
@@ -60,7 +60,8 @@ export function AgentPage(){
  useEffect(()=>{setMode(active?'queue':'turn');},[active?.id]);
  useEffect(()=>{if(!active)return;const timer=window.setInterval(()=>void Promise.all([runs.refresh(),transcript.refresh(),approvals.refresh(),inputs.refresh()]).catch(()=>{}),4000);return()=>clearInterval(timer);},[active?.id]);
  useEffect(()=>{if(!resourceId)return;let live=true;const mark=async()=>{if(document.visibilityState!=='visible')return;const read=await api(`${base}/sessions/${resourceId}/read`,'GET',undefined,undefined,sessionReadSchema);await transcript.refresh();if(live){await api(`${base}/sessions/${resourceId}/read`,'POST',{position:read.head});await reads.refresh();}};void mark().catch(()=>{});const timer=window.setInterval(()=>void mark().catch(()=>{}),3000);return()=>{live=false;clearInterval(timer);};},[resourceId,base]);
- const create=()=>void action.run(async()=>{const created=await api(`${base}/sessions`,'POST',{},undefined,sessionSchema);navigate(`${root}/${created.id}`,{state:context.success?context.data:null});await sessions.refresh();});
+ const create=()=>void action.run(async()=>{const created=await api(`${base}/sessions`,'POST',{},undefined,sessionSchema);navigate(`${rootPath}/${created.id}`,{state:context.success?context.data:null});await sessions.refresh();});
+ useEffect(()=>{if(!botMode||sessionId||sessions.loading)return;const existing=sessions.data?.find(item=>!item.archived)||sessions.data?.[0];if(existing){navigate(`${rootPath}/${existing.id}`,{replace:true});}else if(canWrite&&!action.busy){void action.run(async()=>{const created=await api(`${base}/sessions`,'POST',{},undefined,sessionSchema);navigate(`${rootPath}/${created.id}`,{replace:true});await sessions.refresh();});}},[botMode,sessionId,sessions.loading,sessions.data?.length,canWrite,base,rootPath,navigate]);
  const modelLocked=serverLocked||!!session.data?.run_status||!!runs.data?.length||!!transcript.data?.length;
  const modelChecking=runs.loading||transcript.loading||!!runs.error||!!transcript.error;
  useEffect(()=>{if(modelLocked){setProvider(session.data?.provider||'');setModel(session.data?.model||'');}},[modelLocked,session.data?.provider,session.data?.model]);
@@ -90,11 +91,11 @@ export function AgentPage(){
  if (session.data && session.data.id === sessionId && session.data.project_id && session.data.project_id !== project.id) return <Navigate replace to={{pathname:`/projects/${session.data.project_id}/agent/${sessionId}`,search:location.search,hash:location.hash}}/>;
  return <main className="workspace split agent-workspace">
   <SecondarySidebar label="Agent sessions">
-   <div className="section-title"><h2>Agent sessions</h2>{canWrite&&<button disabled={action.busy} onClick={create}>New session</button>}</div>
+   <div className="section-title"><h2>{botMode?'Agent context':'Agent sessions'}</h2>{canWrite&&!botMode&&<button disabled={action.busy} onClick={create}>New session</button>}</div>
    <label>Search<input value={search} placeholder="Sessions or task IDs…" onChange={e=>setSearch(e.target.value)}/></label>
    <details className="agent-session-filters"><summary>Session filters</summary><label className="check"><input type="checkbox" checked={archived} onChange={e=>setArchived(e.target.checked)}/>Include archived</label></details>
    <ErrorNotice message={sessions.error||reads.error}/>
-   {sessions.data?.filter(item=>item.project_id===project.id&&(archived||!item.archived)&&(!searchTerm||item.title.toLowerCase().includes(searchTerm)||item.task_id?.toLowerCase().includes(searchTerm))).map(item=><Link aria-current={item.id===sessionId?'page':undefined} className={`resource-link ${item.id===sessionId?'selected':''}`} key={item.id} to={`${root}/${item.id}`}><strong>{item.title||'Untitled session'}</strong><small>{item.provider||catalog.data?.default_provider||'Saved draft'} · {date(item.updated_at||item.created_at)}<br/>By {members.data?.find(member=>member.user_id===item.user_id)?.display_name||item.user_id||'Teammate'}</small><span className="badge">{position(reads.data?.find(read=>read.session_id===item.id)?.unread||'0')>0n?'Unread updates':item.run_status||'No runs'}</span></Link>)}
+   {sessions.data?.filter(item=>item.project_id===project.id&&(archived||!item.archived)&&(!searchTerm||item.title.toLowerCase().includes(searchTerm)||item.task_id?.toLowerCase().includes(searchTerm))).map(item=><Link aria-current={item.id===sessionId?'page':undefined} className={`resource-link ${item.id===sessionId?'selected':''}`} key={item.id} to={`${rootPath}/${item.id}`}><strong>{item.title||'Untitled session'}</strong><small>{item.provider||catalog.data?.default_provider||'Saved draft'} · {date(item.updated_at||item.created_at)}<br/>By {members.data?.find(member=>member.user_id===item.user_id)?.display_name||item.user_id||'Teammate'}</small><span className="badge">{position(reads.data?.find(read=>read.session_id===item.id)?.unread||'0')>0n?'Unread updates':item.run_status||'No runs'}</span></Link>)}
    {sessions.hasMore&&<button disabled={action.busy} onClick={()=>void action.run(async()=>{await Promise.all([sessions.loadMore(),reads.loadMore()]);})}>Load more sessions</button>}
   </SecondarySidebar>
   <section className="main-panel agent-main">

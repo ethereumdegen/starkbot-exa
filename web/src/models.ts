@@ -1,6 +1,7 @@
 import { z } from 'zod';
 export const projectSummary = z.object({id:z.string().uuid(),name:z.string(),role:z.enum(['admin','member','viewer'])});
-export const meSchema = z.object({user:z.object({id:z.string(),email:z.string(),display_name:z.string(),picture:z.string().nullish()}),projects:z.array(projectSummary),csrf_token:z.string().nullish()});
+export const botSummary = z.object({id:z.string().uuid(),name:z.string(),color:z.string(),role:z.enum(['admin','member','viewer']),agent_project_id:z.string().uuid()});
+export const meSchema = z.object({user:z.object({id:z.string(),email:z.string(),display_name:z.string(),picture:z.string().nullish()}),projects:z.array(projectSummary),bots:z.array(botSummary),csrf_token:z.string().nullish()});
 export type Me = z.infer<typeof meSchema>;
 export const memberSchema = z.object({id:z.string(),user_id:z.string(),role:z.string(),display_name:z.string().optional(),email:z.string().optional(),version:z.number().optional()}).passthrough();
 export const channelSchema = z.object({id:z.string().uuid(),name:z.string(),project_id:z.string().uuid(),read_position:z.string().regex(/^\d+$/).optional(),last_position:z.string().regex(/^\d+$/).optional(),unread_count:z.string().or(z.number()).optional()});
@@ -23,6 +24,11 @@ export const modelCatalogSchema = z.object({default_provider:z.string(),default_
 export type ModelCatalog = z.infer<typeof modelCatalogSchema>;
 export const projectSchema = projectSummary.extend({channel_id:z.string().uuid(),repo:z.string().nullish(),source_kind:z.enum(['repo','empty']),created_at:z.string()});
 export const projectListSchema=z.object({projects:z.array(projectSchema),has_more:z.boolean(),next_after:z.string().nullish()});
+export const botSchema = botSummary.extend({agent_project:projectSchema,projects:z.array(projectSchema)});
+export const botListSchema=z.object({bots:z.array(botSummary),has_more:z.boolean()});
+export const secretSchema=z.object({id:z.string().uuid(),name:z.string(),metadata:z.record(z.unknown()),key_version:z.number().int().positive(),created_at:z.string(),updated_at:z.string()});
+export const secretListSchema=z.array(secretSchema);
+export const secretGrantSchema=z.object({id:z.string().uuid(),scope:z.enum(['metadata','use']),expires_at:z.string().nullish(),created_at:z.string()});
 export const integrationSchema = z.object({id:z.string(),kind:z.string(),name:z.string(),version:z.number(),created_at:z.string()});
 export const toolSchema = z.object({id:z.string(),name:z.string(),arguments:z.unknown()});
 export const transcriptSchema = z.array(z.object({role:z.string(),text:z.string(),tool_calls:z.array(toolSchema).default([]),tool_call_id:z.string().nullish(),is_error:z.boolean().default(false),user_id:z.string().nullish(),author_name:z.string().nullish()}));

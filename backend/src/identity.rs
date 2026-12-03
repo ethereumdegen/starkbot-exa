@@ -372,7 +372,8 @@ async fn me(
     .fetch_one(state.pool()?)
     .await?;
     let projects = crate::projects::list_for_identity(&state, &identity).await?;
-    let mut value = json!({"user":{"id":user.try_get::<Uuid,_>("id")?,"email":user.try_get::<String,_>("email")?,"display_name":user.try_get::<String,_>("display_name")?,"picture":user.try_get::<Option<String>,_>("picture")?},"projects":projects,"csrf_token":null});
+    let bots = crate::bots::list_for_identity(&state, &identity).await?;
+    let mut value = json!({"user":{"id":user.try_get::<Uuid,_>("id")?,"email":user.try_get::<String,_>("email")?,"display_name":user.try_get::<String,_>("display_name")?,"picture":user.try_get::<Option<String>,_>("picture")?},"projects":projects,"bots":bots,"csrf_token":null});
     if identity.credential_kind == "session" {
         let token = read_cookie(&headers, "starkbot_session").ok_or_else(ApiError::unauthorized)?;
         value["csrf_token"] = json!(auth::csrf_token(&token));

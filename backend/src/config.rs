@@ -15,6 +15,7 @@ pub struct Config {
     pub google_client_secret: Option<String>,
     pub redis_url: Option<String>,
     pub encryption_key: Option<String>,
+    pub secrets_encryption_key: Option<String>,
     pub secure_cookies: bool,
     pub max_turns: usize,
     pub context_bytes: usize,
@@ -30,12 +31,14 @@ impl Config {
         let anthropic_key = optional("ANTHROPIC_API_KEY");
         let google_client_secret = optional("GOOGLE_CLIENT_SECRET");
         let encryption_key = optional("INTEGRATION_ENCRYPTION_KEY");
+        let secrets_encryption_key = optional("SECRET_STORE_ENCRYPTION_KEY");
         let secrets = [
             &buildr_api_key,
             &openai_key,
             &anthropic_key,
             &google_client_secret,
             &encryption_key,
+            &secrets_encryption_key,
         ]
         .into_iter()
         .filter_map(|s| s.clone())
@@ -65,6 +68,7 @@ impl Config {
             google_client_secret,
             redis_url: optional("REDIS_URL"),
             encryption_key,
+            secrets_encryption_key,
             secure_cookies,
             max_turns: 40,
             context_bytes: 196_608,

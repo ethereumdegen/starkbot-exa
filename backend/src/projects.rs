@@ -175,7 +175,13 @@ async fn create(
         .bind(id.to_string())
         .execute(&mut *tx)
         .await?;
-    sqlx::query("INSERT INTO projects(id,name,repo,source_kind,created_by) VALUES($1,$2,$3,$4,$5)")
+    sqlx::query("INSERT INTO bots(id,name,color,created_by) VALUES($1,$2,'#7c9cff',$3)")
+        .bind(id)
+        .bind(name)
+        .bind(identity.user_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("INSERT INTO projects(id,name,repo,source_kind,created_by,bot_id,is_agent_context) VALUES($1,$2,$3,$4,$5,$1,true)")
         .bind(id)
         .bind(name)
         .bind(&input.repo)
@@ -191,6 +197,12 @@ async fn create(
     .bind(identity.user_id)
     .execute(&mut *tx)
     .await?;
+    sqlx::query("INSERT INTO bot_memberships(id,bot_id,user_id,role) VALUES($1,$2,$3,'admin')")
+        .bind(Uuid::new_v4())
+        .bind(id)
+        .bind(identity.user_id)
+        .execute(&mut *tx)
+        .await?;
     // The project trigger creates exactly one same-name default channel in this transaction.
     let row = sqlx::query("SELECT p.id,p.name,p.repo,p.source_kind,p.created_at,c.id AS channel_id FROM projects p JOIN channels c ON c.project_id=p.id AND c.is_default WHERE p.id=$1")
         .bind(id)
