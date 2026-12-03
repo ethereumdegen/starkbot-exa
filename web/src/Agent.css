@@ -208,3 +208,10 @@
   .agent-composer textarea { min-height: 44px; max-height: min(100px, calc(var(--app-viewport-height, 100dvh) * .18)); }
   .agent-composer-footer { padding-top: .25rem; }
 }
+.agent-settings-route .agent-header{display:none}
+@media (max-width:700px),(max-width:1000px) and (pointer:coarse){
+  .agent-workspace>.agent-main{overflow:hidden}
+  .agent-settings-route>.agent-main{overflow-y:auto}
+  .agent-conversation-region{flex:1 1 64px;min-height:0}
+  .agent-bottom{background:var(--bg);border-top:1px solid var(--line);padding-top:.35rem}
+}
