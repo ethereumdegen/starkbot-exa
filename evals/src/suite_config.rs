@@ -195,6 +195,18 @@ impl Default for Expect {
     }
 }
 
+/// Ground truth handed to Jev as `facts.reference`. `command` runs locally once
+/// per suite run, before any agent turn (argv, no shell); a failing command
+/// aborts the run instead of grading against missing truth.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Reference {
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub command: Vec<String>,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct CaseConfig {
@@ -225,6 +237,8 @@ pub struct CaseConfig {
     pub judge: Vec<Question>,
     #[serde(default = "yes")]
     pub suite_questions: bool,
+    #[serde(default)]
+    pub reference: Option<Reference>,
 }
 
 /// Case settings after applying suite defaults.
@@ -243,6 +257,9 @@ pub struct ResolvedCase {
     pub archive_session: bool,
     pub expect: Expect,
     pub questions: Vec<Question>,
+    pub reference: Option<Reference>,
+    /// `reference` text plus command output, filled in when the run starts.
+    pub reference_facts: Option<String>,
 }
 
 fn default_api_key_env() -> String {
@@ -422,6 +439,18 @@ impl SuiteConfig {
             if case.expect.no_tools && !case.expect.tools.is_empty() {
                 bail!("{at}: expect.no_tools contradicts expect.tools");
             }
+            if let Some(reference) = &case.reference {
+                let text = reference.text.as_deref().map(str::trim);
+                if text == Some("")
+                    || (text.is_none() && reference.command.is_empty())
+                    || reference
+                        .command
+                        .first()
+                        .is_some_and(|c| c.trim().is_empty())
+                {
+                    bail!("{at}: reference needs non-empty text and/or a command argv");
+                }
+            }
             let mut question_ids = HashSet::new();
             for question in self.case_questions(case) {
                 validate_question(question).with_context(|| at.clone())?;
@@ -460,6 +489,8 @@ impl SuiteConfig {
                 archive_session: d.archive_sessions,
                 expect: case.expect.clone(),
                 questions: self.case_questions(case).cloned().collect(),
+                reference: case.reference.clone(),
+                reference_facts: None,
             })
             .collect()
     }

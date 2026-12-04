@@ -364,6 +364,8 @@ mod tests {
             archive_session: true,
             expect: Expect::default(),
             questions: vec![],
+            reference: None,
+            reference_facts: None,
         };
         let ledger = Arc::new(Ledger::default());
         let agent = BotAgent {

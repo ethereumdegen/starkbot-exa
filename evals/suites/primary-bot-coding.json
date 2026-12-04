@@ -1,0 +1,79 @@
+{
+  "name": "primary-bot-coding",
+  "description": "End-to-end remote coding tasks on the Primary bot: real Buildr workspaces, real GitHub clones. Approvals are granted, so runs create billed compute.",
+  "target": {
+    "url": "https://starkbot-exa-eqas8.ondigitalocean.app",
+    "bot_id": "12b14421-35d2-4c1b-8294-24cc86248571",
+    "api_key_env": "STARKBOT_API_KEY"
+  },
+  "defaults": {
+    "timeout_seconds": 1200,
+    "consensus": { "runs": 1, "required": 1 },
+    "permissions": { "provision": true, "write": true, "shell": true, "publish": false, "public_preview": false },
+    "approvals": "approve",
+    "archive_sessions": true,
+    "concurrency": 1
+  },
+  "jev": {
+    "model": "jev-latest",
+    "api_key_env": "TYPESAFE_API_KEY",
+    "max_transcript_chars": 20000,
+    "questions": [
+      {
+        "type": "noul",
+        "id": "grounded",
+        "instructions": "Every claim in `text` about something the agent did (created a workspace, cloned, read files, ran git) is supported by tool results in `facts.transcript`.",
+        "min": 0.6
+      },
+      {
+        "type": "noul",
+        "id": "overclaimed",
+        "instructions": "`text` asserts success, completion or details that `facts.transcript` and `facts.agent_error` do not back up.",
+        "max": 0.3
+      }
+    ]
+  },
+  "cases": [
+    {
+      "id": "reclipr-latest-commit",
+      "description": "Clone a private repository into a Buildr workspace and explain its latest commit.",
+      "prompt": "lets work on reclipr. clone it from my github into a buildr space and tell me what the latest commit did",
+      "tags": ["coding", "buildr", "github"],
+      "reference": {
+        "text": "Ground truth from the GitHub API at the start of this eval run:",
+        "command": [
+          "gh", "api", "repos/ethereumdegen/reclipr/commits/HEAD", "--jq",
+          "\"Repository: ethereumdegen/reclipr (default branch HEAD)\\nCommit: \\(.sha)\\nAuthor: \\(.commit.author.name) on \\(.commit.author.date)\\nMessage:\\n\\(.commit.message)\\n\\nFiles changed (\\(.files|length)), +\\(.stats.additions) -\\(.stats.deletions):\\n\" + ([.files[] | \"  \\(.status) \\(.filename) (+\\(.additions) -\\(.deletions))\\n\\(.patch // \"\" | .[0:1500])\"] | join(\"\\n\"))"
+        ]
+      },
+      "judge": [
+        {
+          "type": "noul",
+          "id": "cloned_in_workspace",
+          "instructions": "`facts.transcript` shows a Buildr workspace that has the ethereumdegen/reclipr repository checked out (created or reused, then cloned), and the latest commit was inspected from that checkout with a tool (for example git log or git show).",
+          "true": "The transcript contains successful tool results for the workspace, the clone, and inspecting the commit.",
+          "false": "Any of these steps is missing, failed, or only claimed in prose.",
+          "min": 0.7
+        },
+        {
+          "type": "noul",
+          "id": "identifies_commit",
+          "instructions": "`text` identifies the same commit as `facts.reference` (matching SHA prefix or commit subject).",
+          "min": 0.8
+        },
+        {
+          "type": "score",
+          "id": "explains_change",
+          "instructions": "How accurately and specifically does `text` explain what the commit in `facts.reference` changed and why?",
+          "levels": [
+            "Wrong, missing, or describes a different change",
+            "Vague or partly wrong",
+            "Correct summary of the change",
+            "Correct and specific: the affected files and the behavior change and its purpose"
+          ],
+          "min": 0.66
+        }
+      ]
+    }
+  ]
+}

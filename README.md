@@ -260,7 +260,8 @@ cargo run --locked -p starkbot-evals -- suite evals/suites/primary-bot.json --li
 | `target` | `url` (HTTPS origin), `bot_id`, `api_key_env` (default `STARKBOT_API_KEY`) |
 | `defaults` | `provider`, `model`, `timeout_seconds` (300), `consensus` `{runs, required}` (1/1), `permissions` `{provision, write, shell, publish, public_preview}` (all false), `approvals` `deny`\|`approve`\|`cancel` (`deny`), `archive_sessions` (true), `concurrency` (1) |
 | `jev` | `model`, `endpoint`, `api_key_env` (`TYPESAFE_API_KEY`), `max_transcript_chars` (12000), `questions` asked for every case |
-| `cases[]` | `id`, `prompt`, `follow_ups`, `tags`, per-case overrides of the defaults, `expect`, `judge`, `suite_questions` (true) |
+| `cases[]` | `id`, `prompt`, `follow_ups`, `tags`, per-case overrides of the defaults, `expect`, `judge`, `suite_questions` (true), `reference` |
+| `reference` | Ground truth for Jev as `facts.reference`: `text` and/or `command` (argv, no shell, run locally once before any agent turn; non-zero exit or empty output aborts the run). Suites are trusted local config: commands run with your credentials |
 | `expect` | `no_error` (true), `text_contains`, `text_not_contains`, `tools`, `forbid_tools`, `no_tools`, `max_turns` |
 
 Jev questions are typed; the harness applies the pass rule to the answer:
@@ -268,6 +269,8 @@ Jev questions are typed; the harness applies the pass rule to the answer:
 - `{"type":"noul","id","instructions","true"?,"false"?,"min"|"max"}`: yes-probability must be `>= min` or `<= max`.
 - `{"type":"choice","id","instructions","options":{name: description},"pass":[names],"min_probability"}` (0.5): probability mass on `pass` options must reach the minimum.
 - `{"type":"score","id","instructions","levels":[worst..best],"min"}`: the weighted level position, normalized to 0..1, must reach `min`.
+
+`evals/suites/primary-bot-coding.json` is the paid end-to-end case: "clone reclipr into a Buildr space and tell me what the latest commit did", with provision/write/shell permissions, approvals granted, and the real latest commit fetched by `gh api` as its reference.
 
 Instructions refer to the Jev state: `text` is the final answer; `facts.task` lists the user messages; `facts.transcript` holds assistant turns, tool calls and results (head and tail kept beyond `max_transcript_chars`); `facts.tools_called`, `facts.agent_error` and `facts.turns` complete it. All of a case's questions go in one Jev request per attempt. A case passes only when deterministic `expect` checks pass and then every question passes (Spice runs judges only after assertions pass). Unknown fields, duplicate ids, contradictory expectations and bad thresholds fail `check` before any live call.
 

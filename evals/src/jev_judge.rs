@@ -19,6 +19,7 @@ use std::{
 struct JudgeCase {
     messages: Vec<String>,
     questions: Vec<Question>,
+    reference: Option<String>,
 }
 
 pub struct JevJudge {
@@ -67,6 +68,7 @@ impl JevJudge {
                         JudgeCase {
                             messages,
                             questions: case.questions.clone(),
+                            reference: case.reference_facts.clone(),
                         },
                     )
                 })
@@ -77,7 +79,12 @@ impl JevJudge {
     }
 
     async fn judge(&self, case: &JudgeCase, output: &AgentOutput) -> Result<Judgment> {
-        let state = state(&case.messages, output, self.max_transcript_chars);
+        let state = state(
+            &case.messages,
+            case.reference.as_deref(),
+            output,
+            self.max_transcript_chars,
+        );
         let questions: Questions = case
             .questions
             .iter()
@@ -278,8 +285,14 @@ fn clip(text: &str, limit: usize) -> String {
 
 /// The state Jev reads. Question instructions may reference `text` (the final
 /// answer) and `facts.task`, `facts.transcript`, `facts.tools_called`,
-/// `facts.agent_error`, `facts.turns`.
-pub fn state(messages: &[String], output: &AgentOutput, max_transcript_chars: usize) -> State {
+/// `facts.agent_error`, `facts.turns`, plus `facts.reference` when the case
+/// defines ground truth.
+pub fn state(
+    messages: &[String],
+    reference: Option<&str>,
+    output: &AgentOutput,
+    max_transcript_chars: usize,
+) -> State {
     let task = messages
         .iter()
         .enumerate()
@@ -330,6 +343,7 @@ pub fn state(messages: &[String], output: &AgentOutput, max_transcript_chars: us
     ]
     .into_iter()
     .map(|(name, value)| (name.to_owned(), value))
+    .chain(reference.map(|reference| ("reference".to_owned(), reference.to_owned())))
     .collect();
     State::Detailed {
         text: if output.final_text.trim().is_empty() {
@@ -436,6 +450,8 @@ mod tests {
             archive_session: true,
             expect: Expect::default(),
             questions,
+            reference: None,
+            reference_facts: Some("Latest commit abc1234: Fix login redirect".into()),
         }
     }
 
@@ -520,6 +536,10 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("tool todo")
+        );
+        assert_eq!(
+            body["state"]["facts"]["reference"], "Latest commit abc1234: Fix login redirect",
+            "ground truth reaches the judge"
         );
 
         let records = ledger.take("case-a");

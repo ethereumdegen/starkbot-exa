@@ -5,7 +5,7 @@ use crate::{
     bot_agent::BotAgent,
     jev_judge::{self, JevJudge},
     ledger::Ledger,
-    suite_config::{ResolvedCase, SuiteConfig},
+    suite_config::{Reference, ResolvedCase, SuiteConfig},
 };
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -160,6 +160,44 @@ fn write_json(path: PathBuf, value: &Value) -> Result<()> {
     Ok(())
 }
 
+const REFERENCE_TIMEOUT: Duration = Duration::from_secs(60);
+const REFERENCE_LIMIT: usize = 20_000;
+
+/// Resolve a case's ground truth: static text plus the trimmed stdout of its
+/// command (argv, no shell). Any failure aborts before the agent is charged.
+pub async fn gather_reference(reference: &Reference) -> Result<String> {
+    let mut parts = vec![];
+    if let Some(text) = &reference.text {
+        parts.push(text.trim().to_owned());
+    }
+    if let Some((program, args)) = reference.command.split_first() {
+        let output = tokio::time::timeout(
+            REFERENCE_TIMEOUT,
+            tokio::process::Command::new(program)
+                .args(args)
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .with_context(|| format!("reference command {program} timed out"))?
+        .with_context(|| format!("run reference command {program}"))?;
+        if !output.status.success() {
+            bail!(
+                "reference command {:?} failed ({}): {}",
+                reference.command,
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if stdout.trim().is_empty() {
+            bail!("reference command {:?} printed nothing", reference.command);
+        }
+        parts.push(stdout.trim().chars().take(REFERENCE_LIMIT).collect());
+    }
+    Ok(parts.join("\n\n"))
+}
+
 pub async fn run(args: SuiteArgs) -> Result<()> {
     if !args.live {
         bail!(
@@ -167,7 +205,16 @@ pub async fn run(args: SuiteArgs) -> Result<()> {
         );
     }
     let config = SuiteConfig::load(&args.config)?;
-    let cases = select(&config, &args.cases)?;
+    let mut cases = select(&config, &args.cases)?;
+    for case in &mut cases {
+        if let Some(reference) = &case.reference {
+            case.reference_facts = Some(
+                gather_reference(reference)
+                    .await
+                    .with_context(|| format!("case {}: reference", case.id))?,
+            );
+        }
+    }
     let key = std::env::var(&config.target.api_key_env)
         .ok()
         .filter(|key| !key.trim().is_empty())
@@ -238,7 +285,7 @@ pub async fn run(args: SuiteArgs) -> Result<()> {
     let regressions = diff.as_ref().is_some_and(|diff| {
         diff.has_regressions() || (args.cases.is_empty() && !diff.removed.is_empty())
     });
-    let results = results(&config, project_id, &report, &ledger, diff.as_ref());
+    let results = results(&config, &cases, project_id, &report, &ledger, diff.as_ref());
     write_json(args.output.join("results.json"), &results)?;
     println!("results: {}", args.output.join("results.json").display());
     if report.failed > 0 || regressions {
@@ -262,6 +309,7 @@ pub async fn run(args: SuiteArgs) -> Result<()> {
 /// structured Jev answers.
 fn results(
     config: &SuiteConfig,
+    cases: &[ResolvedCase],
     project_id: Uuid,
     report: &SuiteReport,
     ledger: &Ledger,
@@ -269,11 +317,15 @@ fn results(
 ) -> Value {
     let mut judge_input = 0;
     let mut judge_output = 0;
-    let cases: Vec<Value> = report
+    let case_results: Vec<Value> = report
         .tests
         .iter()
         .map(|test| {
             let attempts = ledger.take(&test.test_id);
+            let reference = cases
+                .iter()
+                .find(|case| case.id == test.test_id)
+                .and_then(|case| case.reference_facts.as_deref());
             for judgment in attempts.iter().filter_map(|a| a.judgment.as_ref()) {
                 judge_input += judgment.input_tokens;
                 judge_output += judgment.output_tokens;
@@ -285,6 +337,7 @@ fn results(
                 "consensus": test.consensus,
                 "error": test.error,
                 "failed_assertions": test.assertion_results.iter().filter(|a| !a.passed).map(|a| json!({"description": a.description, "message": a.message})).collect::<Vec<_>>(),
+                "reference": reference,
                 "attempts": attempts,
             })
         })
@@ -297,6 +350,41 @@ fn results(
         "agent_usage": report.metrics.total_usage,
         "jev_usage": {"input_tokens": judge_input, "output_tokens": judge_output},
         "baseline": diff.map(|diff| json!({"regressions": diff.regressions, "newly_passing": diff.newly_passing, "added": diff.added, "removed": diff.removed, "score_delta": diff.score_delta, "pass_rate_delta": diff.pass_rate_delta})),
-        "cases": cases,
+        "cases": case_results,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reference(text: Option<&str>, command: &[&str]) -> Reference {
+        Reference {
+            text: text.map(Into::into),
+            command: command.iter().map(|part| (*part).to_owned()).collect(),
+        }
+    }
+
+    #[tokio::test]
+    async fn reference_combines_text_with_command_output_without_a_shell() {
+        let facts = gather_reference(&reference(
+            Some("Repository: owner/app"),
+            &["printf", "%s", "sha=abc123; $(not expanded)"],
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            facts,
+            "Repository: owner/app\n\nsha=abc123; $(not expanded)"
+        );
+    }
+
+    #[tokio::test]
+    async fn failing_or_silent_reference_commands_abort_the_run() {
+        let failed = gather_reference(&reference(None, &["sh", "-c", "echo boom >&2; exit 3"]))
+            .await
+            .unwrap_err();
+        assert!(format!("{failed:#}").contains("boom"));
+        assert!(gather_reference(&reference(None, &["true"])).await.is_err());
+    }
 }
