@@ -4,7 +4,8 @@ use crate::{
     http::HttpApi,
     bot_agent::BotAgent,
     jev_judge::{self, JevJudge},
-    ledger::Ledger,
+    ledger::{AttemptRecord, Ledger},
+    reporter::Reporter,
     suite_config::{Reference, ResolvedCase, SuiteConfig},
 };
 use anyhow::{Context, Result, bail};
@@ -60,6 +61,8 @@ pub struct SuiteArgs {
     pub baseline: Option<PathBuf>,
     pub live: bool,
     pub cases: Vec<String>,
+    /// Upload progress and results to the target's eval-runs API (bot Evals page).
+    pub upload: bool,
 }
 
 fn select(config: &SuiteConfig, wanted: &[String]) -> Result<Vec<ResolvedCase>> {
@@ -237,14 +240,35 @@ pub async fn run(args: SuiteArgs) -> Result<()> {
     let project_id = agent_project(&config.target.url, &key, config.target.bot_id).await?;
     let api = HttpApi::new(config.target.url.clone(), key, project_id).await?;
 
+    let target = json!({"url": config.target.url, "bot_id": config.target.bot_id, "agent_project_id": project_id});
     private_directory(&args.output)?;
     fs::create_dir(args.output.join("traces"))?;
     write_json(
         args.output.join("config.json"),
-        &json!({"suite": config.name, "source": args.config, "target": {"url": config.target.url, "bot_id": config.target.bot_id, "agent_project_id": project_id}, "jev": {"model": config.jev.model, "endpoint": config.jev.endpoint}, "cases": cases}),
+        &json!({"suite": config.name, "source": args.config, "target": target, "jev": {"model": config.jev.model, "endpoint": config.jev.endpoint}, "cases": cases}),
     )?;
 
     let ledger = Arc::new(Ledger::default());
+    let progress = {
+        let (suite, target, cases, ledger) =
+            (config.name.clone(), target.clone(), cases.clone(), ledger.clone());
+        move || progress(&suite, &target, &cases, &ledger)
+    };
+    let reporter = if args.upload {
+        Reporter::start(api.clone(), &config.name, &progress())
+            .await
+            .map(Arc::new)
+    } else {
+        None
+    };
+    if let Some(reporter) = &reporter {
+        println!(
+            "live results: {}/bots/{}/evals/{}",
+            config.target.url.trim_end_matches('/'),
+            config.target.bot_id,
+            reporter.id()
+        );
+    }
     let agent = Arc::new(BotAgent {
         api,
         bot_id: config.target.bot_id,
@@ -271,37 +295,97 @@ pub async fn run(args: SuiteArgs) -> Result<()> {
             ledger.clone(),
         )?));
     }
-    let report = runner
-        .run(
-            suite(&config.name, cases.iter().map(spice_case).collect()),
-            agent,
-        )
-        .await;
-    report.save_to_file(&args.output.join("report.json"))?;
+    let mut verdict = None;
+    let work = async {
+        let report = runner
+            .run(
+                suite(&config.name, cases.iter().map(spice_case).collect()),
+                agent,
+            )
+            .await;
+        report.save_to_file(&args.output.join("report.json"))?;
 
-    let diff = previous.map(|previous| report.diff_against(&previous));
-    // A --case subset legitimately omits baseline cases; only a full run treats
-    // a missing case as a regression.
-    let regressions = diff.as_ref().is_some_and(|diff| {
-        diff.has_regressions() || (args.cases.is_empty() && !diff.removed.is_empty())
-    });
-    let results = results(&config, &cases, project_id, &report, &ledger, diff.as_ref());
-    write_json(args.output.join("results.json"), &results)?;
-    println!("results: {}", args.output.join("results.json").display());
-    if report.failed > 0 || regressions {
-        bail!(
-            "{} of {} cases failed{}; see {}",
-            report.failed,
-            report.total,
-            if regressions {
-                " (baseline regression)"
-            } else {
-                ""
-            },
-            args.output.join("results.json").display()
-        );
+        let diff = previous.map(|previous| report.diff_against(&previous));
+        // A --case subset legitimately omits baseline cases; only a full run treats
+        // a missing case as a regression.
+        let regressions = diff.as_ref().is_some_and(|diff| {
+            diff.has_regressions() || (args.cases.is_empty() && !diff.removed.is_empty())
+        });
+        let results = results(&config, &cases, &target, &report, &ledger, diff.as_ref());
+        write_json(args.output.join("results.json"), &results)?;
+        println!("results: {}", args.output.join("results.json").display());
+        if report.failed > 0 || regressions {
+            verdict = Some(format!(
+                "{} of {} cases failed{}; see {}",
+                report.failed,
+                report.total,
+                if regressions {
+                    " (baseline regression)"
+                } else {
+                    ""
+                },
+                args.output.join("results.json").display()
+            ));
+        }
+        Ok((results, report.failed > 0 || regressions))
+    };
+    Reporter::track(reporter, ledger.clone(), progress, work).await?;
+    if let Some(verdict) = verdict {
+        bail!(verdict);
     }
     Ok(())
+}
+
+fn case_entry(case: &ResolvedCase, attempts: &[AttemptRecord]) -> Value {
+    json!({
+        "id": case.id,
+        "prompt": case.prompt,
+        "reference": case.reference_facts,
+        "consensus": {"runs": case.consensus.runs, "required": case.consensus.required},
+        "attempts": attempts,
+    })
+}
+
+fn jev_usage(attempts: &[AttemptRecord], input: &mut u64, output: &mut u64) {
+    for judgment in attempts.iter().filter_map(|a| a.judgment.as_ref()) {
+        *input += judgment.input_tokens;
+        *output += judgment.output_tokens;
+    }
+}
+
+/// The results document while cases still run: every attempt recorded so far,
+/// no verdicts yet (`passed`/`score` stay null until Spice decides).
+fn progress(suite: &str, target: &Value, cases: &[ResolvedCase], ledger: &Ledger) -> Value {
+    let (mut judge_input, mut judge_output) = (0, 0);
+    let (mut agent_input, mut agent_output) = (0, 0);
+    let mut recorded = 0;
+    let case_results: Vec<Value> = cases
+        .iter()
+        .map(|case| {
+            let attempts = ledger.snapshot(&case.id);
+            recorded += attempts.len();
+            jev_usage(&attempts, &mut judge_input, &mut judge_output);
+            for usage in attempts.iter().filter_map(|a| a.usage.as_ref()) {
+                agent_input += usage.input_tokens.unwrap_or(0);
+                agent_output += usage.output_tokens.unwrap_or(0);
+            }
+            let mut entry = case_entry(case, &attempts);
+            entry["passed"] = Value::Null;
+            entry["score"] = Value::Null;
+            entry["error"] = Value::Null;
+            entry["failed_assertions"] = json!([]);
+            entry
+        })
+        .collect();
+    json!({
+        "suite": suite,
+        "target": target,
+        "totals": {"cases": cases.len(), "passed": 0, "failed": 0, "pass_rate": null, "score": null, "attempts": recorded, "planned_attempts": cases.iter().map(|case| case.consensus.runs).sum::<usize>()},
+        "agent_usage": {"input_tokens": agent_input, "output_tokens": agent_output, "total_tokens": agent_input + agent_output},
+        "jev_usage": {"input_tokens": judge_input, "output_tokens": judge_output},
+        "baseline": null,
+        "cases": case_results,
+    })
 }
 
 /// One document an outer improvement loop can read without joining files:
@@ -310,7 +394,7 @@ pub async fn run(args: SuiteArgs) -> Result<()> {
 fn results(
     config: &SuiteConfig,
     cases: &[ResolvedCase],
-    project_id: Uuid,
+    target: &Value,
     report: &SuiteReport,
     ledger: &Ledger,
     diff: Option<&spice_framework::SuiteDiff>,
@@ -321,31 +405,24 @@ fn results(
         .tests
         .iter()
         .map(|test| {
-            let attempts = ledger.take(&test.test_id);
-            let reference = cases
-                .iter()
-                .find(|case| case.id == test.test_id)
-                .and_then(|case| case.reference_facts.as_deref());
-            for judgment in attempts.iter().filter_map(|a| a.judgment.as_ref()) {
-                judge_input += judgment.input_tokens;
-                judge_output += judgment.output_tokens;
-            }
-            json!({
-                "id": test.test_id,
-                "passed": test.passed,
-                "score": test.score,
-                "consensus": test.consensus,
-                "error": test.error,
-                "failed_assertions": test.assertion_results.iter().filter(|a| !a.passed).map(|a| json!({"description": a.description, "message": a.message})).collect::<Vec<_>>(),
-                "reference": reference,
-                "attempts": attempts,
-            })
+            let attempts = ledger.snapshot(&test.test_id);
+            jev_usage(&attempts, &mut judge_input, &mut judge_output);
+            let mut entry = match cases.iter().find(|case| case.id == test.test_id) {
+                Some(case) => case_entry(case, &attempts),
+                None => json!({"id": test.test_id, "attempts": attempts}),
+            };
+            entry["passed"] = json!(test.passed);
+            entry["score"] = json!(test.score);
+            entry["consensus"] = json!(test.consensus);
+            entry["error"] = json!(test.error);
+            entry["failed_assertions"] = test.assertion_results.iter().filter(|a| !a.passed).map(|a| json!({"description": a.description, "message": a.message})).collect();
+            entry
         })
         .collect();
     json!({
         "suite": config.name,
         "timestamp": report.timestamp,
-        "target": {"url": config.target.url, "bot_id": config.target.bot_id, "agent_project_id": project_id},
+        "target": target,
         "totals": {"cases": report.total, "passed": report.passed, "failed": report.failed, "pass_rate": report.pass_rate, "score": report.score},
         "agent_usage": report.metrics.total_usage,
         "jev_usage": {"input_tokens": judge_input, "output_tokens": judge_output},

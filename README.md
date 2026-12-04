@@ -271,7 +271,7 @@ cargo run --locked -p starkbot-evals -- check evals/suites/primary-bot.json   # 
 export STARKBOT_API_KEY=sbe_...      # key from the bot's API keys page
 export TYPESAFE_API_KEY=...          # Jev; required whenever a case has questions
 cargo run --locked -p starkbot-evals -- suite evals/suites/primary-bot.json --live \
-  --output /private/run-2 [--baseline /private/run-1/report.json] [--case direct-answer]...
+  --output /private/run-2 [--baseline /private/run-1/report.json] [--case direct-answer]... [--no-upload]
 ```
 
 | Field | Meaning |
@@ -293,7 +293,15 @@ Jev questions are typed; the harness applies the pass rule to the answer:
 
 Instructions refer to the Jev state: `text` is the final answer; `facts.task` lists the user messages; `facts.transcript` holds assistant turns, tool calls and results (head and tail kept beyond `max_transcript_chars`); `facts.tools_called`, `facts.agent_error` and `facts.turns` complete it. All of a case's questions go in one Jev request per attempt. A case passes only when deterministic `expect` checks pass and then every question passes (Spice runs judges only after assertions pass). Unknown fields, duplicate ids, contradictory expectations and bad thresholds fail `check` before any live call.
 
-Output directory: `report.json` (Spice report, usable as `--baseline`), `traces/`, `config.json` (resolved cases, no secrets) and `results.json`, which is meant for automated improvement loops: per case `passed`, `score`, `failed_assertions`, and every attempt with `session_url`, run IDs and statuses, `final_text`, `tools_called`, `approvals`, token `usage`, and a `judgment` holding each question's `value`, `requirement`, `passed` and raw Jev `answer`; plus `agent_usage`, `jev_usage` and the `baseline` diff. The command exits nonzero when a case fails or, on a full run, when a baseline case regresses or disappears.
+Output directory: `report.json` (Spice report, usable as `--baseline`), `traces/`, `config.json` (resolved cases, no secrets) and `results.json`, which is meant for automated improvement loops: per case `prompt`, `passed`, `score`, `failed_assertions`, and every attempt with `session_url`, run IDs and statuses, `final_text`, `tools_called`, `approvals`, token `usage`, and a `judgment` holding each question's `value`, `requirement`, `passed` and raw Jev `answer`; plus `agent_usage`, `jev_usage` and the `baseline` diff. The command exits nonzero when a case fails or, on a full run, when a baseline case regresses or disappears.
+
+#### Evals page
+
+Unless `--no-upload` is given, `suite` also records the run on the target so the bot's **Evals** page (`/bots/{bot_id}/evals`) shows it live; the URL is printed at start. It creates a `running` eval run with the case list, replaces its results after every recorded attempt and every Jev verdict (uploads run beside the eval and never delay it), and finishes it with the final `results.json` as `passed`/`failed`, or `error` with the partial results when the harness itself fails. A failed upload only prints a warning: it never fails or changes the eval, and local files stay authoritative. A run killed mid-way stays `running`.
+
+The page lists runs newest first (suite, start, status, passed/total, score, Jev tokens). A run's page shows totals, agent and Jev token usage and the baseline diff, then per case its verdict, failed assertions, collapsible ground-truth reference and every attempt: a link to the archived session transcript, run statuses, the rendered final answer, tools called, approval decisions, notes, judge errors and a Jev table with each question's measured value (0..1), pass rule, result and expandable raw answer (choice probabilities, score legend). Running runs refresh every 5 seconds.
+
+API (project-scoped, OpenAPI tag `Evals`): `POST /api/v2/projects/{id}/eval-runs` `{suite, status, results}` and `PUT …/eval-runs/{run_id}` `{status, results}` need control authority; only the creating credential or a project admin may update, and a run stops accepting updates once `passed`, `failed` or `error`. `GET …/eval-runs?limit=` returns summaries, `GET …/eval-runs/{run_id}` the full document; any member (including viewers and read keys) may read. `results` must be an object with a `cases` array and a `totals` object, at most 4 MiB (`413` otherwise). Rows live in `eval_runs` under project RLS.
 
 ## Verification
 

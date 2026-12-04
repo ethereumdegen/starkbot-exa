@@ -1,6 +1,7 @@
 //! Per-attempt evidence shared by the bot agent adapter and the Jev judge.
 //! Spice keeps only the last attempt of a case; the ledger keeps every one,
-//! with session links and structured Jev answers, for `results.json`.
+//! with session links and structured Jev answers, for `results.json` and the
+//! live eval-run upload.
 use serde::Serialize;
 use serde_json::Value;
 use spice_framework::Usage;
@@ -58,6 +59,8 @@ pub struct AttemptRecord {
 #[derive(Default)]
 pub struct Ledger {
     attempts: Mutex<BTreeMap<String, Vec<AttemptRecord>>>,
+    /// Signalled after every recorded attempt and judge outcome (live uploads).
+    changed: tokio::sync::Notify,
 }
 
 impl Ledger {
@@ -69,6 +72,8 @@ impl Ledger {
     pub fn record(&self, case: &str, record: AttemptRecord) {
         let mut attempts = self.attempts.lock().unwrap_or_else(|e| e.into_inner());
         attempts.entry(case.to_owned()).or_default().push(record);
+        drop(attempts);
+        self.changed.notify_one();
     }
     /// Attach a judge outcome to the case's latest attempt: Spice judges an
     /// attempt's output before starting that case's next attempt.
@@ -80,9 +85,45 @@ impl Ledger {
                 Err(error) => last.judge_error = Some(error),
             }
         }
+        drop(attempts);
+        self.changed.notify_one();
     }
-    pub fn take(&self, case: &str) -> Vec<AttemptRecord> {
-        let mut attempts = self.attempts.lock().unwrap_or_else(|e| e.into_inner());
-        attempts.remove(case).unwrap_or_default()
+    /// Every attempt of a case so far; the ledger keeps them.
+    pub fn snapshot(&self, case: &str) -> Vec<AttemptRecord> {
+        let attempts = self.attempts.lock().unwrap_or_else(|e| e.into_inner());
+        attempts.get(case).cloned().unwrap_or_default()
+    }
+    /// Resolves after the next change; changes made while nobody waits are
+    /// coalesced into one wake-up.
+    pub async fn changed(&self) {
+        self.changed.notified().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn snapshots_keep_attempts_and_changes_wake_waiters() {
+        let ledger = Ledger::default();
+        ledger.record("a", crate::bot_agent::empty_attempt(1));
+        ledger.judge("a", Err("jev down".into()));
+        // Both changes happened without a waiter: one coalesced wake-up.
+        tokio::time::timeout(std::time::Duration::from_secs(1), ledger.changed())
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), ledger.changed())
+                .await
+                .is_err()
+        );
+        for _ in 0..2 {
+            let attempts = ledger.snapshot("a");
+            assert_eq!(attempts.len(), 1);
+            assert_eq!(attempts[0].judge_error.as_deref(), Some("jev down"));
+        }
+        assert_eq!(ledger.next_attempt("a"), 2, "snapshots do not drain the ledger");
+        assert!(ledger.snapshot("missing").is_empty());
     }
 }

@@ -23,6 +23,8 @@ mod publication_tests;
 mod checkout_tests;
 #[path = "bot_workspace_tests.rs"]
 mod bot_workspace_tests;
+#[path = "eval_run_tests.rs"]
+mod eval_run_tests;
 #[path = "migration_tests.rs"]
 mod migration_tests;
 use crate::store::{self, Fence};

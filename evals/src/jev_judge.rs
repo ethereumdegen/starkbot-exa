@@ -543,7 +543,7 @@ mod tests {
             "ground truth reaches the judge"
         );
 
-        let records = ledger.take("case-a");
+        let records = ledger.snapshot("case-a");
         let judgment = records[0].judgment.as_ref().unwrap();
         assert!(!judgment.passed);
         assert_eq!(judgment.input_tokens, 300);

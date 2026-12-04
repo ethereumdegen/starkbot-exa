@@ -435,7 +435,7 @@ mod tests {
         assert!(*stub.archived.lock().unwrap());
         assert_eq!(output.error, None);
         assert_eq!(output.tool_names(), ["workspace_create"]);
-        let attempt = &ledger.take("denied")[0];
+        let attempt = &ledger.snapshot("denied")[0];
         assert_eq!(attempt.approvals[0]["decision"], "denied");
         assert_eq!(attempt.runs[0].status, "succeeded");
         assert!(

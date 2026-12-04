@@ -3,6 +3,7 @@ mod collaboration;
 mod http;
 mod jev_judge;
 mod ledger;
+mod reporter;
 mod suite;
 mod suite_config;
 use anyhow::{Context, Result, bail};
@@ -67,6 +68,9 @@ enum Command {
         /// Run only these case ids (repeatable).
         #[arg(long = "case")]
         cases: Vec<String>,
+        /// Keep results local: do not upload progress and results to the bot's Evals page.
+        #[arg(long)]
+        no_upload: bool,
     },
 }
 fn present(name: &str) -> bool {
@@ -394,6 +398,7 @@ async fn main() {
             output,
             baseline,
             cases,
+            no_upload,
         } => {
             suite::run(suite::SuiteArgs {
                 config,
@@ -401,6 +406,7 @@ async fn main() {
                 baseline,
                 live,
                 cases,
+                upload: !no_upload,
             })
             .await
         }

@@ -5,6 +5,7 @@ pub mod auth;
 mod bots;
 mod collaboration;
 pub mod config;
+mod evals;
 mod identity;
 mod integrations;
 mod model_catalog;
@@ -183,7 +184,7 @@ fn routes(state: AppState) -> Router {
         .merge(skills::router())
         .merge(collaboration::router())
         .merge(realtime::router())
-        .nest("/api/v2/projects/{project_id}", api::router().merge(integrations::router()))
+        .nest("/api/v2/projects/{project_id}", api::router().merge(integrations::router()).merge(evals::router()))
         .route("/docs", get(|| async { Html("<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><title>Starkbot API</title><h1>Starkbot project API</h1><p><a href=\"/api/v2/openapi.json\">OpenAPI contract</a></p><p>Browser requests use revocable Google-backed sessions and CSRF protection. Native clients use project-bound Bearer keys. WebSockets: /api/v2/projects/{project_id}/realtime. Keys never belong in URL queries.</p></html>") }))
         .route("/health/live", get(api::live))
         .route("/health/ready", get(api::ready))
@@ -195,6 +196,7 @@ fn routes(state: AppState) -> Router {
             doc.merge(identity::IdentityDoc::openapi());
             doc.merge(projects::ProjectDoc::openapi());
             doc.merge(integrations::IntegrationDoc::openapi());
+            doc.merge(evals::EvalDoc::openapi());
             Json(doc)
         }))
         .nest_service("/assets", assets_service)
