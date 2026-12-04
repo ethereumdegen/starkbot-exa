@@ -12,6 +12,7 @@ struct Sink {
     leases: Mutex<Vec<(Uuid, Checkout)>>,
     attached: Mutex<Vec<Uuid>>,
     retired: Mutex<Vec<Uuid>>,
+    published: Mutex<Vec<(Uuid, String, Value)>>,
 }
 #[async_trait]
 impl RemoteEvents for Sink {
@@ -48,28 +49,34 @@ impl RemoteEvents for Sink {
         self.retired.lock().unwrap().push(workspace);
         Ok(())
     }
+    async fn publication_state(&self, workspace: Uuid) -> Result<Option<Value>> {
+        let saved = self.saved.lock().unwrap().clone();
+        Ok(saved.filter(|s| s["phase"] == "publication" && s["workspace_id"] == json!(workspace)))
+    }
+    async fn publish_checkout(&self, workspace: Uuid, dir: &str, publication: &Value) -> Result<()> {
+        self.published.lock().unwrap().push((workspace, dir.to_owned(), publication.clone()));
+        Ok(())
+    }
 }
 fn tool(name: &str, arguments: Value) -> ToolCall {
     ToolCall { id: format!("call-{}", Uuid::new_v4().simple()), name: name.into(), arguments }
 }
 const SESSION: Uuid = Uuid::from_u128(7);
+/// A session attached to its bot's `workspace`: the unpublished `app` checkout first,
+/// then the given cloned checkouts. Without a workspace, nothing is checked out.
 fn session(workspace: Option<Uuid>, checkouts: Vec<Checkout>) -> ToolContext {
     ToolContext {
         session_id: SESSION,
         run_id: Uuid::new_v4(),
-        repo: String::new(),
         workspace_id: workspace,
-        branch: None,
-        checkouts,
-        bot_session: false,
-        bot_workspace: None,
-        shared_workspace: false,
+        checkouts: workspace.map(|_| app()).into_iter().chain(checkouts).collect(),
+        bot_workspace: workspace,
     }
 }
 /// A recorded checkout cloned from the simulator's `main`, with a free lease.
 fn checkout(repo: &str, dir: &str, branch: Option<String>) -> Checkout {
     Checkout {
-        repo: repo.into(),
+        repo: Some(repo.into()),
         dir: dir.into(),
         branch,
         default_branch: Some("main".into()),
@@ -128,35 +135,43 @@ fn repo_clone_validates_owner_name_and_requires_write() {
 }
 
 #[test]
-fn repo_resolution_none_one_many_unknown_and_legacy() {
+fn repo_resolution_app_one_many_and_unknown() {
     let reclipr = checkout("ethereumdegen/reclipr", "reclipr", None);
     let other = checkout("acme/api", "api", Some(format!("starkbot/{}", Uuid::from_u128(7))));
+    // Before any clone the workspace's own app checkout is the only target.
     let none = session(Some(Uuid::new_v4()), vec![]);
-    assert_eq!(resolve_checkout(None, &none).unwrap(), None, "empty project without checkouts keeps app");
-    assert_eq!(resolve_checkout(Some("app"), &none).unwrap(), None);
+    assert_eq!(resolve_checkout(None, &none).unwrap(), &app());
+    assert_eq!(resolve_checkout(Some("app"), &none).unwrap(), &app());
     let error = resolve_checkout(Some("ethereumdegen/reclipr"), &none).unwrap_err().to_string();
-    assert!(error.contains("repo_clone"), "{error}");
+    assert!(error.contains("repo_clone") && error.contains("app (unpublished, no remote)"), "{error}");
+    // Without a workspace there is nothing to act in.
+    let error = resolve_checkout(None, &session(None, vec![])).unwrap_err().to_string();
+    assert!(error.contains("workspace_create"), "{error}");
+    // With one cloned repository it is the default; app stays reachable by name.
     let one = session(Some(Uuid::new_v4()), vec![reclipr.clone()]);
-    assert_eq!(resolve_checkout(None, &one).unwrap(), Some(&reclipr));
-    assert_eq!(resolve_checkout(Some("EthereumDegen/Reclipr"), &one).unwrap(), Some(&reclipr));
-    assert_eq!(resolve_checkout(Some("reclipr"), &one).unwrap(), Some(&reclipr));
+    assert_eq!(resolve_checkout(None, &one).unwrap(), &reclipr);
+    assert_eq!(resolve_checkout(Some("EthereumDegen/Reclipr"), &one).unwrap(), &reclipr);
+    assert_eq!(resolve_checkout(Some("reclipr"), &one).unwrap(), &reclipr);
+    assert_eq!(resolve_checkout(Some("app"), &one).unwrap(), &app());
     assert!(resolve_checkout(Some("acme/api"), &one).is_err(), "never-cloned repository is refused");
+    // Several remotes need repo.
     let many = session(Some(Uuid::new_v4()), vec![reclipr.clone(), other.clone()]);
     let error = resolve_checkout(None, &many).unwrap_err().to_string();
-    assert!(error.contains("ethereumdegen/reclipr") && error.contains("acme/api"), "{error}");
-    assert_eq!(resolve_checkout(Some("api"), &many).unwrap(), Some(&other));
-    let mut legacy = session(Some(Uuid::new_v4()), vec![]);
-    legacy.repo = "owner/project".into();
-    assert_eq!(resolve_checkout(None, &legacy).unwrap(), None);
-    assert_eq!(resolve_checkout(Some("OWNER/project"), &legacy).unwrap(), None);
-    assert!(resolve_checkout(Some("app"), &legacy).is_err());
+    assert!(error.contains("pass repo") && error.contains("ethereumdegen/reclipr") && error.contains("acme/api"), "{error}");
+    assert_eq!(resolve_checkout(Some("api"), &many).unwrap(), &other);
+    // Without remotes, several checkouts never silently pick one.
+    let extra = Checkout { repo: None, dir: "scratch".into(), ..app() };
+    let ambiguous = ToolContext { checkouts: vec![app(), extra], ..none.clone() };
+    assert!(resolve_checkout(None, &ambiguous).unwrap_err().to_string().contains("no checkout to act in"));
     // The approval binding carries the resolved target, not just the raw argument.
     assert_eq!(approval_target(&tool("write", json!({"path":"a","content":"b"})), &one),
         json!({"repo":"ethereumdegen/reclipr","dir":"reclipr","branch":null}));
     assert_eq!(approval_target(&tool("git", json!({"op":"push","repo":"api"})), &many),
         json!({"repo":"acme/api","dir":"api","branch":other.branch}));
+    assert_eq!(approval_target(&tool("bash", json!({"cmd":"ls"})), &none), json!({"repo":null,"dir":"app","branch":null}));
+    assert_eq!(approval_target(&tool("publish_repository", json!({"repo":"app"})), &one), json!({"repo":null,"dir":"app","branch":null}));
+    assert_eq!(approval_target(&tool("publication_snapshot", json!({"repo":"acme/web"})), &one), json!({"unresolved":"acme/web"}));
     assert_eq!(approval_target(&tool("repo_clone", json!({"repo":"acme/web"})), &none), json!({"repo":"acme/web"}));
-    assert_eq!(approval_target(&tool("bash", json!({"cmd":"ls"})), &legacy), json!({"repo":"owner/project","dir":null}));
     assert_eq!(approval_target(&tool("workspace_wake", json!({})), &one), Value::Null);
 }
 
@@ -196,9 +211,11 @@ async fn fresh_clone_is_recorded_once_and_read_only_tools_never_create_a_branch(
     assert!(sink.branches.lock().unwrap().is_empty());
     // A repository this session never cloned is refused before any remote effect.
     let refused = run(&executor, &tool("read", json!({"path":"README.md","repo":"acme/secret"})), &context, &sink).await.unwrap_err();
-    assert!(refused.to_string().contains("not a repository checkout of this session"), "{refused}");
+    assert!(refused.to_string().contains("not a checkout of this session's workspace"), "{refused}");
     let listed = run(&executor, &tool("repo_list", json!({})), &context, &sink).await.unwrap();
-    assert_eq!(listed.content["checkouts"], json!([{"repo":"ethereumdegen/reclipr","dir":"reclipr","branch":null,"default_branch":"main","lease_session_id":null}]));
+    assert_eq!(listed.content["checkouts"], json!([
+        {"repo":null,"dir":"app","branch":null,"default_branch":null,"lease_session_id":null},
+        {"repo":"ethereumdegen/reclipr","dir":"reclipr","branch":null,"default_branch":"main","lease_session_id":null}]));
     assert!(sink.leases.lock().unwrap().is_empty(), "read tools never take the lease");
 }
 
@@ -263,14 +280,10 @@ async fn failed_clone_records_nothing_and_interrupted_clone_is_indeterminate() {
 }
 
 #[tokio::test]
-async fn repo_clone_requires_an_empty_project_session_and_a_ready_workspace() {
+async fn repo_clone_requires_a_bound_ready_workspace() {
     let fake = FakeBuildr::start().await;
     let executor = executor(&fake);
     let sink = Sink::default();
-    let mut legacy = session(Some(fake.workspace), vec![]);
-    legacy.repo = "owner/project".into();
-    let refused = run(&executor, &tool("repo_clone", json!({"repo":"ethereumdegen/reclipr"})), &legacy, &sink).await.unwrap();
-    assert!(refused.is_error && refused.content["error"].as_str().unwrap().contains("workspace_clone"));
     fake.state.lock().unwrap().status = "hibernated".into();
     let error = run(&executor, &tool("repo_clone", json!({"repo":"ethereumdegen/reclipr"})), &session(Some(fake.workspace), vec![]), &sink).await.unwrap_err();
     assert!(error.to_string().contains("not ready"), "{error}");
@@ -289,7 +302,7 @@ async fn first_commit_lazily_creates_the_session_branch_and_push_is_restricted_t
     let early = run(&executor, &tool("git", json!({"op":"push","repo":"reclipr"})), &fresh, &sink).await.unwrap_err();
     assert!(early.to_string().contains("commit first"), "{early}");
     let other = run(&executor, &tool("git", json!({"op":"commit","message":"m","branch":"main"})), &fresh, &sink).await.unwrap_err();
-    assert!(other.to_string().contains("dedicated session branch"));
+    assert!(other.to_string().contains("this session's branch"), "{other}");
     assert!(fake.requests_to("POST", "/git").is_empty());
 
     let wrote = run(&executor, &tool("write", json!({"path":"NOTES.md","content":"notes\n","repo":"ethereumdegen/reclipr"})), &fresh, &sink).await.unwrap();
@@ -311,7 +324,7 @@ async fn first_commit_lazily_creates_the_session_branch_and_push_is_restricted_t
     assert_eq!(again.content["branch_created"], false);
     assert_eq!(sink.branches.lock().unwrap().len(), 1);
     let wrong = run(&executor, &tool("git", json!({"op":"push","branch":"main"})), &bound, &sink).await.unwrap_err();
-    assert!(wrong.to_string().contains("dedicated session branch"));
+    assert!(wrong.to_string().contains("this session's branch"), "{wrong}");
     let pushed = run(&executor, &tool("git", json!({"op":"push"})), &bound, &sink).await.unwrap();
     assert!(!pushed.is_error, "{:?}", pushed.content);
     assert_eq!(fake.state.lock().unwrap().pushed, vec![("reclipr".to_owned(), branch.clone())]);
@@ -336,13 +349,13 @@ async fn first_commit_lazily_creates_the_session_branch_and_push_is_restricted_t
 }
 
 #[tokio::test]
-async fn empty_project_dir_stays_verifiable_beside_checkouts_and_diff_selects_a_checkout() {
+async fn app_dir_stays_verifiable_beside_checkouts_and_diff_selects_a_checkout() {
     let fake = FakeBuildr::start().await;
     fake.seed_checkout("ethereumdegen/reclipr", "reclipr");
     fake.seed_checkout("acme/api", "api");
     let client = BuildrClient::new(&fake.url, "test-only-key").unwrap();
-    // Buildr now mirrors a checkout as the workspace repo; the empty project still verifies.
-    client.verify_workspace(fake.workspace, "").await.unwrap();
+    // Buildr mirrors a checkout as the workspace repo; the workspace still verifies.
+    assert_eq!(client.verify_workspace(fake.workspace).await.unwrap()["id"], json!(fake.workspace));
     let executor = executor(&fake);
     let context = session(Some(fake.workspace), vec![
         checkout("ethereumdegen/reclipr", "reclipr", None), checkout("acme/api", "api", None)]);
@@ -350,8 +363,11 @@ async fn empty_project_dir_stays_verifiable_beside_checkouts_and_diff_selects_a_
     assert!(executor.diff(&context, None).await.unwrap_err().to_string().contains("pass repo"));
     let diff = executor.diff(&context, Some("acme/api")).await.unwrap();
     assert!(diff.content["output"].as_str().unwrap().contains("+changed"), "{:?}", diff.content);
+    // The app checkout stays a verifiable plain directory beside the clones.
     let empty = executor.diff(&context, Some("app")).await.unwrap();
     assert_eq!(empty.content["diff"], Value::Null);
+    assert_eq!(empty.content["repo"], Value::Null);
+    assert!(empty.content["message"].as_str().unwrap().contains("no git history until it is published"));
     assert!(executor.diff(&context, Some("other/repo")).await.is_err());
 }
 
@@ -417,7 +433,7 @@ async fn agent_chat_workspace_create_attaches_to_the_bot_workspace_without_provi
     fake.state.lock().unwrap().status = "hibernated".into();
     let executor = executor(&fake);
     let sink = Sink::default();
-    let context = ToolContext { bot_session: true, bot_workspace: Some(fake.workspace), ..session(None, vec![]) };
+    let context = ToolContext { bot_workspace: Some(fake.workspace), ..session(None, vec![]) };
     let call = tool("workspace_create", json!({}));
     assert_eq!(approval_target(&call, &context), json!({"bot_workspace":fake.workspace}));
     let attached = run(&executor, &call, &context, &sink).await.unwrap();
@@ -428,42 +444,30 @@ async fn agent_chat_workspace_create_attaches_to_the_bot_workspace_without_provi
     assert_eq!(*sink.attached.lock().unwrap(), vec![fake.workspace]);
     assert!(fake.requests_to("POST", "/api/v1/workspaces").is_empty(), "no new compute");
     assert_eq!(fake.requests_to("POST", "/wake").len(), 1, "a hibernated bot workspace is woken");
-    // A dedicated workspace is never silently swapped for the bot's.
-    let dedicated = ToolContext { workspace_id: Some(Uuid::new_v4()), ..context.clone() };
-    let refused = run(&executor, &tool("workspace_create", json!({})), &dedicated, &sink).await.unwrap_err();
-    assert!(refused.to_string().contains("dedicated workspace"), "{refused}");
+    // A session already attached reports its recorded checkouts without re-attaching.
+    let bound = session(Some(fake.workspace), vec![]);
+    let again = run(&executor, &tool("workspace_create", json!({})), &bound, &sink).await.unwrap();
+    assert_eq!(again.content["checkouts"], json!([app()]));
+    assert_eq!(sink.attached.lock().unwrap().len(), 1);
     // Without a reusable bot workspace a new one is provisioned.
-    let fresh = ToolContext { bot_workspace: None, ..context.clone() };
+    let fresh = session(None, vec![]);
     assert_eq!(approval_target(&tool("workspace_create", json!({})), &fresh), json!({"bot_workspace":null}));
     let created = run(&executor, &tool("workspace_create", json!({})), &fresh, &sink).await.unwrap();
     assert!(!created.is_error, "{:?}", created.content);
     assert_eq!(fake.requests_to("POST", "/api/v1/workspaces").len(), 1);
-    // Legacy sessions keep their binding shape.
-    assert_eq!(approval_target(&tool("workspace_create", json!({})), &session(None, vec![])), Value::Null);
-}
-
-fn shared(id: Uuid, checkouts: Vec<Checkout>, workspace: Uuid) -> ToolContext {
-    ToolContext { shared_workspace: true, bot_session: true, bot_workspace: Some(workspace), ..as_session(id, checkouts, workspace) }
 }
 
 #[tokio::test]
-async fn shared_workspaces_never_publish_and_shell_waits_for_other_sessions_leases() {
+async fn shell_waits_for_other_sessions_leases_on_every_checkout_including_app() {
     let fake = FakeBuildr::start().await;
     fake.seed_checkout("ethereumdegen/reclipr", "reclipr");
     fake.seed_checkout("acme/api", "api");
     let executor = executor(&fake);
     let sink = Sink::default();
-    // Publication would turn the shared app directory into one session's repository.
-    let context = shared(SESSION, vec![], fake.workspace);
-    let publish = json!({"installation_id":42,"name":"new-app","commit_message":"Publish","expected_snapshot":"a".repeat(64)});
-    for call in [tool("publication_snapshot", json!({})), tool("publish_repository", publish)] {
-        let refused = run(&executor, &call, &context, &sink).await.unwrap_err().to_string();
-        assert!(refused.contains("dedicated workspace"), "{refused}");
-    }
     // Shell can reach any directory: while another session leases reclipr, bash/build/
     // test/serve are refused in app and in other checkouts alike.
     let (reclipr, api) = (checkout("ethereumdegen/reclipr", "reclipr", None), checkout("acme/api", "api", None));
-    let context = shared(SESSION, vec![leased(reclipr.clone(), OTHER), api.clone()], fake.workspace);
+    let context = as_session(SESSION, vec![leased(reclipr.clone(), OTHER), api.clone()], fake.workspace);
     for (name, arguments) in [("bash", json!({"cmd":"rm -rf ../reclipr","repo":"app"})), ("bash", json!({"cmd":"ls","repo":"api"})),
         ("serve", json!({"cmd":"npm start","repo":"api"})), ("serve", json!({"cmd":"npm start","repo":"app"}))] {
         let refused = run(&executor, &tool(name, arguments), &context, &sink).await.unwrap_err().to_string();
@@ -474,12 +478,33 @@ async fn shared_workspaces_never_publish_and_shell_waits_for_other_sessions_leas
     let wrote = run(&executor, &tool("write", json!({"path":"NOTES.md","content":"x\n","repo":"api"})), &context, &sink).await.unwrap();
     assert!(!wrote.is_error, "{:?}", wrote.content);
     // With no foreign lease, shell runs and takes the target checkout's lease.
-    let context = shared(SESSION, vec![reclipr.clone(), leased(api.clone(), SESSION)], fake.workspace);
+    let context = as_session(SESSION, vec![reclipr.clone(), leased(api.clone(), SESSION)], fake.workspace);
     let ran = run(&executor, &tool("bash", json!({"cmd":"git add -A && git -c user.name=t -c user.email=t@x commit -qm notes","repo":"api"})), &context, &sink).await.unwrap();
     assert!(!ran.is_error, "{:?}", ran.content);
     let ran = run(&executor, &tool("bash", json!({"cmd":"ls","repo":"reclipr"})), &context, &sink).await.unwrap();
     assert!(!ran.is_error, "{:?}", ran.content);
     assert_eq!(sink.leases.lock().unwrap().iter().map(|(_, c)| c.dir.as_str()).collect::<Vec<_>>(), ["api", "reclipr"]);
+    // Another session's app lease (e.g. unpublished edits or a publication in flight)
+    // blocks shell everywhere too: shell from any checkout reaches /workspace/app.
+    let foreign_app = |checkouts: Vec<Checkout>| ToolContext {
+        checkouts: std::iter::once(leased(app(), OTHER)).chain(checkouts).collect(),
+        ..as_session(SESSION, vec![], fake.workspace)
+    };
+    let context = foreign_app(vec![leased(reclipr.clone(), SESSION), api.clone()]);
+    for (name, arguments) in [("bash", json!({"cmd":"rm -rf ../app","repo":"reclipr"})), ("bash", json!({"cmd":"ls","repo":"api"})),
+        ("serve", json!({"cmd":"npm start","repo":"reclipr"})), ("serve", json!({"cmd":"npm start","repo":"api"}))] {
+        let refused = run(&executor, &tool(name, arguments), &context, &sink).await.unwrap_err().to_string();
+        assert!(refused.contains(&OTHER.to_string()) && refused.contains("dir app"), "{name}: {refused}");
+    }
+    // Shell in app itself never takes the held app lease over.
+    let refused = run(&executor, &tool("bash", json!({"cmd":"echo hi > shell.txt","repo":"app"})), &context, &sink).await.unwrap_err().to_string();
+    assert!(refused.contains(&OTHER.to_string()) && refused.contains("releases the workspace"), "{refused}");
+    assert!(!fake.dir("app").join("shell.txt").exists() && fake.dir("app").exists());
+    // A foreign lease on a checkout with a remote still refuses shell in app.
+    let context = foreign_app(vec![leased(reclipr.clone(), OTHER)]);
+    let refused = run(&executor, &tool("bash", json!({"cmd":"ls","repo":"app"})), &context, &sink).await.unwrap_err().to_string();
+    assert!(refused.contains(&OTHER.to_string()), "{refused}");
+    assert_eq!(sink.leases.lock().unwrap().len(), 2, "no lease was taken while another session held one");
 }
 
 #[tokio::test]
@@ -504,9 +529,130 @@ async fn an_attach_approval_never_provisions_when_the_bot_workspace_was_deleted(
     fake.state.lock().unwrap().status = "deleted".into();
     let executor = executor(&fake);
     let sink = Sink::default();
-    let context = ToolContext { bot_session: true, bot_workspace: Some(fake.workspace), ..session(None, vec![]) };
+    let context = ToolContext { bot_workspace: Some(fake.workspace), ..session(None, vec![]) };
     let error = run(&executor, &tool("workspace_create", json!({})), &context, &sink).await.unwrap_err().to_string();
     assert!(error.contains("call workspace_create again"), "{error}");
     assert_eq!(*sink.retired.lock().unwrap(), vec![fake.workspace]);
     assert!(fake.requests_to("POST", "/api/v1/workspaces").is_empty(), "the attach approval provisions nothing");
+}
+
+#[tokio::test]
+async fn app_mutations_take_a_free_app_lease_never_a_held_one_and_git_waits_for_publication() {
+    let fake = FakeBuildr::start().await;
+    fake.seed_checkout("ethereumdegen/reclipr", "reclipr");
+    let executor = executor(&fake);
+    let sink = Sink::default();
+    // Only app checked out: it is the default target, and a free lease is taken.
+    let alone = session(Some(fake.workspace), vec![]);
+    let wrote = run(&executor, &tool("write", json!({"path":"index.html","content":"<h1>A</h1>\n"})), &alone, &sink).await.unwrap();
+    assert!(!wrote.is_error, "{:?}", wrote.content);
+    assert_eq!(std::fs::read_to_string(fake.dir("app").join("index.html")).unwrap(), "<h1>A</h1>\n");
+    assert_eq!(sink.leases.lock().unwrap().clone(), vec![(fake.workspace, app())]);
+    // Held by another session: app has no git state to prove clean, so its lease never
+    // transfers; the refusal names the holder and nothing is written.
+    let other = as_session(SESSION, vec![checkout("ethereumdegen/reclipr", "reclipr", None)], fake.workspace);
+    let other = ToolContext { checkouts: vec![leased(app(), OTHER), other.checkouts[1].clone()], ..other };
+    let read = run(&executor, &tool("read", json!({"path":"index.html","repo":"app"})), &other, &sink).await.unwrap();
+    assert_eq!(read.content["content"], "<h1>A</h1>\n", "reads see the holder's tree");
+    for call in [tool("edit", json!({"path":"index.html","repo":"app","expected_sha256":read.content["sha256"],"old":"A","new":"B"})),
+        tool("write", json!({"path":"other.txt","content":"x","repo":"app"})), tool("bash", json!({"cmd":"touch other.txt","repo":"app"}))] {
+        let refused = run(&executor, &call, &other, &sink).await.unwrap_err().to_string();
+        assert!(refused.contains(&OTHER.to_string()) && refused.contains("releases the workspace"), "{refused}");
+    }
+    assert_eq!(std::fs::read_to_string(fake.dir("app").join("index.html")).unwrap(), "<h1>A</h1>\n");
+    assert!(!fake.dir("app").join("other.txt").exists());
+    assert_eq!(sink.leases.lock().unwrap().len(), 1, "a held app lease is never taken");
+    // The holder writes without re-taking it.
+    let holder = ToolContext { checkouts: vec![leased(app(), SESSION), other.checkouts[1].clone()], ..other.clone() };
+    let wrote = run(&executor, &tool("write", json!({"path":"more.txt","content":"x","repo":"app"})), &holder, &sink).await.unwrap();
+    assert!(!wrote.is_error, "{:?}", wrote.content);
+    assert_eq!(sink.leases.lock().unwrap().len(), 1);
+    // No branch is ever created or switched: app has no git, the clone stays on main.
+    assert!(!fake.dir("app").join(".git").exists());
+    assert_eq!(fake.branches("reclipr"), vec!["main"]);
+    assert!(fake.requests_to("POST", "/git").is_empty() && sink.branches.lock().unwrap().is_empty());
+    // git in app reports that it has no history until publication; nothing is taken.
+    for op in [json!({"op":"status"}), json!({"op":"commit","message":"m","repo":"app"}), json!({"op":"log","limit":1,"repo":"app"})] {
+        let result = run(&executor, &tool("git", op.clone()), if op["repo"].is_null() { &alone } else { &other }, &sink).await.unwrap();
+        assert!(result.is_error, "{op}");
+        assert!(result.content.to_string().contains("no git history until it is published"), "{:?}", result.content);
+    }
+    assert_eq!(sink.leases.lock().unwrap().len(), 1);
+    assert!(!fake.dir("app").join(".git").exists() && fake.requests_to("POST", "/git").is_empty());
+    // A git repository appearing in app fails its plain-directory verification.
+    fake.git("app", &["init", "--initial-branch=main"]);
+    let refused = run(&executor, &tool("write", json!({"path":"x.txt","content":"x","repo":"app"})), &holder, &sink).await.unwrap_err();
+    assert!(refused.to_string().contains("verification failed"), "{refused}");
+    assert!(!fake.dir("app").join("x.txt").exists());
+}
+
+fn publish(repo: &str, snapshot: &str) -> Value {
+    json!({"repo":repo,"installation_id":42,"name":"new-app","commit_message":"Publish the app","expected_snapshot":snapshot})
+}
+
+#[tokio::test]
+async fn publication_names_the_app_checkout_and_refuses_checkouts_with_a_remote() {
+    let fake = FakeBuildr::start().await;
+    fake.seed_checkout("ethereumdegen/reclipr", "reclipr");
+    let executor = executor(&fake);
+    let sink = Sink::default();
+    let context = session(Some(fake.workspace), vec![checkout("ethereumdegen/reclipr", "reclipr", None)]);
+    for call in [tool("publication_snapshot", json!({})), tool("publish_repository", json!({"installation_id":42,"name":"new-app","commit_message":"m","expected_snapshot":"a".repeat(64)}))] {
+        assert!(run(&executor, &call, &context, &sink).await.is_err(), "{} requires repo", call.name);
+    }
+    let refused = run(&executor, &tool("publication_snapshot", json!({"repo":"reclipr"})), &context, &sink).await.unwrap_err();
+    assert!(refused.to_string().contains("already has a remote"), "{refused}");
+    let refused = run(&executor, &tool("publish_repository", publish("ethereumdegen/reclipr", &"a".repeat(64))), &context, &sink).await.unwrap_err();
+    assert!(refused.to_string().contains("already has remote"), "{refused}");
+    let refused = run(&executor, &tool("publish_repository", publish("acme/web", &"a".repeat(64))), &context, &sink).await.unwrap_err();
+    assert!(refused.to_string().contains("not a checkout of this session's workspace"), "{refused}");
+    assert!(sink.leases.lock().unwrap().is_empty() && sink.published.lock().unwrap().is_empty());
+    assert!(fake.requests_to("POST", "/publish").is_empty());
+}
+
+#[tokio::test]
+async fn publishing_the_app_checkout_creates_its_remote_on_the_session_branch_only() {
+    let fake = FakeBuildr::start().await;
+    fake.seed_checkout("ethereumdegen/reclipr", "reclipr");
+    let reclipr_head = fake.git("reclipr", &["rev-parse", "HEAD"]);
+    let executor = executor(&fake);
+    let sink = Sink::default();
+    let branch = format!("starkbot/{SESSION}");
+    let clone = checkout("ethereumdegen/reclipr", "reclipr", None);
+    let context = session(Some(fake.workspace), vec![clone.clone()]);
+    let wrote = run(&executor, &tool("write", json!({"path":"index.html","content":"<h1>App</h1>\n","repo":"app"})), &context, &sink).await.unwrap();
+    assert!(!wrote.is_error, "{:?}", wrote.content);
+    // The runtime recorded the lease; the session now holds it.
+    let holder = ToolContext { checkouts: vec![leased(app(), SESSION), clone.clone()], ..context.clone() };
+    let snapshot = run(&executor, &tool("publication_snapshot", json!({"repo":"app"})), &holder, &sink).await.unwrap();
+    assert!(!snapshot.is_error, "{:?}", snapshot.content);
+    let digest = snapshot.content["snapshot"].as_str().unwrap().to_owned();
+    // A stale approval publishes nothing.
+    let stale = run(&executor, &tool("publish_repository", publish("app", &"0".repeat(64))), &holder, &sink).await.unwrap();
+    assert!(stale.is_error && !fake.dir("app").join(".git").exists());
+    let published = run(&executor, &tool("publish_repository", publish("app", &digest)), &holder, &sink).await.unwrap();
+    assert!(!published.is_error, "{:?}", published.content);
+    let publication = fake.state.lock().unwrap().publications.clone();
+    assert_eq!(publication.len(), 1);
+    assert_eq!(published.content, publication[0]);
+    assert_eq!(publication[0]["repo_full_name"], "octo-owner/new-app");
+    assert_eq!(*sink.published.lock().unwrap(), vec![(fake.workspace, "app".to_owned(), publication[0].clone())]);
+    assert_eq!(sink.saved.lock().unwrap().clone().unwrap()["stage"], "succeeded");
+    assert_eq!(sink.saved.lock().unwrap().clone().unwrap()["dir"], "app");
+    // app is now a git repository on this session's branch with the new origin.
+    assert_eq!(fake.git("app", &["remote", "get-url", "origin"]), "https://github.com/octo-owner/new-app.git");
+    assert_eq!(fake.git("app", &["symbolic-ref", "--short", "HEAD"]), branch);
+    assert_eq!(fake.git("app", &["log", "-1", "--format=%s"]), "Publish the app");
+    assert_eq!(fake.git("app", &["status", "--porcelain"]), "");
+    assert_eq!(fake.state.lock().unwrap().pushed, vec![("app".to_owned(), branch.clone())]);
+    // The other checkout of the same workspace is untouched.
+    assert_eq!(fake.branches("reclipr"), vec!["main"]);
+    assert_eq!(fake.git("reclipr", &["rev-parse", "HEAD"]), reclipr_head);
+    assert_eq!(fake.git("reclipr", &["status", "--porcelain"]), "");
+    assert_eq!(fake.git("reclipr", &["remote", "get-url", "origin"]), "https://github.com/ethereumdegen/reclipr.git");
+    // Replaying the succeeded journal records the same publication without a new one.
+    let replay = run(&executor, &tool("publish_repository", publish("app", &digest)), &holder, &sink).await.unwrap();
+    assert_eq!(replay.content, publication[0]);
+    assert_eq!(fake.state.lock().unwrap().publications.len(), 1);
+    assert_eq!(fake.requests_to("POST", "/publish").len(), 1);
 }

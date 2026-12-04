@@ -3,7 +3,7 @@ use sha2::{Digest, Sha256};
 
 fn operation_id(context: &ToolContext, arguments: &Value) -> Result<Uuid> {
     let digest = Sha256::digest(serde_json::to_vec(&json!({
-        "protocol":"starkbot-empty-publication-v1","session_id":context.session_id,
+        "protocol":"starkbot-checkout-publication-v1","session_id":context.session_id,
         "workspace_id":context.workspace_id,"arguments":arguments
     }))?);
     let mut bytes = [0u8;16];
@@ -35,11 +35,11 @@ fn verify_identity(publication: &Value, name: &str, branch: &str, sha: &str) -> 
     Ok(())
 }
 impl ToolExecutor {
-    async fn publication_helper(&self, id: Uuid, operation: &str, args: &Value) -> Result<Value> {
-        let cmd = helper_command("app", operation, args)?;
+    async fn publication_helper(&self, id: Uuid, dir: &str, operation: &str, args: &Value) -> Result<Value> {
+        let cmd = helper_command(dir, operation, args)?;
         let response = self.client.request_with_effect("POST",
             &format!("/api/v1/workspaces/{id}/exec"),
-            Some(&json!({"cmd":cmd,"repo":"app"})), operation == "publication_prepare").await?;
+            Some(&json!({"cmd":cmd,"repo":dir})), operation == "publication_prepare").await?;
         let result = crate::tools::parse_helper_output(response["output"].as_str()
             .context("publication helper omitted output")?)?;
         if response["exit_code"] != 0 || result["ok"] != true {
@@ -50,18 +50,27 @@ impl ToolExecutor {
         }
         Ok(result["data"].clone())
     }
+    /// Publish the workspace's unpublished `app` checkout to a new GitHub repository
+    /// under its working-tree lease. The durable journal, exact approval and stable
+    /// idempotency key make every interruption resumable with identical arguments; on
+    /// verified success the new remote is recorded on the checkout.
     pub(super) async fn publish_repository(
         &self, call: &ToolCall, context: &ToolContext,
         cancel: &CancellationToken, sink: &dyn RemoteEvents,
     ) -> Result<ToolResult> {
         let a: PublishRepository = parse(call)?;
         let arguments = serde_json::to_value(&a)?;
-        let id = context.workspace_id.context("publication requires the session's ready workspace")?;
+        let id = context.workspace_id.context("publication requires the bot's ready workspace; call workspace_create first")?;
+        let checkout = resolve_checkout(Some(&a.repo), context)?;
+        let dir = checkout.dir.clone();
         let branch = format!("starkbot/{}", context.session_id);
-        let saved = sink.publication_state().await?;
+        let saved = sink.publication_state(id).await?;
         let mut state = if let Some(state) = saved {
-            if state["workspace_id"] != json!(id) || state["branch"] != branch {
-                bail!("durable publication workspace or owned branch binding changed");
+            if state["workspace_id"] != json!(id) || state["dir"] != dir || state["branch"] != branch {
+                bail!("durable publication workspace, checkout or owned branch binding changed");
+            }
+            if state["stage"] != "succeeded" && checkout.lease_session_id != Some(context.session_id) {
+                bail!("the working-tree lease of checkout {dir} moved during this publication; reconcile the original operation");
             }
             if state["arguments"] == arguments {
                 state
@@ -69,33 +78,35 @@ impl ToolExecutor {
                 && state["publication"]["phase"] == "preflight"
                 && state["publication"].get("repository_id").is_some_and(Value::is_null)
                 && state["expected_head"].as_str().is_some_and(valid_git_sha)
+                && state["arguments"]["repo"] == arguments["repo"]
                 && state["arguments"]["expected_snapshot"] == arguments["expected_snapshot"]
                 && state["arguments"]["commit_message"] == arguments["commit_message"] {
                 // Only authoritative terminal no-create evidence permits a new
                 // approved destination. Keep the exact prepared commit/history.
                 json!({"phase":"publication","stage":"prepared","operation_id":operation_id(context,&arguments)?,
                     "previous_operation_id":state["operation_id"],"previous_publication":state["publication"],
-                    "workspace_id":id,"branch":branch,"arguments":arguments,"expected_head":state["expected_head"]})
+                    "workspace_id":id,"dir":dir,"branch":branch,"arguments":arguments,"expected_head":state["expected_head"]})
             } else {
                 bail!("publication already owns this source; resume its exact saved arguments. A different destination is allowed only after authoritative failed/preflight/no-created-repository evidence, with the same prepared source and commit message");
             }
         } else {
-            if !context.repo.is_empty() || context.branch.is_some() {
-                bail!("publish_repository requires an empty-project session, not an existing repository");
+            if let Some(remote) = &checkout.repo {
+                bail!("checkout {dir} already has remote {remote}; publish_repository publishes only the workspace's unpublished app checkout");
             }
-            self.repo_dir(id, context).await?;
-            let snapshot = self.publication_helper(id, "publication_snapshot", &json!({})).await?;
+            // Verifies the plain directory and takes its working-tree lease.
+            self.leased_dir(id, context, Some(&dir), call, cancel, sink).await?;
+            let snapshot = self.publication_helper(id, &dir, "publication_snapshot", &json!({})).await?;
             if snapshot["snapshot"] != a.expected_snapshot {
                 return Ok(ToolResult::error("Source changed since approval. Run publication_snapshot and request approval for the new digest; nothing was prepared or published."));
             }
             json!({"phase":"publication","stage":"preparing","operation_id":operation_id(context, &arguments)?,
-                "workspace_id":id,"branch":branch,"arguments":arguments})
+                "workspace_id":id,"dir":dir,"branch":branch,"arguments":arguments})
         };
         if state["stage"] == "succeeded" {
             let publication = state["publication"].clone();
             verify_identity(&publication, &a.name, &branch,
                 state["expected_head"].as_str().context("prepared SHA missing")?)?;
-            sink.bind_repository(&publication).await?;
+            sink.publish_checkout(id, &dir, &publication).await?;
             return Ok(ToolResult::success(publication));
         }
         state["tool_call_id"] = json!(call.id);
@@ -105,7 +116,7 @@ impl ToolExecutor {
         sink.checkpoint(state.clone()).await?;
         if cancel.is_cancelled() { bail!("publication paused before preparation; resume exact arguments"); }
         if state["expected_head"].is_null() {
-            let prepared = match self.publication_helper(id, "publication_prepare", &json!({
+            let prepared = match self.publication_helper(id, &dir, "publication_prepare", &json!({
                 "operation_id":state["operation_id"],"branch":branch,
                 "expected_snapshot":a.expected_snapshot,"commit_message":a.commit_message
             })).await {
@@ -137,7 +148,7 @@ impl ToolExecutor {
         } else {
             state["effect"] = json!(true);
             sink.checkpoint(state.clone()).await?;
-            self.client.request_idempotent("POST", &format!("{base}/repos/app/publish"),
+            self.client.request_idempotent("POST", &format!("{base}/repos/{dir}/publish"),
                 &json!({"installation_id":a.installation_id,"name":a.name,"visibility":a.visibility,
                     "description":a.description,"branch":branch,"expected_head":state["expected_head"]}),
                 operation).await?
@@ -146,7 +157,7 @@ impl ToolExecutor {
         loop {
             let publication_id: Uuid = serde_json::from_value(publication["id"].clone())
                 .context("publication omitted its durable ID; replay only the same idempotency key")?;
-            if publication["workspace_id"] != json!(id) || publication["dir"] != "app"
+            if publication["workspace_id"] != json!(id) || publication["dir"] != dir
                 || publication["branch"] != branch || publication["expected_head"] != state["expected_head"] {
                 bail!("authoritative publication source binding mismatch");
             }
@@ -159,7 +170,7 @@ impl ToolExecutor {
                 Some("succeeded") => {
                     verify_identity(&publication, &a.name, &branch,
                         state["expected_head"].as_str().context("prepared SHA missing")?)?;
-                    sink.bind_repository(&publication).await?;
+                    sink.publish_checkout(id, &dir, &publication).await?;
                     state["stage"] = json!("succeeded");
                     sink.checkpoint(state).await?;
                     return Ok(ToolResult::success(publication));

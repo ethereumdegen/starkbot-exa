@@ -62,8 +62,6 @@ fn project_view(row: &sqlx::postgres::PgRow, role: &str) -> ApiResult<Value> {
     Ok(json!({
         "id": row.try_get::<Uuid,_>("id")?,
         "name": row.try_get::<String,_>("name")?,
-        "repo": row.try_get::<Option<String>,_>("repo")?,
-        "source_kind": row.try_get::<String,_>("source_kind")?,
         "channel_id": row.try_get::<Uuid,_>("channel_id")?,
         "created_at": row.try_get::<chrono::DateTime<chrono::Utc>,_>("created_at")?,
         "role": role,
@@ -101,7 +99,7 @@ async fn list(
 #[utoipa::path(get,path="/api/v2/projects/{project_id}",params(("project_id"=Uuid,Path)),responses((status=200,body=Value)),tag="Projects")]
 async fn detail(State(state): State<AppState>, principal: Principal) -> ApiResult<Json<Value>> {
     let mut tx = principal.transaction(&state).await?;
-    let row = sqlx::query("SELECT p.id,p.name,p.repo,p.source_kind,p.created_at,c.id AS channel_id FROM projects p JOIN channels c ON c.project_id=p.id AND c.is_default WHERE p.id=$1")
+    let row = sqlx::query("SELECT p.id,p.name,p.created_at,c.id AS channel_id FROM projects p JOIN channels c ON c.project_id=p.id AND c.is_default WHERE p.id=$1")
         .bind(principal.project_id)
         .fetch_optional(&mut *tx)
         .await?
@@ -114,28 +112,9 @@ async fn detail(State(state): State<AppState>, principal: Principal) -> ApiResul
 #[serde(deny_unknown_fields)]
 struct CreateProject {
     name: String,
-    repo: Option<String>,
-    source_kind: Option<String>,
 }
-fn validate_repo(repo: &str) -> ApiResult<()> {
-    let mut parts = repo.split('/');
-    let valid_part = |part: &str| {
-        !part.is_empty()
-            && !matches!(part, "." | "..")
-            && part
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-    };
-    if repo.len() > 200
-        || !parts.next().is_some_and(valid_part)
-        || !parts.next().is_some_and(valid_part)
-        || parts.next().is_some()
-    {
-        return Err(ApiError::bad("repo must be owner/repository"));
-    }
-    Ok(())
-}
-/// Creates an independent project, creator admin and same-name default channel atomically.
+/// Creates a bot with its agent-context project, creator admin and same-name default
+/// channel atomically.
 #[utoipa::path(post,path="/api/v2/projects",request_body=Value,responses((status=201,body=Value)),tag="Projects")]
 async fn create(
     State(state): State<AppState>,
@@ -146,28 +125,6 @@ async fn create(
     let name = input.name.trim();
     if name.is_empty() || name.len() > 100 {
         return Err(ApiError::bad("name must contain 1..100 bytes"));
-    }
-    let source_kind = input
-        .source_kind
-        .as_deref()
-        .unwrap_or(if input.repo.is_some() {
-            "repo"
-        } else {
-            "empty"
-        });
-    match source_kind {
-        "empty" if input.repo.is_none() => (),
-        "repo" => validate_repo(
-            input
-                .repo
-                .as_deref()
-                .ok_or_else(|| ApiError::bad("repo projects require a repository"))?,
-        )?,
-        _ => {
-            return Err(ApiError::bad(
-                "source_kind must be empty with repo=null, or repo with owner/repository",
-            ));
-        }
     }
     let mut tx = identity.transaction(&state).await?;
     let id = Uuid::new_v4();
@@ -181,11 +138,9 @@ async fn create(
         .bind(identity.user_id)
         .execute(&mut *tx)
         .await?;
-    sqlx::query("INSERT INTO projects(id,name,repo,source_kind,created_by,bot_id,is_agent_context) VALUES($1,$2,$3,$4,$5,$1,true)")
+    sqlx::query("INSERT INTO projects(id,name,created_by,bot_id) VALUES($1,$2,$3,$1)")
         .bind(id)
         .bind(name)
-        .bind(&input.repo)
-        .bind(source_kind)
         .bind(identity.user_id)
         .execute(&mut *tx)
         .await?;
@@ -204,7 +159,7 @@ async fn create(
         .execute(&mut *tx)
         .await?;
     // The project trigger creates exactly one same-name default channel in this transaction.
-    let row = sqlx::query("SELECT p.id,p.name,p.repo,p.source_kind,p.created_at,c.id AS channel_id FROM projects p JOIN channels c ON c.project_id=p.id AND c.is_default WHERE p.id=$1")
+    let row = sqlx::query("SELECT p.id,p.name,p.created_at,c.id AS channel_id FROM projects p JOIN channels c ON c.project_id=p.id AND c.is_default WHERE p.id=$1")
         .bind(id)
         .fetch_one(&mut *tx)
         .await?;

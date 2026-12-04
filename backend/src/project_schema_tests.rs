@@ -24,6 +24,23 @@ async fn project_schema_has_no_parent_tenant_or_generated_container() {
     let session_project_nullable: String = sqlx::query_scalar("SELECT is_nullable FROM information_schema.columns WHERE table_schema='public' AND table_name='sessions' AND column_name='project_id'")
         .fetch_one(&f.pool).await.unwrap();
     assert_eq!(session_project_nullable, "NO");
+    let bot_nullable: String = sqlx::query_scalar("SELECT is_nullable FROM information_schema.columns WHERE table_schema='public' AND table_name='projects' AND column_name='bot_id'")
+        .fetch_one(&f.pool).await.unwrap();
+    assert_eq!(bot_nullable, "NO", "every project is a bot's agent context");
+    let source_columns: Vec<String> = sqlx::query_scalar("SELECT table_name||'.'||column_name FROM information_schema.columns WHERE table_schema='public' AND ((table_name='projects' AND column_name IN ('repo','source_kind','is_agent_context')) OR (table_name='sessions' AND column_name IN ('repo','branch','bot_workspace'))) ORDER BY 1")
+        .fetch_all(&f.pool).await.unwrap();
+    assert!(source_columns.is_empty(), "removed source columns remain: {source_columns:?}");
+    let child_projects: Option<String> = sqlx::query_scalar("SELECT to_regproc('starkbot_bot_projects')::text").fetch_one(&f.pool).await.unwrap();
+    assert_eq!(child_projects, None);
+    let source_results: Vec<String> = sqlx::query_scalar("SELECT proname::text FROM pg_proc WHERE proname IN ('starkbot_projects','starkbot_bots') AND proargnames && ARRAY['repo','source_kind']")
+        .fetch_all(&f.pool).await.unwrap();
+    assert!(source_results.is_empty(), "directories still return sources: {source_results:?}");
+    let unbotted = sqlx::query("INSERT INTO projects(id,name) VALUES($1,'No bot')")
+        .bind(Uuid::new_v4()).execute(&f.pool).await.unwrap_err();
+    assert_eq!(unbotted.as_database_error().and_then(|e| e.code()).as_deref(), Some("23502"));
+    let second = sqlx::query("INSERT INTO projects(id,name,bot_id) VALUES($1,'Second context',$2)")
+        .bind(Uuid::new_v4()).bind(f.project_id).execute(&f.pool).await.unwrap_err();
+    assert_eq!(second.as_database_error().and_then(|e| e.code()).as_deref(), Some("23505"), "a bot has exactly one project");
     let missing_rls: Vec<String> = sqlx::query_scalar("SELECT c.relname::text FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace JOIN pg_attribute a ON a.attrelid=c.oid AND a.attname='project_id' AND NOT a.attisdropped WHERE n.nspname='public' AND c.relkind='r' AND c.relname<>'device_authorizations' AND NOT c.relrowsecurity ORDER BY c.relname")
         .fetch_all(&f.pool).await.unwrap();
     assert!(

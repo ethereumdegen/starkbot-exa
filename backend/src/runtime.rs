@@ -415,14 +415,14 @@ impl Runtime for RunRuntime {
         let context = self.binding().await?;
         let digest = store::digest(&serde_json::to_value(call)?)?;
         let mut tx = self.fence.transaction().await?;
-        let transition: Option<Value> = sqlx::query_scalar(
-            "SELECT state FROM session_publications WHERE session_id=$1 AND state->>'stage'<>'succeeded'")
-            .bind(self.session.id).fetch_optional(&mut *tx).await?;
-        if transition.is_some() && !backend_tool && !matches!(call.name.as_str(),
+        let transition: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM session_publications WHERE session_id=$1 AND state->>'stage'<>'succeeded')")
+            .bind(self.session.id).fetch_one(&mut *tx).await?;
+        if transition && !backend_tool && !matches!(call.name.as_str(),
             "publish_repository" | "github_installations" | "github_repos" | "repo_list" | "workspace_status" | "workspace_wake" | "buildr_limits") {
             tx.commit().await?;
             return self.complete(call, ToolResult::error(
-                "An empty-to-repository publication is unresolved. Ordinary source tools are fenced. Resolve the reported dependency and call publish_repository with its exact saved arguments to observe/resume; do not initialize Git or clone manually.")).await;
+                "A publication of the app checkout is unresolved. Ordinary source tools are fenced. Resolve the reported dependency and call publish_repository with its exact saved arguments to observe/resume; do not initialize Git or clone manually.")).await;
         }
         if store::has_unresolved(
             &mut *tx,
@@ -680,53 +680,50 @@ impl RemoteEvents for ToolSink<'_> {
     async fn bind_workspace(&self, id: Uuid) -> Result<()> {
         let runtime = self.runtime;
         runtime.fence.check().await?;
-        let context = runtime.binding().await?;
         runtime
             .state
             .buildr
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("Buildr is not configured"))?
-            .verify_workspace_reservation(id, &context.repo)
+            .verify_workspace(id)
             .await?;
         let mut tx = runtime.fence.transaction().await?;
-        let changed = if context.bot_session {
-            // The new workspace becomes the bot's, owned by this run's pinned Buildr
-            // connection. A reusable one is never silently replaced.
-            let existing = sqlx::query("SELECT b.workspace_id,(b.integration_id=r.integration_id AND b.integration_version=r.integration_version AND EXISTS(SELECT 1 FROM project_integrations k WHERE k.project_id=b.project_id AND k.id=b.integration_id AND k.version=b.integration_version AND k.revoked_at IS NULL)) AS reusable FROM bot_workspaces b JOIN runs r ON r.id=$2 WHERE b.project_id=$1 FOR UPDATE OF b")
-                .bind(runtime.session.project_id).bind(runtime.fence.run_id).fetch_optional(&mut *tx).await?;
-            match existing {
-                Some(row) if row.try_get::<Uuid, _>("workspace_id")? == id => {}
-                Some(row) if row.try_get::<bool, _>("reusable")? => bail!(
-                    "this bot already has workspace {} for the run's Buildr connection; workspace_create attaches to it",
-                    row.try_get::<Uuid, _>("workspace_id")?
-                ),
-                Some(row) => {
-                    sqlx::query("UPDATE bot_workspaces b SET workspace_id=$2,integration_id=r.integration_id,integration_version=r.integration_version,created_by_session=$3,created_at=clock_timestamp() FROM runs r WHERE r.id=$4 AND b.project_id=$1")
-                        .bind(runtime.session.project_id).bind(id).bind(runtime.session.id).bind(runtime.fence.run_id)
-                        .execute(&mut *tx).await?;
-                    store::append_event(&mut tx, runtime.fence.run_id, "bot_workspace_replaced",
-                        json!({"workspace_id":id,"previous_workspace_id":row.try_get::<Uuid, _>("workspace_id")?,"reason":"created_by_other_buildr_connection"})).await?;
-                }
-                None => {
-                    sqlx::query("INSERT INTO bot_workspaces(project_id,workspace_id,integration_id,integration_version,created_by_session) SELECT $1,$2,r.integration_id,r.integration_version,$3 FROM runs r WHERE r.id=$4")
-                        .bind(runtime.session.project_id).bind(id).bind(runtime.session.id).bind(runtime.fence.run_id)
-                        .execute(&mut *tx).await?;
-                }
+        // The new workspace becomes the bot's, owned by this run's pinned Buildr
+        // connection. A reusable one is never silently replaced.
+        let existing = sqlx::query("SELECT b.workspace_id,(b.integration_id=r.integration_id AND b.integration_version=r.integration_version AND EXISTS(SELECT 1 FROM project_integrations k WHERE k.project_id=b.project_id AND k.id=b.integration_id AND k.version=b.integration_version AND k.revoked_at IS NULL)) AS reusable FROM bot_workspaces b JOIN runs r ON r.id=$2 WHERE b.project_id=$1 FOR UPDATE OF b")
+            .bind(runtime.session.project_id).bind(runtime.fence.run_id).fetch_optional(&mut *tx).await?;
+        match existing {
+            Some(row) if row.try_get::<Uuid, _>("workspace_id")? == id => {}
+            Some(row) if row.try_get::<bool, _>("reusable")? => bail!(
+                "this bot already has workspace {} for the run's Buildr connection; workspace_create attaches to it",
+                row.try_get::<Uuid, _>("workspace_id")?
+            ),
+            Some(row) => {
+                sqlx::query("UPDATE bot_workspaces b SET workspace_id=$2,integration_id=r.integration_id,integration_version=r.integration_version,created_by_session=$3,created_at=clock_timestamp() FROM runs r WHERE r.id=$4 AND b.project_id=$1")
+                    .bind(runtime.session.project_id).bind(id).bind(runtime.session.id).bind(runtime.fence.run_id)
+                    .execute(&mut *tx).await?;
+                store::append_event(&mut tx, runtime.fence.run_id, "bot_workspace_replaced",
+                    json!({"workspace_id":id,"previous_workspace_id":row.try_get::<Uuid, _>("workspace_id")?,"reason":"created_by_other_buildr_connection"})).await?;
             }
-            // A session may leave a shared workspace that is no longer the bot's.
-            sqlx::query("UPDATE sessions SET workspace_id=$2,bot_workspace=true WHERE id=$1 AND (workspace_id IS NULL OR workspace_id=$2 OR (bot_workspace AND NOT EXISTS(SELECT 1 FROM bot_workspaces b WHERE b.workspace_id=sessions.workspace_id)))")
-                .bind(runtime.session.id).bind(id).execute(&mut *tx).await?.rows_affected()
-        } else {
-            sqlx::query("UPDATE sessions SET workspace_id=$2 WHERE id=$1 AND (workspace_id IS NULL OR workspace_id=$2)").bind(runtime.session.id).bind(id).execute(&mut *tx).await?.rows_affected()
-        };
+            None => {
+                sqlx::query("INSERT INTO bot_workspaces(project_id,workspace_id,integration_id,integration_version,created_by_session) SELECT $1,$2,r.integration_id,r.integration_version,$3 FROM runs r WHERE r.id=$4")
+                    .bind(runtime.session.project_id).bind(id).bind(runtime.session.id).bind(runtime.fence.run_id)
+                    .execute(&mut *tx).await?;
+            }
+        }
+        // Buildr provisions a workspace created without a repository with its own empty
+        // `app` directory: an ordinary checkout without a remote until it is published.
+        sqlx::query("INSERT INTO workspace_checkouts(project_id,workspace_id,repo,dir,created_by_session,run_id,call_id) VALUES($1,$2,NULL,'app',$3,$4,$5) ON CONFLICT DO NOTHING")
+            .bind(runtime.session.project_id).bind(id).bind(runtime.session.id).bind(runtime.fence.run_id).bind(&self.call_id)
+            .execute(&mut *tx).await?;
+        // A session may leave a workspace that is no longer the bot's.
+        let changed = sqlx::query("UPDATE sessions SET workspace_id=$2 WHERE id=$1 AND (workspace_id IS NULL OR workspace_id=$2 OR NOT EXISTS(SELECT 1 FROM bot_workspaces b WHERE b.workspace_id=sessions.workspace_id))")
+            .bind(runtime.session.id).bind(id).execute(&mut *tx).await?.rows_affected();
         if changed != 1 {
             bail!("session is already bound to a different workspace");
         }
-        let mut bound = json!({"workspace_id":id,"binding":"reserved","repository_verified":false});
-        if context.bot_session {
-            bound["shared"] = json!(true);
-        }
-        store::append_event(&mut tx, runtime.fence.run_id, "workspace_bound", bound).await?;
+        store::append_event(&mut tx, runtime.fence.run_id, "workspace_bound",
+            json!({"workspace_id":id,"binding":"reserved"})).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -806,7 +803,7 @@ impl RemoteEvents for ToolSink<'_> {
             let integration: Uuid = run.try_get("integration_id")?;
             let version: i64 = run.try_get("integration_version")?;
             let changed = sqlx::query(
-                "INSERT INTO session_publications(project_id,session_id,workspace_id,operation_id,integration_id,integration_version,state) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(session_id) DO UPDATE SET operation_id=EXCLUDED.operation_id,state=EXCLUDED.state,updated_at=clock_timestamp() WHERE session_publications.workspace_id=EXCLUDED.workspace_id AND session_publications.integration_id=EXCLUDED.integration_id AND session_publications.integration_version=EXCLUDED.integration_version AND ((session_publications.operation_id=EXCLUDED.operation_id AND session_publications.state->'arguments'=EXCLUDED.state->'arguments') OR (session_publications.state#>>'{publication,status}'='failed' AND session_publications.state#>>'{publication,phase}'='preflight' AND session_publications.state#>'{publication,repository_id}'='null'::jsonb AND EXCLUDED.state->>'stage'='prepared' AND EXCLUDED.state->'previous_operation_id'=to_jsonb(session_publications.operation_id) AND EXCLUDED.state->'expected_head'=session_publications.state->'expected_head' AND EXCLUDED.state#>'{arguments,expected_snapshot}'=session_publications.state#>'{arguments,expected_snapshot}' AND EXCLUDED.state#>'{arguments,commit_message}'=session_publications.state#>'{arguments,commit_message}'))")
+                "INSERT INTO session_publications(project_id,session_id,workspace_id,operation_id,integration_id,integration_version,state) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(workspace_id) DO UPDATE SET operation_id=EXCLUDED.operation_id,state=EXCLUDED.state,updated_at=clock_timestamp() WHERE session_publications.session_id=EXCLUDED.session_id AND session_publications.state->'dir'=EXCLUDED.state->'dir' AND session_publications.integration_id=EXCLUDED.integration_id AND session_publications.integration_version=EXCLUDED.integration_version AND ((session_publications.operation_id=EXCLUDED.operation_id AND session_publications.state->'arguments'=EXCLUDED.state->'arguments') OR (session_publications.state#>>'{publication,status}'='failed' AND session_publications.state#>>'{publication,phase}'='preflight' AND session_publications.state#>'{publication,repository_id}'='null'::jsonb AND EXCLUDED.state->>'stage'='prepared' AND EXCLUDED.state->'previous_operation_id'=to_jsonb(session_publications.operation_id) AND EXCLUDED.state->'expected_head'=session_publications.state->'expected_head' AND EXCLUDED.state#>'{arguments,expected_snapshot}'=session_publications.state#>'{arguments,expected_snapshot}' AND EXCLUDED.state#>'{arguments,commit_message}'=session_publications.state#>'{arguments,commit_message}'))")
                 .bind(self.runtime.session.project_id).bind(self.runtime.session.id)
                 .bind(workspace).bind(operation).bind(integration).bind(version).bind(&state)
                 .execute(&mut *tx).await?.rows_affected();
@@ -835,50 +832,63 @@ impl RemoteEvents for ToolSink<'_> {
         tx.commit().await?;
         Ok(())
     }
-    async fn publication_state(&self) -> Result<Option<Value>> {
+    async fn publication_state(&self, workspace_id: Uuid) -> Result<Option<Value>> {
         let mut tx = self.runtime.fence.transaction().await?;
-        let row = sqlx::query("SELECT p.state,p.integration_id,p.integration_version,r.integration_id AS run_integration,r.integration_version AS run_version FROM session_publications p JOIN runs r ON r.id=$2 WHERE p.session_id=$1")
-            .bind(self.runtime.session.id).bind(self.runtime.fence.run_id)
+        let row = sqlx::query("SELECT p.session_id,p.state,p.integration_id,p.integration_version,r.integration_id AS run_integration,r.integration_version AS run_version FROM session_publications p JOIN runs r ON r.id=$2 WHERE p.workspace_id=$1")
+            .bind(workspace_id).bind(self.runtime.fence.run_id)
             .fetch_optional(&mut *tx).await?;
         let Some(row) = row else { return Ok(None); };
+        let owner: Uuid = row.try_get("session_id")?;
+        if owner != self.runtime.session.id {
+            bail!("session {owner} owns the publication of this workspace's app checkout; it resumes or completes it, not this session");
+        }
         if row.try_get::<Uuid,_>("integration_id")? != row.try_get::<Uuid,_>("run_integration")?
             || row.try_get::<i64,_>("integration_version")? != row.try_get::<i64,_>("run_version")? {
             bail!("resume publication using its original pinned Buildr connection; do not switch funding");
         }
         Ok(Some(row.try_get("state")?))
     }
-    async fn bind_repository(&self, publication: &Value) -> Result<()> {
+    async fn publish_checkout(&self, workspace_id: Uuid, dir: &str, publication: &Value) -> Result<()> {
         let context = self.runtime.binding().await?;
-        let id = context.workspace_id.ok_or_else(|| anyhow::anyhow!("publication workspace binding missing"))?;
+        if context.workspace_id != Some(workspace_id) {
+            bail!("publication workspace binding changed");
+        }
         let branch = format!("starkbot/{}", self.runtime.session.id);
         let repo = publication["repo_full_name"].as_str().ok_or_else(|| anyhow::anyhow!("publication omitted repository"))?;
-        if publication["status"] != "succeeded" || publication["workspace_id"] != json!(id)
-            || publication["dir"] != "app" || publication["branch"] != branch
+        if publication["status"] != "succeeded" || publication["workspace_id"] != json!(workspace_id)
+            || publication["dir"] != dir || publication["branch"] != branch
+            || !starkbot_buildr::valid_repo(repo)
             || publication["repository_id"].as_i64().is_none_or(|id| id <= 0)
             || !publication["expected_head"].is_string()
             || publication["observed_remote_sha"] != publication["expected_head"]
             || publication["html_url"] != format!("https://github.com/{repo}") {
             bail!("publication has not proven authoritative repository identity and remote SHA");
         }
-        // Verify the real adopted checkout, not a client-created identity or URL.
+        // Verify the real published checkout (Buildr's record, actual origin and the
+        // owned branch), not a client-created identity or URL.
+        let published = Checkout { repo: Some(repo.to_owned()), dir: dir.to_owned(), branch: None, default_branch: None, lease_session_id: None };
         self.runtime.state.buildr.as_ref().ok_or_else(|| anyhow::anyhow!("Buildr missing"))?
-            .verify_workspace_branch(id, repo, &branch).await?;
+            .checkout_binding(workspace_id, &published, Some(&branch)).await?;
         let mut tx = self.runtime.fence.transaction().await?;
-        let state: Value = sqlx::query_scalar("SELECT state FROM session_publications WHERE session_id=$1 FOR UPDATE")
-            .bind(self.runtime.session.id).fetch_one(&mut *tx).await?;
+        let state: Value = sqlx::query_scalar("SELECT state FROM session_publications WHERE workspace_id=$1 AND session_id=$2 FOR UPDATE")
+            .bind(workspace_id).bind(self.runtime.session.id).fetch_one(&mut *tx).await?;
         if state["publication"] != *publication || state["expected_head"] != publication["expected_head"]
-            || state["workspace_id"] != json!(id) || state["branch"] != branch {
+            || state["workspace_id"] != json!(workspace_id) || state["dir"] != dir || state["branch"] != branch {
             bail!("publication differs from the durable approved transition");
         }
-        let changed = sqlx::query("UPDATE sessions SET repo=$3,branch=$4 WHERE id=$1 AND workspace_id=$2 AND ((repo='' AND branch IS NULL) OR (repo=$3 AND branch=$4))")
-            .bind(self.runtime.session.id).bind(id).bind(repo).bind(&branch)
+        // The checkout's new remote, the publisher's branch in it (also the branch other
+        // sessions start from) and the journal's success become visible atomically.
+        let changed = sqlx::query("UPDATE workspace_checkouts SET repo=$4,default_branch=$5 WHERE workspace_id=$1 AND dir=$2 AND lease_session_id=$3 AND (repo IS NULL OR repo=$4)")
+            .bind(workspace_id).bind(dir).bind(self.runtime.session.id).bind(repo).bind(&branch)
             .execute(&mut *tx).await?.rows_affected();
-        if changed != 1 { bail!("session source binding changed during publication"); }
-        // Session identity and transition success become visible atomically.
-        sqlx::query("UPDATE session_publications SET state=jsonb_set(state,'{stage}','\"succeeded\"'::jsonb),updated_at=clock_timestamp() WHERE session_id=$1")
-            .bind(self.runtime.session.id).execute(&mut *tx).await?;
-        store::append_event(&mut tx,self.runtime.fence.run_id,"repository_bound",
-            json!({"workspace_id":id,"repo":repo,"branch":branch,"publication_id":publication["id"],"repository_id":publication["repository_id"],"observed_remote_sha":publication["observed_remote_sha"]})).await?;
+        if changed != 1 { bail!("checkout {dir} or its working-tree lease changed during publication"); }
+        sqlx::query("INSERT INTO checkout_branches(project_id,session_id,workspace_id,dir,branch) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING")
+            .bind(self.runtime.session.project_id).bind(self.runtime.session.id).bind(workspace_id).bind(dir).bind(&branch)
+            .execute(&mut *tx).await?;
+        sqlx::query("UPDATE session_publications SET state=jsonb_set(state,'{stage}','\"succeeded\"'::jsonb),updated_at=clock_timestamp() WHERE workspace_id=$1")
+            .bind(workspace_id).execute(&mut *tx).await?;
+        store::append_event(&mut tx,self.runtime.fence.run_id,"checkout_published",
+            json!({"workspace_id":workspace_id,"dir":dir,"repo":repo,"branch":branch,"publication_id":publication["id"],"repository_id":publication["repository_id"],"observed_remote_sha":publication["observed_remote_sha"]})).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -886,19 +896,17 @@ impl RemoteEvents for ToolSink<'_> {
         let runtime = self.runtime;
         let mut tx = runtime.fence.transaction().await?;
         // Authority comes only from this run's own journaled repo_clone of that repository
-        // into the session's still-bound workspace of an empty-project session. The
-        // checkout belongs to the workspace, visible to every session attached to it.
-        let session = sqlx::query("SELECT repo,workspace_id FROM sessions WHERE id=$1 FOR UPDATE")
+        // into the session's still-bound workspace. The checkout belongs to the workspace,
+        // visible to every session attached to it.
+        let bound: Option<Uuid> = sqlx::query_scalar("SELECT workspace_id FROM sessions WHERE id=$1 FOR UPDATE")
             .bind(runtime.session.id).fetch_one(&mut *tx).await?;
-        if session.try_get::<Option<Uuid>, _>("workspace_id")? != Some(workspace_id)
-            || !session.try_get::<String, _>("repo")?.is_empty()
-        {
-            bail!("session workspace or source binding changed during repo_clone");
+        if bound != Some(workspace_id) {
+            bail!("session workspace binding changed during repo_clone");
         }
         let call: Value = sqlx::query_scalar("SELECT call FROM tool_invocations WHERE run_id=$1 AND call_id=$2 AND state='started'")
             .bind(runtime.fence.run_id).bind(&self.call_id).fetch_one(&mut *tx).await?;
-        if call["name"] != "repo_clone" || call["arguments"]["repo"] != checkout.repo.as_str()
-            || checkout.branch.is_some() || checkout.lease_session_id.is_some() {
+        if call["name"] != "repo_clone" || checkout.repo.is_none() || call["arguments"]["repo"] != json!(checkout.repo)
+            || checkout.dir == "app" || checkout.branch.is_some() || checkout.lease_session_id.is_some() {
             bail!("checkout does not match the journaled repo_clone");
         }
         sqlx::query("INSERT INTO workspace_checkouts(project_id,workspace_id,repo,dir,default_branch,created_by_session,run_id,call_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8)")
@@ -947,14 +955,14 @@ impl RemoteEvents for ToolSink<'_> {
         if store::workspace_busy(&mut tx, id, runtime.fence.run_id).await? {
             bail!("another session's run is active in the bot workspace; retry after it finishes");
         }
-        // The guard trigger admits shared bindings only to this agent context's bot workspace.
-        let changed = sqlx::query("UPDATE sessions SET workspace_id=$2,bot_workspace=true WHERE id=$1 AND (workspace_id IS NULL OR workspace_id=$2 OR (bot_workspace AND NOT EXISTS(SELECT 1 FROM bot_workspaces b WHERE b.workspace_id=sessions.workspace_id)))")
+        // The guard trigger admits bindings only to this bot's workspace.
+        let changed = sqlx::query("UPDATE sessions SET workspace_id=$2 WHERE id=$1 AND (workspace_id IS NULL OR workspace_id=$2 OR NOT EXISTS(SELECT 1 FROM bot_workspaces b WHERE b.workspace_id=sessions.workspace_id))")
             .bind(runtime.session.id).bind(id).execute(&mut *tx).await?.rows_affected();
         if changed != 1 {
             bail!("session is already bound to a different workspace");
         }
         store::append_event(&mut tx, runtime.fence.run_id, "workspace_bound",
-            json!({"workspace_id":id,"binding":"attached","shared":true})).await?;
+            json!({"workspace_id":id,"binding":"attached"})).await?;
         let checkouts = store::workspace_checkouts(&mut tx, runtime.session.id, Some(id)).await?;
         tx.commit().await?;
         Ok(checkouts)
@@ -996,8 +1004,13 @@ impl RemoteEvents for ToolSink<'_> {
             if store::has_unresolved(&mut tx, holder, None, None).await? {
                 bail!("session {holder}, which holds the lease of checkout {}, has unresolved remote effects; reconcile them first", checkout.dir);
             }
+            // A checkout without git history (the unpublished app, including during its
+            // publication) cannot be proven clean: its lease never transfers.
+            if checkout.repo.is_none() {
+                bail!("session {holder} holds the lease of checkout {}, which has no git history to verify clean; it frees when that session releases the workspace", checkout.dir);
+            }
         }
-        let changed = sqlx::query("UPDATE workspace_checkouts SET lease_session_id=$4 WHERE workspace_id=$1 AND dir=$2 AND repo=$3 AND lease_session_id IS NOT DISTINCT FROM $5")
+        let changed = sqlx::query("UPDATE workspace_checkouts SET lease_session_id=$4 WHERE workspace_id=$1 AND dir=$2 AND repo IS NOT DISTINCT FROM $3 AND lease_session_id IS NOT DISTINCT FROM $5")
             .bind(workspace_id).bind(&checkout.dir).bind(&checkout.repo).bind(runtime.session.id).bind(checkout.lease_session_id)
             .execute(&mut *tx).await?.rows_affected();
         if changed != 1 {

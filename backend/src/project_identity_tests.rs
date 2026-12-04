@@ -564,8 +564,10 @@ async fn browser_creation_grants_real_admin_and_keys_never_expand_their_project(
     assert_ne!(project_id, f.project_id);
     assert_eq!(project["name"], "Independent project");
     assert_eq!(project["role"], "admin");
-    assert_eq!(project["repo"], serde_json::Value::Null);
-    assert_eq!(project["source_kind"], "empty");
+    assert!(project.get("repo").is_none() && project.get("source_kind").is_none());
+    let bot: Uuid = sqlx::query_scalar("SELECT bot_id FROM projects WHERE id=$1")
+        .bind(project_id).fetch_one(&f.pool).await.unwrap();
+    assert_eq!(bot, project_id, "a created project is its bot's agent context");
     assert!(project["created_at"].is_string());
     assert!(project.get("integration_id").is_none());
     let membership: (String, String) = sqlx::query_as(
@@ -639,9 +641,7 @@ async fn browser_creation_grants_real_admin_and_keys_never_expand_their_project(
         &f.actor, "POST", "/api/v2/projects",
         Some(json!({"name":"Source metadata only","repo":"fixture/repository","source_kind":"repo"})),
     ).await;
-    assert_eq!(status, StatusCode::CREATED, "{repo_project}");
-    assert_eq!(repo_project["repo"], "fixture/repository");
-    assert_eq!(repo_project["source_kind"], "repo");
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "projects carry no source: {repo_project}");
     f.cleanup().await;
 }
 

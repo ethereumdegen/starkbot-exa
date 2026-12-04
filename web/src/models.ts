@@ -19,12 +19,13 @@ export const boardSnapshot = z.object({board:boardSchema,columns:z.array(columnS
 export const noteDetail = z.object({note:noteSchema,cursor:z.string().regex(/^\d+$/).optional(),comments:z.array(z.object({id:z.string(),author_name:z.string(),body:z.string(),created_at:z.string()})),links:z.object({messages:z.array(messageSchema),sessions:z.array(z.object({id:z.string(),title:z.string(),project_id:z.string().uuid()}))})});
 export const policySchema = z.object({allow_provision:z.boolean(),allow_write:z.boolean(),allow_shell:z.boolean(),allow_publish:z.boolean(),allow_public_preview:z.boolean()});
 export const sessionModeSchema = z.enum(['default','plan']);
-export const sessionSchema = z.object({id:z.string().uuid(),user_id:z.string().uuid().nullish(),title:z.string(),repo:z.string(),provider:z.string().nullable(),model:z.string().nullable(),workspace_id:z.string().uuid().nullish(),branch:z.string().nullish(),project_id:z.string().uuid(),task_id:z.string().uuid().nullish(),archived:z.boolean(),policy:policySchema,mode:sessionModeSchema,created_at:z.string(),updated_at:z.string().optional(),run_status:z.string().nullish()});
-export const checkoutSchema = z.object({repo:z.string(),dir:z.string(),branch:z.string().nullish(),default_branch:z.string().nullish(),lease_session_id:z.string().uuid().nullish()});
+export const sessionSchema = z.object({id:z.string().uuid(),user_id:z.string().uuid().nullish(),title:z.string(),provider:z.string().nullable(),model:z.string().nullable(),workspace_id:z.string().uuid().nullish(),project_id:z.string().uuid(),task_id:z.string().uuid().nullish(),archived:z.boolean(),policy:policySchema,mode:sessionModeSchema,created_at:z.string(),updated_at:z.string().optional(),run_status:z.string().nullish()});
+/** A checkout in the bot's shared workspace; `repo` is `null` for the unpublished `app` directory. */
+export const checkoutSchema = z.object({repo:z.string().nullable(),dir:z.string(),branch:z.string().nullish(),default_branch:z.string().nullish(),lease_session_id:z.string().uuid().nullish()});
 export const checkoutsSchema = z.array(checkoutSchema);
 /** A bot's persistent Buildr workspace shared by its Agent Chat sessions (`null` when none). */
 export const botWorkspaceSchema = z.object({workspace_id:z.string().uuid(),created_at:z.string(),created_by_session:z.string().uuid(),current_connection:z.boolean(),status:z.string().nullish(),status_error:z.string().nullish(),
- checkouts:z.array(z.object({repo:z.string(),dir:z.string(),default_branch:z.string().nullish(),created_by_session:z.string().uuid(),lease_session_id:z.string().uuid().nullish(),lease_session_title:z.string().nullish(),branches:z.array(z.string())})),
+ checkouts:z.array(z.object({repo:z.string().nullable(),dir:z.string(),default_branch:z.string().nullish(),created_by_session:z.string().uuid(),lease_session_id:z.string().uuid().nullish(),lease_session_title:z.string().nullish(),branches:z.array(z.string())})),
  sessions:z.array(z.object({id:z.string().uuid(),title:z.string()}))}).nullable();
 export type BotWorkspace = NonNullable<z.infer<typeof botWorkspaceSchema>>;
 export type Session = z.infer<typeof sessionSchema>;
@@ -46,9 +47,8 @@ export type SkillSummary = z.infer<typeof skillSummarySchema>;
 export const skillSummaryListSchema = z.array(skillSummarySchema);
 export const modelCatalogSchema = z.object({default_provider:z.string(),default_model:z.string(),providers:z.array(z.object({id:z.string(),name:z.string(),configured:z.boolean(),models:z.array(z.object({id:z.string(),name:z.string()}))}))});
 export type ModelCatalog = z.infer<typeof modelCatalogSchema>;
-export const projectSchema = projectSummary.extend({channel_id:z.string().uuid(),repo:z.string().nullish(),source_kind:z.enum(['repo','empty']),created_at:z.string()});
-export const projectListSchema=z.object({projects:z.array(projectSchema),has_more:z.boolean(),next_after:z.string().nullish()});
-export const botSchema = botSummary.extend({agent_project:projectSchema,projects:z.array(projectSchema)});
+export const projectSchema = projectSummary.extend({channel_id:z.string().uuid(),created_at:z.string()});
+export const botSchema = botSummary.extend({agent_project:projectSchema});
 export const botListSchema=z.object({bots:z.array(botSummary),has_more:z.boolean()});
 export const secretSchema=z.object({id:z.string().uuid(),name:z.string(),metadata:z.record(z.unknown()),key_version:z.number().int().positive(),created_at:z.string(),updated_at:z.string()});
 export const secretListSchema=z.array(secretSchema);

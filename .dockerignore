@@ -12,7 +12,6 @@ target
 **/.DS_Store
 reports
 eval-results
-**/allocations.json
 **/report.json
 **/baseline.json
 **/traces

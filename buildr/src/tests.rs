@@ -296,17 +296,18 @@ impl RemoteEvents for Events {
         Ok(self.saved.lock().unwrap().clone())
     }
 }
+/// The bot workspace's own unpublished `app` checkout (no remote).
+fn app() -> starkbot_core::Checkout {
+    starkbot_core::Checkout { repo: None, dir: "app".into(), branch: None, default_branch: None, lease_session_id: None }
+}
+/// A session attached to its bot's workspace `id`, holding only the `app` checkout.
 fn context(id: Uuid) -> ToolContext {
     ToolContext {
         session_id: Uuid::new_v4(),
         run_id: Uuid::new_v4(),
-        repo: "owner/repo".into(),
         workspace_id: Some(id),
-        branch: None,
-        checkouts: vec![],
-        bot_session: false,
-        bot_workspace: None,
-        shared_workspace: false,
+        checkouts: vec![app()],
+        bot_workspace: Some(id),
     }
 }
 #[tokio::test]
@@ -525,91 +526,6 @@ async fn read_http_request(socket: &mut TcpStream) -> String {
             }
         }
     }
-}
-
-#[tokio::test]
-async fn cloning_an_existing_repo_preserves_uncommitted_files_and_never_posts_clone() {
-    let checkout = Scratch::new();
-    let original = "uncommitted user changes\n";
-    std::fs::write(checkout.0.join("work.txt"), original).unwrap();
-    let id = Uuid::new_v4();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let file = checkout.0.join("work.txt");
-    let server = tokio::spawn(async move {
-        let owner = Uuid::new_v4();
-        let workspace =
-            json!({"id":id,"user_id":owner,"status":"ready","repo_full_name":"owner/repo"});
-        let repos = json!([{"workspace_id":id,"dir":"app","repo_full_name":"OWNER/REPO"}]);
-        let inspected = json!({"exit_code":0,"output":format!("\n__STARKBOT_HELPER_RESULT__{}\n",json!({
-            "ok":true,"data":{"root":"/workspace/app","repo":"owner/repo","branch":"main"}
-        }))});
-        for (path, response) in [
-            ("/api/v1/whoami".to_owned(), json!({"sub":owner})),
-            (format!("/api/v1/workspaces/{id}"), workspace.clone()),
-            (format!("/api/v1/workspaces/{id}/repos"), repos.clone()),
-            ("/api/v1/whoami".to_owned(), json!({"sub":owner})),
-            (format!("/api/v1/workspaces/{id}"), workspace),
-            (format!("/api/v1/workspaces/{id}/repos"), repos),
-            (format!("/api/v1/workspaces/{id}/exec"), inspected),
-        ] {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let request = read_http_request(&mut socket).await;
-            let method = if path.ends_with("/exec") {
-                "POST"
-            } else {
-                "GET"
-            };
-            assert!(request.starts_with(&format!("{method} {path} ")));
-            let body = response.to_string();
-            socket
-                .write_all(
-                    format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    )
-                    .as_bytes(),
-                )
-                .await
-                .unwrap();
-        }
-        // Model upstream's destructive clone behavior if the adapter wrongly calls
-        // it, rather than assuming replace=false protects this checkout.
-        if let Ok(Ok((mut socket, _))) =
-            tokio::time::timeout(Duration::from_millis(200), listener.accept()).await
-        {
-            std::fs::write(file, "destructively recloned").unwrap();
-            socket
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
-                .await
-                .unwrap();
-            panic!(
-                "already-cloned repositories must never reach the destructive upstream clone route"
-            );
-        }
-    });
-    let executor = ToolExecutor::new(
-        BuildrClient::new(&format!("http://{address}"), "test-only-key").unwrap(),
-    );
-    let sink = Events {
-        saved: Mutex::new(None),
-    };
-    let result = executor
-        .execute(
-            &call("workspace_clone", json!({})),
-            &context(id),
-            &CancellationToken::new(),
-            &sink,
-        )
-        .await
-        .unwrap();
-    assert!(!result.is_error);
-    assert_eq!(result.content["already_cloned"], true);
-    server.await.unwrap();
-    assert_eq!(
-        std::fs::read_to_string(checkout.0.join("work.txt")).unwrap(),
-        original
-    );
 }
 
 #[tokio::test]
@@ -917,10 +833,10 @@ fn setup_git(root: &Path, args: &[&str]) {
 }
 
 #[test]
-fn empty_binding_is_real_and_remains_usable_after_file_writes() {
+fn app_binding_is_real_and_remains_usable_after_file_writes() {
     let root = Scratch::new();
     assert_eq!(
-        verify_helper(&root.0, json!({"repo":""}))["data"]["repo"],
+        verify_helper(&root.0, json!({"repo":null}))["data"]["repo"],
         Value::Null
     );
     assert_eq!(
@@ -931,10 +847,10 @@ fn empty_binding_is_real_and_remains_usable_after_file_writes() {
         )["ok"],
         true
     );
-    assert_eq!(verify_helper(&root.0, json!({"repo":""}))["ok"], true);
+    assert_eq!(verify_helper(&root.0, json!({"repo":null}))["ok"], true);
     setup_git(&root.0, &["init", "--initial-branch=main"]);
     assert_eq!(
-        verify_helper(&root.0, json!({"repo":""}))["code"],
+        verify_helper(&root.0, json!({"repo":null}))["code"],
         "binding_mismatch"
     );
 }
@@ -1048,9 +964,11 @@ async fn empty_workspace_creation_omits_fake_repository_and_branch() {
     let executor = ToolExecutor::new(
         BuildrClient::new(&format!("http://{address}"), "test-only-key").unwrap(),
     );
+    // No reusable bot workspace yet: a new one is provisioned.
     let mut binding = context(id);
-    binding.repo.clear();
     binding.workspace_id = None;
+    binding.bot_workspace = None;
+    binding.checkouts.clear();
     let sink = Events {
         saved: Mutex::new(None),
     };
@@ -1069,103 +987,6 @@ async fn empty_workspace_creation_omits_fake_repository_and_branch() {
 }
 
 #[tokio::test]
-async fn repository_intent_is_only_a_reservation_not_a_verified_checkout() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let id = Uuid::new_v4();
-    let owner = Uuid::new_v4();
-    let server = tokio::spawn(async move {
-        for (path, response) in [
-            ("/api/v1/whoami".to_owned(), json!({"sub":owner})),
-            (
-                format!("/api/v1/workspaces/{id}"),
-                json!({
-                    "id":id,"user_id":owner,"status":"ready","repo_full_name":"owner/repo"
-                }),
-            ),
-            (format!("/api/v1/workspaces/{id}/repos"), json!([])),
-            ("/api/v1/whoami".to_owned(), json!({"sub":owner})),
-            (
-                format!("/api/v1/workspaces/{id}"),
-                json!({
-                    "id":id,"user_id":owner,"status":"queued","repo_full_name":"owner/repo"
-                }),
-            ),
-            (format!("/api/v1/workspaces/{id}/repos"), json!([])),
-        ] {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            assert!(
-                read_http_request(&mut socket)
-                    .await
-                    .starts_with(&format!("GET {path} "))
-            );
-            let body = response.to_string();
-            socket
-                .write_all(
-                    format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    )
-                    .as_bytes(),
-                )
-                .await
-                .unwrap();
-        }
-    });
-    let client = BuildrClient::new(&format!("http://{address}"), "test-only-key").unwrap();
-    assert!(client.verify_workspace(id, "owner/repo").await.is_err());
-    assert_eq!(
-        client
-            .verify_workspace_reservation(id, "owner/repo")
-            .await
-            .unwrap()["id"],
-        json!(id)
-    );
-    server.await.unwrap();
-}
-
-#[test]
-fn reservations_require_matching_intent_including_explicit_empty_project() {
-    assert!(
-        BuildrClient::check_reservation_intent(
-            &json!({"repo_full_name":"OWNER/REPO"}),
-            "owner/repo",
-            &[]
-        )
-        .is_ok()
-    );
-    assert!(BuildrClient::check_reservation_intent(&json!({"repo_full_name":null}), "", &[]).is_ok());
-    assert!(
-        BuildrClient::check_reservation_intent(&json!({"repo_full_name":"owner/repo"}), "", &[])
-            .is_err()
-    );
-    assert!(
-        BuildrClient::check_reservation_intent(&json!({"repo_full_name":null}), "owner/repo", &[])
-            .is_err()
-    );
-    assert!(
-        BuildrClient::check_reservation_intent(
-            &json!({"repo_full_name":"another/repo"}),
-            "owner/repo",
-            &[]
-        )
-        .is_err()
-    );
-    // Buildr mirrors a session checkout as the workspace's default repository;
-    // that mirror is not a contradictory intent for an empty project.
-    let checkout = [json!({"dir":"reclipr","repo_full_name":"ethereumdegen/reclipr"})];
-    assert!(
-        BuildrClient::check_reservation_intent(&json!({"repo_full_name":"ethereumdegen/reclipr"}), "", &checkout)
-            .is_ok()
-    );
-    let project_dir = [json!({"dir":"app","repo_full_name":"owner/repo"})];
-    assert!(
-        BuildrClient::check_reservation_intent(&json!({"repo_full_name":"owner/repo"}), "", &project_dir)
-            .is_err()
-    );
-}
-
-#[tokio::test]
 async fn workspace_verification_accepts_helper_results_with_login_shell_noise() {
     let root = Scratch::new();
     let loader = format!(
@@ -1173,7 +994,7 @@ async fn workspace_verification_accepts_helper_results_with_login_shell_noise() 
         STANDARD.encode(include_str!("helper.py"))
     );
     let args = STANDARD.encode(serde_json::to_vec(&json!({
-        "root":"/workspace/app","op":"verify","args":{"repo":"","branch":null}
+        "root":"/workspace/app","op":"verify","args":{"repo":null,"branch":null}
     })).unwrap());
     let command = crate::tools::python_command(&loader, &args);
     let output = std::process::Command::new("/bin/sh")
@@ -1205,8 +1026,9 @@ async fn workspace_verification_accepts_helper_results_with_login_shell_noise() 
         }
     });
     let client = BuildrClient::new(&format!("http://{address}"), "test-key").unwrap();
-    let verified = client.verify_workspace(workspace, "").await.unwrap();
-    assert_eq!(verified["id"], json!(workspace));
+    let verified = client.checkout_binding(workspace, &app(), None).await.unwrap();
+    assert_eq!(verified["repo"], Value::Null);
+    assert_eq!(verified["root"], "/workspace/app");
     assert!(!root.0.join(".git").exists());
     server.await.unwrap();
 }

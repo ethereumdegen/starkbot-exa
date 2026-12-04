@@ -16,13 +16,13 @@ async fn runtime(f:&Fixture,session:Uuid)->(RunRuntime,Uuid) {
     let row=sqlx::query("SELECT * FROM sessions WHERE id=$1").bind(session).fetch_one(&f.pool).await.unwrap();
     (RunRuntime::new(f.state.clone(),store::session(&row).unwrap(),Fence{pool:f.runtime.clone(),project_id:f.project_id,run_id:run,holder,token:1}),run)
 }
-/// Agent Chat shape: an empty-project session bound to the simulated workspace. The
-/// project grants write and shell, never publish, so pushes need exact approval.
-async fn empty_session(f:&mut Fixture,fake:&FakeBuildr)->Uuid {
+/// Agent Chat shape: a session attached to the bot's simulated workspace. The project
+/// grants write and shell, never publish, so pushes need exact approval.
+async fn bound_session(f:&mut Fixture,fake:&FakeBuildr)->Uuid {
     let session=f.session().await;
-    sqlx::query("UPDATE projects SET source_kind='empty',repo=NULL WHERE id=$1").bind(f.project_id).execute(&f.pool).await.unwrap();
-    sqlx::query("UPDATE sessions SET repo='',branch=NULL,workspace_id=$2,policy=$3 WHERE id=$1")
-        .bind(session).bind(fake.workspace).bind(serde_json::to_value(Policy::requested()).unwrap()).execute(&f.pool).await.unwrap();
+    sqlx::query("UPDATE sessions SET policy=$2 WHERE id=$1")
+        .bind(session).bind(serde_json::to_value(Policy::requested()).unwrap()).execute(&f.pool).await.unwrap();
+    f.bind_workspace(session,fake.workspace).await;
     let project=Policy{allow_write:true,allow_shell:true,..Policy::default()};
     sqlx::query("INSERT INTO project_settings(project_id,policy) VALUES($1,$2) ON CONFLICT(project_id) DO UPDATE SET policy=EXCLUDED.policy")
         .bind(f.project_id).bind(serde_json::to_value(project).unwrap()).execute(&f.pool).await.unwrap();
@@ -44,16 +44,16 @@ async fn completed(runtime:&RunRuntime,id:&str,name:&str,arguments:Value)->ToolR
 async fn agent_chat_clones_inspects_read_only_refuses_unknown_repos_and_branches_on_first_commit() {
     let mut f=Fixture::new().await;let fake=FakeBuildr::start().await;
     let other=f.session().await;
-    let session=empty_session(&mut f,&fake).await;
+    let session=bound_session(&mut f,&fake).await;
     let(runtime,run)=runtime(&f,session).await;
     let cloned=completed(&runtime,"clone","repo_clone",json!({"repo":"ethereumdegen/reclipr"})).await;
     assert!(!cloned.is_error,"{:?}",cloned.content);
     assert_eq!(cloned.content["head"]["subject"],"Add clip trimming");
-    let row=sqlx::query("SELECT project_id,workspace_id,repo,dir,default_branch,created_by_session,lease_session_id,run_id,call_id FROM workspace_checkouts WHERE workspace_id=$1").bind(fake.workspace).fetch_one(&f.pool).await.unwrap();
+    let row=sqlx::query("SELECT project_id,workspace_id,repo,dir,default_branch,created_by_session,lease_session_id,run_id,call_id FROM workspace_checkouts WHERE workspace_id=$1 AND dir='reclipr'").bind(fake.workspace).fetch_one(&f.pool).await.unwrap();
     assert_eq!(row.get::<Uuid,_>("project_id"),f.project_id);assert_eq!(row.get::<Uuid,_>("workspace_id"),fake.workspace);
-    assert_eq!(row.get::<String,_>("repo"),"ethereumdegen/reclipr");assert_eq!(row.get::<String,_>("dir"),"reclipr");
+    assert_eq!(row.get::<Option<String>,_>("repo").as_deref(),Some("ethereumdegen/reclipr"));assert_eq!(row.get::<String,_>("dir"),"reclipr");
     assert_eq!(row.get::<Option<String>,_>("default_branch").as_deref(),Some("main"));assert_eq!(row.get::<Uuid,_>("created_by_session"),session);
-    assert_eq!(row.get::<Option<Uuid>,_>("lease_session_id"),None);assert_eq!(row.get::<Uuid,_>("run_id"),run);assert_eq!(row.get::<String,_>("call_id"),"clone");
+    assert_eq!(row.get::<Option<Uuid>,_>("lease_session_id"),None);assert_eq!(row.get::<Option<Uuid>,_>("run_id"),Some(run));assert_eq!(row.get::<Option<String>,_>("call_id").as_deref(),Some("clone"));
     let recorded:i64=sqlx::query_scalar("SELECT count(*) FROM events WHERE run_id=$1 AND kind='checkout_recorded'").bind(run).fetch_one(&f.pool).await.unwrap();
     assert_eq!(recorded,1);
 
@@ -64,9 +64,10 @@ async fn agent_chat_clones_inspects_read_only_refuses_unknown_repos_and_branches
     let read=completed(&runtime,"agents","read",json!({"repo":"reclipr","path":"AGENTS.md"})).await;
     assert!(read.content["content"].as_str().unwrap().contains("Run the tests"),"{:?}",read.content);
     assert_eq!(fake.branches("reclipr"),vec!["main"],"read-only inspection creates no branch");
-    assert_eq!(runtime.binding().await.unwrap().checkouts[0].branch,None);
+    let context=runtime.binding().await.unwrap();
+    assert_eq!(context.checkouts.iter().find(|c| c.dir=="reclipr").unwrap().branch,None);
 
-    // A checkout recorded in another session's dedicated workspace is not this session's authority.
+    // A checkout recorded in a workspace this session is not attached to is not its authority.
     sqlx::query("INSERT INTO workspace_checkouts(project_id,workspace_id,repo,dir,created_by_session,run_id,call_id) VALUES($1,$2,'acme/other','other',$3,$4,'foreign')")
         .bind(f.project_id).bind(Uuid::new_v4()).bind(other).bind(Uuid::new_v4()).execute(&f.pool).await.unwrap();
     for (id,repo) in [("never-cloned","acme/secret"),("foreign","acme/other")] {
@@ -94,16 +95,19 @@ async fn agent_chat_clones_inspects_read_only_refuses_unknown_repos_and_branches
     assert_eq!(binding["workspace_id"],json!(fake.workspace));
     assert!(fake.state.lock().unwrap().pushed.is_empty());
 
-    // Released dedicated workspaces stop being checkout authority.
+    // Releasing detaches the session and frees its clean lease; the bot keeps its checkouts.
     sqlx::query("UPDATE runs SET status='succeeded' WHERE id=$1").bind(run).execute(&f.pool).await.unwrap();
     sqlx::query("UPDATE approvals SET status='expired' WHERE run_id=$1").bind(run).execute(&f.pool).await.unwrap();
     let(status,body)=f.request("GET",&format!("/sessions/{session}/checkouts"),Some(&f.key),None).await;
     assert_eq!(status,axum::http::StatusCode::OK,"{body}");
-    assert_eq!(body,json!([{"repo":"ethereumdegen/reclipr","dir":"reclipr","branch":branch,"default_branch":"main","lease_session_id":session}]));
+    assert_eq!(body,json!([{"repo":null,"dir":"app","branch":null,"default_branch":null,"lease_session_id":null},
+        {"repo":"ethereumdegen/reclipr","dir":"reclipr","branch":branch,"default_branch":"main","lease_session_id":session}]));
     let(status,body)=f.request("POST",&format!("/sessions/{session}/release-workspace"),Some(&f.key),Some(json!({}))).await;
     assert_eq!(status,axum::http::StatusCode::OK,"{body}");
-    let left:i64=sqlx::query_scalar("SELECT count(*) FROM workspace_checkouts WHERE workspace_id=$1").bind(fake.workspace).fetch_one(&f.pool).await.unwrap();
-    assert_eq!(left,0);
+    let left:Vec<(String,Option<Uuid>)>=sqlx::query_as("SELECT dir,lease_session_id FROM workspace_checkouts WHERE workspace_id=$1 ORDER BY dir").bind(fake.workspace).fetch_all(&f.pool).await.unwrap();
+    assert_eq!(left,vec![("app".into(),None),("reclipr".into(),None)]);
+    let(status,body)=f.request("GET",&format!("/sessions/{session}/checkouts"),Some(&f.key),None).await;
+    assert_eq!((status,body),(axum::http::StatusCode::OK,json!([])),"a detached session has no checkout authority");
     drop(fake);f.cleanup().await;
 }
 
@@ -111,7 +115,7 @@ async fn agent_chat_clones_inspects_read_only_refuses_unknown_repos_and_branches
 #[ignore="requires isolated PostgreSQL TEST_DATABASE_URL with CREATEDB/CREATEROLE"]
 async fn approval_for_a_checkout_write_binds_the_resolved_repository() {
     let mut f=Fixture::new().await;let fake=FakeBuildr::start().await;
-    let session=empty_session(&mut f,&fake).await;
+    let session=bound_session(&mut f,&fake).await;
     sqlx::query("UPDATE project_settings SET policy=$2 WHERE project_id=$1")
         .bind(f.project_id).bind(serde_json::to_value(Policy::default()).unwrap()).execute(&f.pool).await.unwrap();
     let(runtime,run)=runtime(&f,session).await;
@@ -119,7 +123,15 @@ async fn approval_for_a_checkout_write_binds_the_resolved_repository() {
     assert!(matches!(runtime.tool(&clone,&CancellationToken::new()).await.unwrap(),ToolAction::AwaitingInput(_)));
     let binding:Value=sqlx::query_scalar("SELECT binding FROM approvals WHERE run_id=$1 AND call_id='clone'").bind(run).fetch_one(&f.pool).await.unwrap();
     assert_eq!(binding["target"],json!({"repo":"ethereumdegen/reclipr"}));
+    for removed in ["repo","branch","source_dir"] {
+        assert!(binding.get(removed).is_none(),"sessions pin no {removed}");
+    }
     assert!(fake.requests_to("POST","/clone").is_empty(),"approval precedes the clone");
+    // A write to the unpublished app checkout binds that checkout (no remote, no branch).
+    let write=ToolCall{id:"write-app".into(),name:"write".into(),arguments:json!({"repo":"app","path":"index.html","content":"hi\n"})};
+    assert!(matches!(runtime.tool(&write,&CancellationToken::new()).await.unwrap(),ToolAction::AwaitingInput(_)));
+    let binding:Value=sqlx::query_scalar("SELECT binding FROM approvals WHERE run_id=$1 AND call_id='write-app'").bind(run).fetch_one(&f.pool).await.unwrap();
+    assert_eq!(binding["target"],json!({"repo":null,"dir":"app","branch":null}));
     // Non-repository tools keep their pre-checkout binding shape (stable digests).
     let wake=ToolCall{id:"wake".into(),name:"workspace_wake".into(),arguments:json!({})};
     assert!(matches!(runtime.tool(&wake,&CancellationToken::new()).await.unwrap(),ToolAction::AwaitingInput(_)));
@@ -135,10 +147,15 @@ async fn workspace_checkouts_are_tenant_isolated_and_constrained() {
     let insert="INSERT INTO workspace_checkouts(project_id,workspace_id,repo,dir,created_by_session,run_id,call_id) VALUES($1,$2,$3,$4,$5,$6,'c')";
     sqlx::query(insert).bind(f.project_id).bind(workspace).bind("owner/repo").bind("repo").bind(session).bind(Uuid::new_v4())
         .execute(&f.pool).await.unwrap();
-    for (repo,dir) in [("owner/repo","app"),("owner/x",".."),("not a repo","x"),("owner/repo","repo-2"),("owner/other","repo")] {
+    for (repo,dir) in [(Some("owner/x"),".."),(Some("not a repo"),"x"),(Some("owner/repo"),"repo-2"),(Some("owner/other"),"repo"),(None,"unpublished")] {
         assert!(sqlx::query(insert).bind(f.project_id).bind(workspace).bind(repo).bind(dir).bind(session).bind(Uuid::new_v4())
-            .execute(&f.pool).await.is_err(),"{repo} {dir}");
+            .execute(&f.pool).await.is_err(),"{repo:?} {dir}");
     }
+    // Only the app checkout may lack a remote; a recording run and call come together.
+    assert!(sqlx::query("INSERT INTO workspace_checkouts(project_id,workspace_id,repo,dir,created_by_session,run_id,call_id) VALUES($1,$2,NULL,'app',$3,NULL,'c')")
+        .bind(f.project_id).bind(workspace).bind(session).execute(&f.pool).await.is_err(),"run_id and call_id are set together");
+    sqlx::query("INSERT INTO workspace_checkouts(project_id,workspace_id,repo,dir,created_by_session) VALUES($1,$2,NULL,'app',$3)")
+        .bind(f.project_id).bind(workspace).bind(session).execute(&f.pool).await.unwrap();
     let branch="INSERT INTO checkout_branches(project_id,session_id,workspace_id,dir,branch) VALUES($1,$2,$3,$4,$5)";
     for (dir,name) in [("repo","main".to_owned()),("repo",format!("starkbot/{}",Uuid::new_v4())),("missing",format!("starkbot/{session}"))] {
         assert!(sqlx::query(branch).bind(f.project_id).bind(session).bind(workspace).bind(dir).bind(&name)
@@ -157,9 +174,13 @@ async fn workspace_checkouts_are_tenant_isolated_and_constrained() {
     drop(tx);
     let mut tx=store::tenant_tx(&f.runtime,f.project_id).await.unwrap();
     let mine=store::workspace_checkouts(&mut tx,session,Some(workspace)).await.unwrap();
-    assert_eq!(mine.len(),1);assert_eq!(mine[0].dir,"repo");assert_eq!(mine[0].branch,Some(format!("starkbot/{session}")));
+    assert_eq!(mine.len(),2);
+    let repo=mine.iter().find(|c| c.dir=="repo").unwrap();
+    assert_eq!(repo.repo.as_deref(),Some("owner/repo"));assert_eq!(repo.branch,Some(format!("starkbot/{session}")));
+    let app=mine.iter().find(|c| c.dir=="app").unwrap();
+    assert_eq!((app.repo.as_deref(),app.branch.as_deref()),(None,None));
     let seen_by_other=store::workspace_checkouts(&mut tx,Uuid::new_v4(),Some(workspace)).await.unwrap();
-    assert_eq!(seen_by_other[0].branch,None,"branches are per session");
+    assert!(seen_by_other.iter().all(|c| c.branch.is_none()),"branches are per session");
     assert!(store::workspace_checkouts(&mut tx,session,Some(Uuid::new_v4())).await.unwrap().is_empty(),"checkouts are scoped to the bound workspace");
     tx.commit().await.unwrap();
     f.cleanup().await;
@@ -169,7 +190,7 @@ async fn workspace_checkouts_are_tenant_isolated_and_constrained() {
 #[ignore="requires isolated PostgreSQL TEST_DATABASE_URL with CREATEDB/CREATEROLE"]
 async fn repository_skill_invocation_resolves_its_checkout_when_several_are_cloned() {
     let mut f=Fixture::new().await;let fake=FakeBuildr::start().await;
-    let session=empty_session(&mut f,&fake).await;
+    let session=bound_session(&mut f,&fake).await;
     let(runtime,_)=runtime(&f,session).await;
     for (repo,skill) in [("ethereumdegen/reclipr","clip-review"),("acme/api","api-deploy")] {
         let dir=repo.rsplit('/').next().unwrap();

@@ -62,13 +62,8 @@ fn validate_inference(provider: Option<&str>, model: Option<&str>) -> ApiResult<
         )),
     }
 }
-fn validate_session_binding(
-    repo: &str,
-    model: Option<&str>,
-    branch: Option<&str>,
-    config: &crate::config::Config,
-) -> ApiResult<()> {
-    let binding = serde_json::to_string(&json!({"repo":repo,"model":model,"branch":branch}))?;
+fn validate_session_model(model: Option<&str>, config: &crate::config::Config) -> ApiResult<()> {
+    let binding = serde_json::to_string(&json!({"model":model}))?;
     if store::redact_text(&binding, config) != binding {
         return Err(ApiError::bad(
             "protected credential data cannot be used in a session binding",
@@ -132,50 +127,8 @@ pub async fn create_session(
         input.provider = Some(crate::model_catalog::DEFAULT_PROVIDER.into());
         input.model = Some(crate::model_catalog::DEFAULT_MODEL.into());
     }
-    let mut tx = principal.transaction(&state).await?;
-    let project = sqlx::query("SELECT repo FROM projects WHERE id=$1")
-        .bind(principal.project_id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(ApiError::not_found)?;
-    let project_repo: Option<String> = project.try_get("repo")?;
-    let repo = project_repo.unwrap_or_default();
-    if input
-        .repo
-        .as_deref()
-        .is_some_and(|supplied| supplied != repo)
-    {
-        return Err(ApiError::bad("repo must match the selected project source"));
-    }
-    tx.commit().await?;
     let id = Uuid::new_v4();
-    let branch = if repo.is_empty() {
-        if input.branch.is_some() {
-            return Err(ApiError::bad("empty projects have no repository branch"));
-        }
-        None
-    } else {
-        let branch = input.branch.unwrap_or_else(|| format!("starkbot/{id}"));
-        if !branch.starts_with("starkbot/")
-            || branch.len() > 128
-            || branch.contains("..")
-            || branch
-                .chars()
-                .any(|c| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_' | '.' | '/'))
-        {
-            return Err(ApiError::bad(
-                "sessions require a dedicated starkbot/ branch",
-            ));
-        }
-        Some(branch)
-    };
-    let title = input.title.unwrap_or_else(|| {
-        if repo.is_empty() {
-            "Untitled session".into()
-        } else {
-            repo.clone()
-        }
-    });
+    let title = input.title.unwrap_or_else(|| "Untitled session".into());
     if title.trim().is_empty() || title.len() > 160 {
         return Err(ApiError::bad("title must contain 1..160 bytes"));
     }
@@ -188,43 +141,15 @@ pub async fn create_session(
         archived: false,
         run_status: None,
         updated_at: chrono::Utc::now(),
-        repo,
         provider: input.provider,
         model: input.model,
-        workspace_id: input.workspace_id,
-        branch,
+        workspace_id: None,
         policy: input.policy,
         created_at: chrono::Utc::now(),
         mode: starkbot_core::SessionMode::Default,
     };
     session.title = store::redact_text(&session.title, &state.config);
-    validate_session_binding(
-        &session.repo,
-        session.model.as_deref(),
-        session.branch.as_deref(),
-        &state.config,
-    )?;
-    if let Some(workspace) = session.workspace_id {
-        let scoped = crate::integrations::state_for_remote_session(&state, &session).await?;
-        let client = scoped
-            .buildr
-            .as_ref()
-            .ok_or_else(|| ApiError::unavailable("project Buildr connection unavailable"))?;
-        let result = if let Some(branch) = &session.branch {
-            client
-                .verify_workspace_branch(workspace, &session.repo, branch)
-                .await
-        } else {
-            client.verify_workspace(workspace, &session.repo).await
-        };
-        result.map_err(|e| {
-            ApiError::new(
-                StatusCode::BAD_GATEWAY,
-                "workspace_verification_failed",
-                store::redact_text(&e.to_string(), &scoped.config),
-            )
-        })?;
-    }
+    validate_session_model(session.model.as_deref(), &state.config)?;
     let mut tx = principal.transaction(&state).await?;
     let task_board = if let Some(note) = session.task_id {
         let board: Uuid =
@@ -246,9 +171,9 @@ pub async fn create_session(
     } else {
         None
     };
-    let row=sqlx::query("INSERT INTO sessions(id,project_id,user_id,title,task_id,repo,provider,model,workspace_id,branch,policy,context) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'[]') RETURNING *")
+    let row=sqlx::query("INSERT INTO sessions(id,project_id,user_id,title,task_id,provider,model,policy,context) VALUES($1,$2,$3,$4,$5,$6,$7,$8,'[]') RETURNING *")
         .bind(id).bind(principal.project_id).bind(principal.user_id).bind(&session.title).bind(session.task_id)
-        .bind(&session.repo).bind(&session.provider).bind(&session.model).bind(session.workspace_id).bind(&session.branch)
+        .bind(&session.provider).bind(&session.model)
         .bind(serde_json::to_value(&session.policy)?).fetch_one(&mut *tx).await?;
     if let Some(note) = session.task_id {
         sqlx::query("INSERT INTO note_session_links(project_id,note_id,session_id,created_by) VALUES($1,$2,$3,$4)")
@@ -817,10 +742,9 @@ pub async fn resolve(
     .bind(principal.credential_id).bind(&principal.credential_kind).bind(&note).execute(&mut *tx).await?;
     if approved && call.name == "propose_plan" {
         // Leaving plan mode commits with the approval; the resumed run recomputes its tools.
-        let default_title = if session.repo.is_empty() { "Untitled session" } else { session.repo.as_str() };
         let title = crate::runtime::plan_arguments(&call)
             .ok()
-            .filter(|_| session.title == default_title)
+            .filter(|_| session.title == "Untitled session")
             .map(|(title, _)| store::redact_text(&title, &state.config));
         let row = sqlx::query("UPDATE sessions SET mode='default',title=COALESCE($2,title) WHERE id=$1 RETURNING *")
             .bind(session.id).bind(title).fetch_one(&mut *tx).await?;
@@ -882,7 +806,7 @@ pub async fn resolve(
 }
 #[derive(Default, Deserialize, utoipa::IntoParams)]
 pub struct DiffQuery {
-    /// Session checkout (`owner/name` or its dir); defaults like the agent's tools.
+    /// Workspace checkout (`owner/name` or its dir); defaults like the agent's tools.
     pub repo: Option<String>,
 }
 #[utoipa::path(get,path="/api/v2/projects/{project_id}/sessions/{id}/diff",params(("project_id"=Uuid,Path),("id"=Uuid,Path),DiffQuery),responses((status=200,description="Read-only Buildr git diff ToolResult")),security(("bearer"=[])))]
@@ -905,7 +829,7 @@ pub async fn diff(
         .as_ref()
         .ok_or_else(|| ApiError::unavailable("Buildr not configured"))?;
     client
-        .verify_workspace(workspace, &session.repo)
+        .verify_workspace(workspace)
         .await
         .map_err(|e| {
             ApiError::new(
@@ -974,7 +898,8 @@ pub struct BotWorkspace {
 }
 #[derive(serde::Serialize, utoipa::ToSchema)]
 pub struct BotWorkspaceCheckout {
-    pub repo: String,
+    /// Remote `owner/name`; null for the workspace's unpublished `app` checkout.
+    pub repo: Option<String>,
     pub dir: String,
     pub default_branch: Option<String>,
     pub created_by_session: Uuid,
@@ -1014,7 +939,7 @@ pub async fn bot_workspace(
             branches: row.try_get("branches")?,
         }))
         .collect::<Result<Vec<_>, sqlx::Error>>()?;
-    let sessions = sqlx::query("SELECT id,title FROM sessions WHERE workspace_id=$1 AND bot_workspace ORDER BY updated_at DESC,id LIMIT 100")
+    let sessions = sqlx::query("SELECT id,title FROM sessions WHERE workspace_id=$1 ORDER BY updated_at DESC,id LIMIT 100")
         .bind(workspace_id).fetch_all(&mut *tx).await?
         .iter()
         .map(|row| Ok(AttachedSession { id: row.try_get("id")?, title: row.try_get("title")? }))
@@ -1113,9 +1038,9 @@ pub async fn release_workspace(
     // leases only where the tree is verified clean. Remote checks happen before the
     // transaction, and only while no run of this session is active; the commit
     // rechecks the binding, the lease holder, and that no run started since.
-    let (binding, leased, checked_at) = {
+    let (workspace, leased, checked_at) = {
         let mut tx = principal.transaction(&state).await?;
-        let binding = sqlx::query("SELECT workspace_id,bot_workspace,clock_timestamp() AS checked_at,EXISTS(SELECT 1 FROM runs WHERE session_id=$1 AND status IN ('queued','running','awaiting_input')) AS active FROM sessions WHERE id=$1 AND project_id=$2")
+        let binding = sqlx::query("SELECT workspace_id,clock_timestamp() AS checked_at,EXISTS(SELECT 1 FROM runs WHERE session_id=$1 AND status IN ('queued','running','awaiting_input')) AS active FROM sessions WHERE id=$1 AND project_id=$2")
             .bind(id).bind(principal.project_id).fetch_optional(&mut *tx).await?
             .ok_or_else(ApiError::not_found)?;
         if binding.try_get::<bool, _>("active")? {
@@ -1124,27 +1049,24 @@ pub async fn release_workspace(
             ));
         }
         let workspace: Option<Uuid> = binding.try_get("workspace_id")?;
-        let shared: bool = binding.try_get("bot_workspace")?;
-        let leased = if shared {
-            sqlx::query("SELECT repo,dir,default_branch FROM workspace_checkouts WHERE workspace_id=$1 AND lease_session_id=$2 ORDER BY dir")
-                .bind(workspace).bind(id).fetch_all(&mut *tx).await?
-                .iter()
-                .map(|row| Ok(Checkout { repo: row.try_get("repo")?, dir: row.try_get("dir")?, branch: None,
-                    default_branch: row.try_get("default_branch")?, lease_session_id: Some(id) }))
-                .collect::<Result<Vec<_>, sqlx::Error>>()?
-        } else {
-            Vec::new()
-        };
-        ((workspace, shared), leased, binding.try_get::<chrono::DateTime<chrono::Utc>, _>("checked_at")?)
+        let leased = sqlx::query("SELECT repo,dir,default_branch FROM workspace_checkouts WHERE workspace_id=$1 AND lease_session_id=$2 ORDER BY dir")
+            .bind(workspace).bind(id).fetch_all(&mut *tx).await?
+            .iter()
+            .map(|row| Ok(Checkout { repo: row.try_get("repo")?, dir: row.try_get("dir")?, branch: None,
+                default_branch: row.try_get("default_branch")?, lease_session_id: Some(id) }))
+            .collect::<Result<Vec<_>, sqlx::Error>>()?;
+        (workspace, leased, binding.try_get::<chrono::DateTime<chrono::Utc>, _>("checked_at")?)
     };
-    let mut clean = Vec::new();
-    if let (Some(workspace), false) = (binding.0, leased.is_empty()) {
+    // The unpublished app checkout has no git state to verify; an unfinished
+    // publication of it refuses the whole release below.
+    let mut clean: Vec<String> = leased.iter().filter(|c| c.repo.is_none()).map(|c| c.dir.clone()).collect();
+    if let Some(workspace) = workspace.filter(|_| leased.iter().any(|c| c.repo.is_some())) {
         // Unverifiable trees keep their lease: uncommitted work is never handed over.
         let session = owned_session(&state, &principal, id).await?;
         if let Ok(remote) = crate::integrations::state_for_remote_session(&state, &session).await
             && let Some(client) = remote.buildr.as_ref()
         {
-            for checkout in &leased {
+            for checkout in leased.iter().filter(|c| c.repo.is_some()) {
                 if client.checkout_clean(workspace, checkout).await.unwrap_or(false) {
                     clean.push(checkout.dir.clone());
                 }
@@ -1159,7 +1081,7 @@ pub async fn release_workspace(
         .await?
         .ok_or_else(ApiError::not_found)?;
     let session = store::session(&row)?;
-    if (session.workspace_id, row.try_get::<bool, _>("bot_workspace")?) != binding {
+    if session.workspace_id != workspace {
         return Err(ApiError::conflict("session workspace binding changed; retry the release"));
     }
     let active:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM runs WHERE session_id=$1 AND (status IN ('queued','running','awaiting_input') OR created_at>=$2))").bind(id).bind(checked_at).fetch_one(&mut *tx).await?;
@@ -1181,25 +1103,15 @@ pub async fn release_workspace(
             "workspace has unresolved remote effects; reconcile known jobs before release",
         ));
     }
-    let audit = if binding.1 {
-        // The bot's workspace and its checkouts stay for the bot's other sessions; this
-        // session keeps its branches there and the leases of trees it left dirty.
-        let released: Vec<String> = sqlx::query_scalar("UPDATE workspace_checkouts SET lease_session_id=NULL WHERE workspace_id=$1 AND lease_session_id=$2 AND dir=ANY($3) RETURNING dir")
-            .bind(session.workspace_id).bind(id).bind(&clean).fetch_all(&mut *tx).await?;
-        let kept: Vec<String> = sqlx::query_scalar("SELECT dir FROM workspace_checkouts WHERE workspace_id=$1 AND lease_session_id=$2 ORDER BY dir")
-            .bind(session.workspace_id).bind(id).fetch_all(&mut *tx).await?;
-        json!({"workspace_id":session.workspace_id,"shared":true,"leases_released":released,"leases_kept":kept})
-    } else {
-        // A released dedicated workspace is never rebound, so its checkouts stop being
-        // authority; the audit entry keeps what was cloned there.
-        let released: Vec<Value> = sqlx::query_scalar("SELECT jsonb_build_object('repo',w.repo,'dir',w.dir,'branch',b.branch) FROM workspace_checkouts w LEFT JOIN checkout_branches b ON b.workspace_id=w.workspace_id AND b.dir=w.dir AND b.session_id=$1 WHERE w.workspace_id=$2 ORDER BY w.created_at,w.dir")
-            .bind(id).bind(session.workspace_id).fetch_all(&mut *tx).await?;
-        sqlx::query("DELETE FROM workspace_checkouts WHERE workspace_id=$1")
-            .bind(session.workspace_id).execute(&mut *tx).await?;
-        json!({"workspace_id":session.workspace_id,"repo":session.repo,"checkouts":released})
-    };
+    // The bot's workspace and its checkouts stay for the bot's other sessions; this
+    // session keeps its branches there and the leases of trees it left dirty.
+    let released: Vec<String> = sqlx::query_scalar("UPDATE workspace_checkouts SET lease_session_id=NULL WHERE workspace_id=$1 AND lease_session_id=$2 AND dir=ANY($3) RETURNING dir")
+        .bind(session.workspace_id).bind(id).bind(&clean).fetch_all(&mut *tx).await?;
+    let kept: Vec<String> = sqlx::query_scalar("SELECT dir FROM workspace_checkouts WHERE workspace_id=$1 AND lease_session_id=$2 ORDER BY dir")
+        .bind(session.workspace_id).bind(id).fetch_all(&mut *tx).await?;
+    let audit = json!({"workspace_id":session.workspace_id,"leases_released":released,"leases_kept":kept});
     sqlx::query("INSERT INTO audit_log(project_id,user_id,action,resource_id,data) VALUES($1,$2,'workspace_released',$3,$4)").bind(principal.project_id).bind(principal.user_id).bind(id).bind(audit).execute(&mut *tx).await?;
-    let row = sqlx::query("UPDATE sessions SET workspace_id=NULL,bot_workspace=false WHERE id=$1 RETURNING *")
+    let row = sqlx::query("UPDATE sessions SET workspace_id=NULL WHERE id=$1 RETURNING *")
         .bind(id)
         .fetch_one(&mut *tx)
         .await?;
@@ -1238,7 +1150,7 @@ pub async fn reconcile(
             ApiError::conflict("known remote jobs have no current session workspace binding")
         })?;
         client
-            .verify_workspace(workspace, &session.repo)
+            .verify_workspace(workspace)
             .await
             .map_err(|e| {
                 ApiError::new(
@@ -1480,12 +1392,7 @@ pub async fn update_session(
                 "provider/model cannot change after any run or consumed provider context; create a new session to change them",
             ));
         }
-        validate_session_binding(
-            &current.repo,
-            input.model.as_deref(),
-            current.branch.as_deref(),
-            &state.config,
-        )?;
+        validate_session_model(input.model.as_deref(), &state.config)?;
     }
     if input.policy.is_some() || input.mode.is_some_and(|mode| mode != current.mode) {
         if session_run_active(&mut tx, id).await? {

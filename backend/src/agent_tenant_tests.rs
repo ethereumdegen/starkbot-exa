@@ -924,7 +924,7 @@ async fn project_drafts_need_no_connections_and_directories_isolate_many_session
         assert_eq!(draft["provider"], "openai");
         assert_eq!(draft["model"], "gpt-6-luna");
         assert!(draft["workspace_id"].is_null());
-        assert_eq!(draft["repo"], "");
+        assert!(draft.get("repo").is_none() && draft.get("branch").is_none());
         assert_eq!(draft["policy"], requested);
         ids.push(serde_json::from_value::<Uuid>(draft["id"].clone()).unwrap());
     }
@@ -1052,14 +1052,15 @@ async fn project_drafts_need_no_connections_and_directories_isolate_many_session
         )
         .await
         .0,
-        StatusCode::BAD_REQUEST
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "sessions cannot pin a repository"
     );
     let (status, inferred) = f
         .request("POST", "/sessions", Some(&f.key), Some(json!({})))
         .await;
     assert_eq!(status, StatusCode::CREATED, "{inferred}");
     assert_eq!(inferred["project_id"], json!(f.project_id));
-    assert_eq!(inferred["repo"], "test/app");
+    assert!(inferred["workspace_id"].is_null());
     assert_eq!(inferred["provider"], "openai");
     assert_eq!(inferred["model"], "gpt-6-luna");
     let (status, explicit_nulls) = f

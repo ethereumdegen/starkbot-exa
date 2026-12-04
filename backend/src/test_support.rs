@@ -221,11 +221,7 @@ impl Fixture {
             .connect_with(options.database(&database))
             .await
             .unwrap();
-        sqlx::query("INSERT INTO projects(id,name,repo,source_kind) VALUES($1,'Fixture project','test/app','repo')")
-            .bind(project_id)
-            .execute(&pool)
-            .await
-            .unwrap();
+        Self::insert_project(&pool, project_id, "Fixture project").await;
         let actor = Self::insert_actor(&pool, project_id, "admin", "admin").await;
         sqlx::query("UPDATE projects SET created_by=$2 WHERE id=$1")
             .bind(project_id)
@@ -354,14 +350,28 @@ impl Fixture {
             .await
             .unwrap()
     }
+    /// A bot and its agent-context project (the only kind of project).
+    async fn insert_project(pool: &PgPool, id: Uuid, name: &str) {
+        sqlx::query("INSERT INTO bots(id,name,color) VALUES($1,$2,'#7c9cff')")
+            .bind(id).bind(name).execute(pool).await.unwrap();
+        sqlx::query("INSERT INTO projects(id,name,bot_id) VALUES($1,$2,$1)")
+            .bind(id).bind(name).execute(pool).await.unwrap();
+    }
     pub async fn project(&self) -> Uuid {
         let id = Uuid::new_v4();
-        sqlx::query("INSERT INTO projects(id,name) VALUES($1,'Other project')")
-            .bind(id)
-            .execute(&self.pool)
-            .await
-            .unwrap();
+        Self::insert_project(&self.pool, id, "Other project").await;
         id
+    }
+    /// Record `workspace` as the fixture bot's workspace (owned by the fixture Buildr
+    /// connection, with its unpublished `app` checkout) and attach `session` to it.
+    pub async fn bind_workspace(&self, session: Uuid, workspace: Uuid) {
+        // The tombstone trigger fires before ON CONFLICT: record the workspace only once.
+        sqlx::query("INSERT INTO bot_workspaces(project_id,workspace_id,integration_id,integration_version,created_by_session) SELECT $1,$2,$3,1,$4 WHERE NOT EXISTS(SELECT 1 FROM bot_workspaces WHERE project_id=$1)")
+            .bind(self.project_id).bind(workspace).bind(self.buildr_id).bind(session).execute(&self.pool).await.unwrap();
+        sqlx::query("INSERT INTO workspace_checkouts(project_id,workspace_id,repo,dir,created_by_session) VALUES($1,$2,NULL,'app',$3) ON CONFLICT DO NOTHING")
+            .bind(self.project_id).bind(workspace).bind(session).execute(&self.pool).await.unwrap();
+        sqlx::query("UPDATE sessions SET workspace_id=$2 WHERE id=$1")
+            .bind(session).bind(workspace).execute(&self.pool).await.unwrap();
     }
     pub fn path(&self, path: &str) -> String {
         format!("/api/v2/projects/{}{path}", self.project_id)
@@ -466,7 +476,7 @@ impl Fixture {
         body
     }
     pub async fn session(&self) -> Uuid {
-        let (status, body) = self.request("POST", "/sessions", Some(&self.key), Some(json!({"repo":"test/app","provider":"openai","model":"test-model","policy":starkbot_core::Policy::default()}))).await;
+        let (status, body) = self.request("POST", "/sessions", Some(&self.key), Some(json!({"provider":"openai","model":"test-model","policy":starkbot_core::Policy::default()}))).await;
         assert_eq!(status, StatusCode::CREATED, "{body}");
         serde_json::from_value(body["id"].clone()).unwrap()
     }

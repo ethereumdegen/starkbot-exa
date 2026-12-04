@@ -1,12 +1,8 @@
 .project-picker{padding:1.5rem;overflow:auto}
 .project-picker>h1{margin-top:0}
 .project-picker>form{max-width:36rem}
-.project-card{text-align:left;align-items:flex-start;color:var(--text)}
-.project-card strong{font-size:1rem;overflow-wrap:anywhere}
 @media(max-width:700px),(max-width:1000px) and (pointer:coarse){
   .project-picker{padding:1rem;padding-bottom:max(1rem,env(safe-area-inset-bottom));overscroll-behavior:contain}
-  .project-grid{grid-template-columns:minmax(0,1fr);gap:.75rem}
-  .project-picker>form,.project-card{min-width:0;width:100%}
-  .project-card{min-height:88px}
+  .project-picker>form{min-width:0;width:100%}
   .project-picker h1,.project-picker p,.project-picker .eyebrow{overflow-wrap:anywhere}
 }

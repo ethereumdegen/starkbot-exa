@@ -81,8 +81,6 @@ impl Policy {
 #[serde(deny_unknown_fields)]
 pub struct CreateSession {
     #[serde(default)]
-    pub repo: Option<String>,
-    #[serde(default)]
     pub title: Option<String>,
     #[serde(default)]
     pub task_id: Option<Uuid>,
@@ -90,10 +88,6 @@ pub struct CreateSession {
     pub provider: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
-    #[serde(default)]
-    pub workspace_id: Option<Uuid>,
-    #[serde(default)]
-    pub branch: Option<String>,
     #[serde(default = "Policy::requested")]
     pub policy: Policy,
 }
@@ -108,11 +102,10 @@ pub struct Session {
     #[serde(default)]
     pub run_status: Option<RunStatus>,
     pub updated_at: DateTime<Utc>,
-    pub repo: String,
     pub provider: Option<String>,
     pub model: Option<String>,
+    /// The bot's shared workspace this session is attached to (none until `workspace_create`).
     pub workspace_id: Option<Uuid>,
-    pub branch: Option<String>,
     pub policy: Policy,
     pub mode: SessionMode,
     pub created_at: DateTime<Utc>,
@@ -340,12 +333,14 @@ pub struct ErrorDetail {
     pub message: String,
 }
 
-/// One repository checkout in the session's bound workspace (`workspace_checkouts`),
-/// shared by every session attached to that workspace. `branch` is *this* session's
-/// branch `starkbot/<session-id>` in it, set once its first commit there created it.
+/// One checkout in the bot's shared workspace (`workspace_checkouts`), seen by every
+/// session attached to it. `repo` is the GitHub `owner/name` of its remote; `None`
+/// for the workspace's own `app` directory until `publish_repository` publishes it.
+/// `branch` is *this* session's branch `starkbot/<session-id>` in it, set once its
+/// first commit (or its publication) there created it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, utoipa::ToSchema)]
 pub struct Checkout {
-    pub repo: String,
+    pub repo: Option<String>,
     pub dir: String,
     #[serde(default)]
     pub branch: Option<String>,
@@ -356,23 +351,22 @@ pub struct Checkout {
     #[serde(default)]
     pub lease_session_id: Option<Uuid>,
 }
+impl Checkout {
+    /// `owner/name` of its remote, or `dir` for the unpublished `app` checkout.
+    pub fn label(&self) -> &str {
+        self.repo.as_deref().unwrap_or(&self.dir)
+    }
+}
 
 /// Per-execution remote binding. Never contains provider/control-plane credentials.
 #[derive(Debug, Clone)]
 pub struct ToolContext {
     pub session_id: Uuid,
     pub run_id: Uuid,
-    pub repo: String,
+    /// The bot workspace this session is attached to, when this run may use it.
     pub workspace_id: Option<Uuid>,
-    pub branch: Option<String>,
     /// Authoritative checkouts of `workspace_id` (empty when unbound).
     pub checkouts: Vec<Checkout>,
-    /// Agent Chat session of a bot (agent-context project without a repository):
-    /// `workspace_create` attaches it to the bot's shared workspace.
-    pub bot_session: bool,
     /// The bot's workspace reusable by this run's pinned Buildr connection.
     pub bot_workspace: Option<Uuid>,
-    /// `workspace_id` is a bot workspace shared with other sessions (possibly no
-    /// longer the reusable one), not a dedicated per-session workspace.
-    pub shared_workspace: bool,
 }

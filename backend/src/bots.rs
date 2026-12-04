@@ -16,7 +16,6 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/api/v2/bots", get(list).post(create))
         .route("/api/v2/bots/{bot_id}", get(detail))
-        .route("/api/v2/bots/{bot_id}/projects", get(projects).post(create_project))
         .route("/api/v2/bots/{bot_id}/secrets/grant", get(secret_grant).put(set_secret_grant).delete(revoke_secret_grant))
         .route("/api/v2/secrets", get(secrets).post(create_secret))
         .route("/api/v2/secrets/{id}", put(update_secret).delete(revoke_secret))
@@ -33,24 +32,10 @@ fn bot_view(row: &PgRow) -> ApiResult<Value> {
         "agent_project": {
             "id": row.try_get::<Uuid, _>("agent_project_id")?,
             "name": row.try_get::<String, _>("agent_project_name")?,
-            "repo": row.try_get::<Option<String>, _>("agent_repo")?,
-            "source_kind": row.try_get::<String, _>("agent_source_kind")?,
             "channel_id": row.try_get::<Uuid, _>("agent_channel_id")?,
             "created_at": row.try_get::<DateTime<Utc>, _>("agent_created_at")?,
             "role": row.try_get::<String, _>("role")?,
         }
-    }))
-}
-
-fn project_view(row: &PgRow) -> ApiResult<Value> {
-    Ok(json!({
-        "id": row.try_get::<Uuid, _>("id")?,
-        "name": row.try_get::<String, _>("name")?,
-        "role": row.try_get::<String, _>("role")?,
-        "repo": row.try_get::<Option<String>, _>("repo")?,
-        "source_kind": row.try_get::<String, _>("source_kind")?,
-        "channel_id": row.try_get::<Uuid, _>("channel_id")?,
-        "created_at": row.try_get::<DateTime<Utc>, _>("created_at")?,
     }))
 }
 
@@ -76,15 +61,7 @@ async fn detail(State(state): State<AppState>, identity: Identity, Path(bot_id):
         .fetch_optional(state.pool()?)
         .await?
         .ok_or_else(ApiError::not_found)?;
-    let mut value = bot_view(&row)?;
-    let child_rows = sqlx::query("SELECT * FROM starkbot_bot_projects($1,$2,$3)")
-        .bind(identity.credential_id)
-        .bind(&identity.credential_kind)
-        .bind(bot_id)
-        .fetch_all(state.pool()?)
-        .await?;
-    value["projects"] = Value::Array(child_rows.iter().map(project_view).collect::<ApiResult<Vec<_>>>()?);
-    Ok(Json(value))
+    Ok(Json(bot_view(&row)?))
 }
 
 #[derive(Deserialize)]
@@ -109,7 +86,7 @@ async fn create(State(state): State<AppState>, identity: Identity, Json(input): 
         .bind(bot_id).bind(name).bind(input.color.trim()).bind(identity.user_id).execute(&mut *tx).await?;
     let agent_project_id = Uuid::new_v4();
     sqlx::query("SELECT set_config('app.project_id',$1,true)").bind(agent_project_id.to_string()).execute(&mut *tx).await?;
-    sqlx::query("INSERT INTO projects(id,name,source_kind,created_by,bot_id,is_agent_context) VALUES($1,$2,'empty',$3,$4,true)")
+    sqlx::query("INSERT INTO projects(id,name,created_by,bot_id) VALUES($1,$2,$3,$4)")
         .bind(agent_project_id).bind(format!("{name} Agent")).bind(identity.user_id).bind(bot_id).execute(&mut *tx).await?;
     sqlx::query("INSERT INTO project_memberships(id,project_id,user_id,role) VALUES($1,$2,$3,'admin')")
         .bind(Uuid::new_v4()).bind(agent_project_id).bind(identity.user_id).execute(&mut *tx).await?;
@@ -118,51 +95,6 @@ async fn create(State(state): State<AppState>, identity: Identity, Json(input): 
     let row = sqlx::query("SELECT * FROM starkbot_bots($1,'session') WHERE id=$2")
         .bind(identity.credential_id).bind(bot_id).fetch_one(&mut *tx).await?;
     let result = bot_view(&row)?;
-    tx.commit().await?;
-    Ok((StatusCode::CREATED, Json(result)))
-}
-
-
-async fn projects(State(state): State<AppState>, identity: Identity, Path(bot_id): Path<Uuid>) -> ApiResult<Json<Value>> {
-    let rows = sqlx::query("SELECT * FROM starkbot_bot_projects($1,$2,$3)")
-        .bind(identity.credential_id).bind(&identity.credential_kind).bind(bot_id).fetch_all(state.pool()?).await?;
-    Ok(Json(json!({"projects":rows.iter().map(project_view).collect::<ApiResult<Vec<_>>>()?,"has_more":false,"next_after":null})))
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ProjectInput { name: String, repo: Option<String>, source_kind: Option<String> }
-
-fn validate_repo(repo: &str) -> ApiResult<()> {
-    let mut parts = repo.split('/');
-    let valid = |part: &str| !part.is_empty() && !matches!(part, "." | "..") && part.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
-    if repo.len() > 200 || !parts.next().is_some_and(valid) || !parts.next().is_some_and(valid) || parts.next().is_some() { return Err(ApiError::bad("repo must be owner/repository")); }
-    Ok(())
-}
-
-async fn create_project(State(state): State<AppState>, identity: Identity, Path(bot_id): Path<Uuid>, Json(input): Json<ProjectInput>) -> ApiResult<(StatusCode, Json<Value>)> {
-    identity.browser()?;
-    let name = input.name.trim();
-    if name.is_empty() || name.len() > 100 { return Err(ApiError::bad("name must contain 1..100 bytes")); }
-    let source_kind = input.source_kind.as_deref().unwrap_or(if input.repo.is_some() { "repo" } else { "empty" });
-    match source_kind {
-        "empty" if input.repo.is_none() => (),
-        "repo" => validate_repo(input.repo.as_deref().ok_or_else(|| ApiError::bad("repo projects require a repository"))?)?,
-        _ => return Err(ApiError::bad("source_kind must be empty with repo=null, or repo with owner/repository")),
-    }
-    let mut tx = identity.transaction(&state).await?;
-    let authority = sqlx::query("SELECT role FROM starkbot_bot_authority($1,$2,$3)")
-        .bind(identity.credential_id).bind(&identity.credential_kind).bind(bot_id).fetch_optional(&mut *tx).await?.ok_or_else(ApiError::not_found)?;
-    if authority.try_get::<String, _>("role")? == "viewer" { return Err(ApiError::forbidden()); }
-    let project_id = Uuid::new_v4();
-    sqlx::query("SELECT set_config('app.project_id',$1,true)").bind(project_id.to_string()).execute(&mut *tx).await?;
-    sqlx::query("INSERT INTO projects(id,name,repo,source_kind,created_by,bot_id) VALUES($1,$2,$3,$4,$5,$6)")
-        .bind(project_id).bind(name).bind(&input.repo).bind(source_kind).bind(identity.user_id).bind(bot_id).execute(&mut *tx).await?;
-    sqlx::query("INSERT INTO project_memberships(id,project_id,user_id,role) SELECT gen_random_uuid(),$1,user_id,role FROM bot_memberships WHERE bot_id=$2 AND status='active' ON CONFLICT DO NOTHING")
-        .bind(project_id).bind(bot_id).execute(&mut *tx).await?;
-    let row = sqlx::query("SELECT p.id,p.name,p.repo,p.source_kind,p.created_at,c.id AS channel_id,pm.role FROM projects p JOIN channels c ON c.project_id=p.id AND c.is_default JOIN project_memberships pm ON pm.project_id=p.id AND pm.user_id=$2 WHERE p.id=$1")
-        .bind(project_id).bind(identity.user_id).fetch_one(&mut *tx).await?;
-    let result = project_view(&row)?;
     tx.commit().await?;
     Ok((StatusCode::CREATED, Json(result)))
 }

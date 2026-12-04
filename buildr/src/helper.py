@@ -137,11 +137,11 @@ def verify(root, a):
     repo = a['repo']
     if not repo:
         if os.path.lexists('.git') or git('rev-parse', '--is-inside-work-tree').returncode == 0:
-            refuse('binding_mismatch', 'empty project must not contain a git checkout')
+            refuse('binding_mismatch', 'an unpublished checkout must not contain git metadata')
         return {'root': os.getcwd(), 'repo': None, 'branch': None}
     info = os.stat('.git', follow_symlinks=False)
     if not stat.S_ISDIR(info.st_mode):
-        refuse('binding_mismatch', 'expected a dedicated git checkout, not a linked worktree')
+        refuse('binding_mismatch', 'expected a standalone git checkout, not a linked worktree')
     config = os.open('.git/config', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
         read_bytes(config)
@@ -432,12 +432,12 @@ def run(q):
             if op == 'bind_branch':
                 branch = a['branch']
                 if not a['repo'] or not branch or git('check-ref-format', '--branch', branch).returncode:
-                    refuse('invalid_branch', 'a valid dedicated session branch is required')
-                # Only used immediately after a successful fresh clone. Never
-                # reset an existing branch or move an already-bound checkout.
+                    refuse('invalid_branch', 'a valid session branch is required')
+                # Used by a checkout's first commit in this session: creates the session
+                # branch at the current HEAD, never resets or moves an existing branch.
                 switched = git('switch', '--no-guess', '-c', branch)
                 if switched.returncode:
-                    refuse('branch_failed', 'could not create the dedicated session branch')
+                    refuse('branch_failed', 'could not create the session branch')
                 result = verify(root, a)
             return result
         if op == 'tree':

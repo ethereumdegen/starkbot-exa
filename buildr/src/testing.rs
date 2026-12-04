@@ -34,6 +34,10 @@ pub struct SimState {
     pub drop_clone: bool,
     /// `(dir, branch)` of every push.
     pub pushed: Vec<(String, String)>,
+    /// GitHub account that owns repositories created by publication.
+    pub publish_owner: String,
+    /// Publications created by `POST /workspaces/{id}/repos/{dir}/publish` (all succeed).
+    pub publications: Vec<Value>,
 }
 
 pub struct FakeBuildr {
@@ -62,6 +66,8 @@ impl FakeBuildr {
             clone_failure: None,
             drop_clone: false,
             pushed: Vec::new(),
+            publish_owner: "octo-owner".into(),
+            publications: Vec::new(),
         }));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -250,6 +256,31 @@ async fn serve(mut socket: TcpStream, workspace: Uuid, state: Arc<Mutex<SimState
             let code = output.status.code().unwrap_or(1);
             Some(json!({"op":body["op"],"output":text,"exit_code":code,"ok":code == 0,"repo":dir}))
         }
+        ("POST", p) if p.starts_with(&format!("{base}/repos/")) && p.ends_with("/publish") => {
+            let dir = p[format!("{base}/repos/").len()..p.len() - "/publish".len()].to_owned();
+            let branch = body["branch"].as_str().unwrap().to_owned();
+            let local = root.join(&dir);
+            let mut s = state.lock().unwrap();
+            let existing = s.publications.iter().find(|p| p["dir"] == dir.as_str() && p["branch"] == branch.as_str() && p["expected_head"] == body["expected_head"]).cloned();
+            Some(existing.unwrap_or_else(|| {
+                let head = git(&local, &["rev-parse", "--verify", &format!("refs/heads/{branch}")]);
+                let head = String::from_utf8_lossy(&head.stdout).trim().to_owned();
+                assert_eq!(json!(head), body["expected_head"], "publication must push the prepared commit");
+                let full_name = format!("{}/{}", s.publish_owner, body["name"].as_str().unwrap());
+                assert!(git(&local, &["remote", "add", "origin", &format!("https://github.com/{full_name}.git")]).status.success());
+                s.repos.push(json!({"workspace_id":workspace,"dir":dir,"repo_full_name":full_name}));
+                s.pushed.push((dir.clone(), branch.clone()));
+                let publication = json!({"id":Uuid::new_v4(),"workspace_id":workspace,"dir":dir,"status":"succeeded",
+                    "repo_full_name":full_name,"repository_id":s.publications.len() + 1,"html_url":format!("https://github.com/{full_name}"),
+                    "branch":branch,"expected_head":head,"observed_remote_sha":head});
+                s.publications.push(publication.clone());
+                publication
+            }))
+        }
+        ("GET", p) if p.starts_with(&format!("{base}/publications/")) => {
+            let id = &p[format!("{base}/publications/").len()..];
+            state.lock().unwrap().publications.iter().find(|p| p["id"] == id).cloned()
+        }
         _ => None,
     };
     let (status, body) = match response {
@@ -272,7 +303,7 @@ fn exec(root: &Path, dir: &str, cmd: &str) -> Value {
         let fake = format!("/workspace/{dir}");
         let real = local.to_string_lossy();
         let loader = format!(
-            "import base64\nns={{'__name__':'helper_sim'}}\nexec(base64.b64decode('{}'),ns)\nns['os'].getcwd=lambda:'{fake}'\norig=ns['git']\ndef mapped(*a,**k):\n r=orig(*a,**k)\n if isinstance(r.stdout,str): r.stdout=r.stdout.replace('{real}','{fake}')\n return r\nns['git']=mapped\nns['main']()",
+            "import base64\nns={{'__name__':'helper_sim'}}\nexec(base64.b64decode('{}'),ns)\nns['os'].getcwd=lambda:'{fake}'\nrp=ns['os'].path.realpath\nns['os'].path.realpath=lambda p,*a,**k:'{real}' if p=='.' else rp(p,*a,**k)\norig=ns['git']\ndef mapped(*a,**k):\n r=orig(*a,**k)\n if isinstance(r.stdout,str): r.stdout=r.stdout.replace('{real}','{fake}')\n return r\nns['git']=mapped\nns['main']()",
             STANDARD.encode(include_str!("helper.py"))
         );
         Command::new("/usr/bin/python3")

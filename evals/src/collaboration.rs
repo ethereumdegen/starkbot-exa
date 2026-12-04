@@ -5,7 +5,7 @@
 //! through STARKBOT_EVAL_SESSION and STARKBOT_EVAL_CSRF; no identity is forged.
 //! All created channels/boards/tasks are retained as evidence. No new project,
 //! model judge, production fixture, local execution or invented baseline is used.
-use crate::{adapter::HttpApi, isolated_project, private_directory, required, write_json};
+use crate::{http::HttpApi, isolated_project, private_directory, required, write_json};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::path::PathBuf;

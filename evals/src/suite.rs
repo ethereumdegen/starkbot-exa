@@ -1,7 +1,7 @@
 //! `starkbot-evals check|suite`: JSON-configured Spice suites against a bot's
 //! Agent Chat, graded by deterministic assertions and Jev questions.
 use crate::{
-    adapter::HttpApi,
+    http::HttpApi,
     bot_agent::BotAgent,
     jev_judge::{self, JevJudge},
     ledger::Ledger,

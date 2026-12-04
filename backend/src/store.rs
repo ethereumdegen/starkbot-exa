@@ -21,11 +21,9 @@ pub fn session(row: &PgRow) -> Result<Session, sqlx::Error> {
             .transpose()
             .map_err(|e| sqlx::Error::Decode(Box::new(e)))?,
         updated_at: row.try_get("updated_at")?,
-        repo: row.try_get("repo")?,
         provider: row.try_get("provider")?,
         model: row.try_get("model")?,
         workspace_id: row.try_get("workspace_id")?,
-        branch: row.try_get("branch")?,
         policy: serde_json::from_value(row.try_get("policy")?)
             .map_err(|e| sqlx::Error::Decode(Box::new(e)))?,
         created_at: row.try_get("created_at")?,
@@ -598,44 +596,34 @@ pub async fn insert_run(
     Ok(id)
 }
 
-/// Durable tool binding of a session: its project repository/branch, bound
-/// workspace and that workspace's authoritative checkouts, plus the bot workspace
-/// this run's pinned Buildr connection may attach an Agent Chat session to.
+/// Durable tool binding of a session: the bot workspace it is attached to and that
+/// workspace's authoritative checkouts, plus the bot workspace this run's pinned
+/// Buildr connection may attach it to.
 pub async fn tool_context(
     tx: &mut Transaction<'_, Postgres>,
     session_id: Uuid,
     run_id: Uuid,
 ) -> Result<starkbot_core::ToolContext> {
-    let row = sqlx::query("SELECT s.project_id,s.repo,s.workspace_id,s.branch,s.bot_workspace,(p.is_agent_context AND p.source_kind='empty' AND s.repo='') AS bot_session FROM sessions s JOIN projects p ON p.id=s.project_id WHERE s.id=$1")
+    let row = sqlx::query("SELECT project_id,workspace_id FROM sessions WHERE id=$1")
         .bind(session_id).fetch_one(&mut **tx).await?;
     let mut workspace_id: Option<Uuid> = row.try_get("workspace_id")?;
-    let bot_session: bool = row.try_get("bot_session")?;
-    let shared_workspace: bool = row.try_get("bot_workspace")?;
-    let bot_workspace = if bot_session {
-        reusable_bot_workspace(tx, row.try_get("project_id")?, run_id).await?
-    } else {
-        None
-    };
-    // A run never uses a shared workspace its pinned Buildr connection may not reuse
-    // (created by a revoked or replaced connection): tools see no binding, and
+    let bot_workspace = reusable_bot_workspace(tx, row.try_get("project_id")?, run_id).await?;
+    // A run never uses a workspace its pinned Buildr connection may not reuse (created
+    // by a revoked or replaced connection, or retired): tools see no binding, and
     // workspace_create re-attaches or provisions. Read-only API views (nil run) keep it.
-    if shared_workspace && !run_id.is_nil() && workspace_id != bot_workspace {
+    if !run_id.is_nil() && workspace_id != bot_workspace {
         workspace_id = None;
     }
     Ok(starkbot_core::ToolContext {
         session_id,
         run_id,
-        repo: row.try_get("repo")?,
         workspace_id,
-        branch: row.try_get("branch")?,
         checkouts: workspace_checkouts(tx, session_id, workspace_id).await?,
-        bot_session,
         bot_workspace,
-        shared_workspace,
     })
 }
-/// The bot workspace of an agent-context project, only when it was created by the
-/// exact live Buildr connection `run_id` is pinned to; other runs create a new one.
+/// The bot's workspace, only when it was created by the exact live Buildr connection
+/// `run_id` is pinned to; other runs create a new one.
 pub async fn reusable_bot_workspace(
     tx: &mut Transaction<'_, Postgres>,
     project_id: Uuid,
@@ -690,8 +678,7 @@ pub async fn approval_binding(
         .bind(run_id).fetch_one(&mut **tx).await?;
     let mut binding =
         json!({"project_id":row.try_get::<Uuid,_>("project_id")?,"session_id":context.session_id,
-        "repo":context.repo,"workspace_id":context.workspace_id,"branch":context.branch,
-        "source_dir":if context.repo.is_empty() {Some("app")} else {None},
+        "workspace_id":context.workspace_id,
         "owned_publication_branch":format!("starkbot/{}",context.session_id),
         "user_id":row.try_get::<Option<Uuid>,_>("user_id")?,"membership_id":row.try_get::<Option<Uuid>,_>("membership_id")?,
         "membership_version":row.try_get::<Option<i64>,_>("membership_version")?,"credential_id":row.try_get::<Option<Uuid>,_>("credential_id")?,

@@ -34,7 +34,7 @@ export function useProjectNavigate() {
   useEffect(()=>{active.current=true;return()=>{active.current=false;};},[]);
   return useCallback((to:To,options?:NavigateOptions)=>{if(active.current)navigate(to,options);},[navigate]);
 }
-export function useResource<T>(path:string|null,schema:z.ZodType<T,z.ZodTypeDef,unknown>,stream?:Stream,resourceId?:string,pagination?:'header'|'tail'|'id'|'read-state'|'channels'|'boards'|'notes'|'projects') {
+export function useResource<T>(path:string|null,schema:z.ZodType<T,z.ZodTypeDef,unknown>,stream?:Stream,resourceId?:string,pagination?:'header'|'tail'|'id'|'read-state'|'channels'|'boards'|'notes') {
   const {realtime} = useContext(ProjectScopeContext) || {realtime:null};
   const [data,setData] = useState<T>(); const [error,setError] = useState(''); const [loading,setLoading] = useState(true);
   const [loadedPath,setLoadedPath] = useState<string|null>();const [errorPath,setErrorPath]=useState<string|null>();
@@ -49,7 +49,7 @@ export function useResource<T>(path:string|null,schema:z.ZodType<T,z.ZodTypeDef,
         if (!path || !live) return;
         try {
           let cursor:string|null=null; let value:T=await api(path,'GET',undefined,abort.signal,schema,next=>{cursor=next;});
-          const collection=pagination==='channels'||pagination==='boards'||pagination==='notes'||pagination==='projects'?pagination:null;
+          const collection=pagination==='channels'||pagination==='boards'||pagination==='notes'?pagination:null;
           let metadata=collection?z.record(z.unknown()).parse(value):null;
           let more=collection?metadata?.has_more===true:Array.isArray(value)&&value.length>0&&(pagination==='header'?!!cursor:pagination==='tail'?!!cursor&&value.length>=100:value.length>=100);
           for(let page=1;pagination&&more&&page<pages.current;page++){

@@ -2,7 +2,7 @@
 //! attempt is a fresh session; follow-ups continue that session; approvals
 //! are resolved exactly as the suite's JSON says.
 use crate::{
-    adapter::{CancelOnDrop, HttpApi, reconstruct},
+    http::{CancelOnDrop, HttpApi, reconstruct},
     ledger::{AttemptRecord, Ledger, RunRecord},
     suite_config::{ApprovalMode, ResolvedCase},
 };
@@ -57,7 +57,6 @@ impl BotAgent {
         let started = Instant::now();
         let deadline = started + Duration::from_secs(case.timeout_seconds);
         let create = CreateSession {
-            repo: None,
             title: Some(format!(
                 "eval · {} · {} #{}",
                 self.suite, case.id, record.attempt
@@ -65,8 +64,6 @@ impl BotAgent {
             task_id: None,
             provider: case.provider.clone(),
             model: case.model.clone(),
-            workspace_id: None,
-            branch: None,
             policy: case.permissions.policy(),
         };
         let session: Session = self
@@ -335,7 +332,7 @@ mod tests {
     const APPROVAL: Uuid = Uuid::from_u128(4);
 
     fn session() -> Value {
-        json!({"id":SESSION,"user_id":null,"title":"t","project_id":PROJECT,"task_id":null,"archived":false,"updated_at":"2026-12-04T00:00:00Z","repo":"","provider":null,"model":null,"workspace_id":null,"branch":null,"policy":Permissions::default().policy(),"mode":"default","created_at":"2026-12-04T00:00:00Z"})
+        json!({"id":SESSION,"user_id":null,"title":"t","project_id":PROJECT,"task_id":null,"archived":false,"updated_at":"2026-12-04T00:00:00Z","provider":null,"model":null,"workspace_id":null,"policy":Permissions::default().policy(),"mode":"default","created_at":"2026-12-04T00:00:00Z"})
     }
     fn run(stub: &Stub) -> Value {
         let done = !stub.resolved.lock().unwrap().is_empty();

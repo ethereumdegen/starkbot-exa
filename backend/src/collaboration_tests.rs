@@ -564,7 +564,7 @@ async fn board_edit_and_move_cas_races_preserve_independent_versions_and_typed_l
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     let foreign_session = Uuid::new_v4();
-    sqlx::query("INSERT INTO sessions(id,project_id,user_id,repo,provider,model,policy,context) VALUES($1,$2,$3,'private/repo','openai','test','{}','[]')")
+    sqlx::query("INSERT INTO sessions(id,project_id,user_id,provider,model,policy,context) VALUES($1,$2,$3,'openai','test','{}','[]')")
         .bind(foreign_session).bind(foreign).bind(actor.user_id).execute(&f.pool).await.unwrap();
     let (status, _) = f
         .command_as(
@@ -793,7 +793,7 @@ async fn project_boards_use_path_scope_allow_many_boards_and_reject_foreign_type
     )
     .await;
     let foreign_session = Uuid::new_v4();
-    sqlx::query("INSERT INTO sessions(id,project_id,user_id,repo,provider,model,policy,context) VALUES($1,$2,$3,'private/repo','openai','test','{}','[]')")
+    sqlx::query("INSERT INTO sessions(id,project_id,user_id,provider,model,policy,context) VALUES($1,$2,$3,'openai','test','{}','[]')")
         .bind(foreign_session).bind(foreign).bind(actor.user_id).execute(&f.pool).await.unwrap();
     let (status, _) = f
         .command_as(

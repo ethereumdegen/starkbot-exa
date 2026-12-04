@@ -3,7 +3,7 @@
 //! stdin. STARKBOT_PROJECT_ID/--project-id selects a verified project.
 //! Keys and the project profile are saved atomically in a private 0600 file;
 //! credentials are never sent to an overridden origin without a new key.
-//! Create projects and manage invitations/keys in the browser at /projects.
+//! Create bots (each with its agent project) and manage invitations/keys in the browser at /bots.
 //! Watches reconnect from durable event IDs; queued inputs stay separate from the active transcript.
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
@@ -45,7 +45,7 @@ enum Command {
     },
     /// Print your current verified user and project memberships.
     Me,
-    /// List/select projects. Create projects in the browser at SERVER/projects.
+    /// List/select projects. Create bots in the browser at SERVER/bots.
     Project {
         #[command(subcommand)]
         command: ProjectCommand,
@@ -221,16 +221,10 @@ enum TaskCommand {
 }
 #[derive(Args)]
 struct NewSession {
-    #[arg(long)]
-    repo: Option<String>,
     #[arg(long, requires = "model")]
     provider: Option<String>,
     #[arg(long, requires = "provider")]
     model: Option<String>,
-    #[arg(long)]
-    workspace_id: Option<Uuid>,
-    #[arg(long)]
-    branch: Option<String>,
     #[arg(long)]
     title: Option<String>,
     #[arg(long)]
@@ -254,11 +248,8 @@ struct NewSession {
 impl NewSession {
     fn into_request(self) -> CreateSession {
         CreateSession {
-            repo: self.repo,
             provider: self.provider,
             model: self.model,
-            workspace_id: self.workspace_id,
-            branch: self.branch,
             title: self.title,
             task_id: self.task_id,
             policy: Policy {
@@ -300,7 +291,7 @@ impl Api {
     }
     fn project_path(&self, path: &str) -> Result<String> {
         let project = self.project_id.context(
-            "Select a project with --project-id or `starkbot project select UUID`; create projects in the browser at /projects",
+            "Select a project with --project-id or `starkbot project select UUID`; create bots in the browser at /bots",
         )?;
         Ok(format!("/api/v2/projects/{project}{path}"))
     }
@@ -780,7 +771,7 @@ async fn main() -> Result<()> {
             .context("Login authentication failed; config was not changed")?;
         let project_id = api
             .project_id
-            .context("No authorized project; create one in the browser at /projects")?;
+            .context("No authorized project; create a bot in the browser at /bots")?;
         save_config(&Config {
             url,
             api_key: key,
@@ -1064,11 +1055,14 @@ mod tests {
     #[test]
     fn new_session_is_immediate_draft_with_requested_permissions() {
         let (_, request) = new_session(&[]);
-        assert!(request.repo.is_none());
+        for removed in ["--repo", "--branch", "--workspace-id"] {
+            assert!(
+                Cli::try_parse_from(["starkbot", "session", "new", removed, "x"]).is_err(),
+                "{removed} must not exist"
+            );
+        }
         assert!(request.provider.is_none());
         assert!(request.model.is_none());
-        assert!(request.workspace_id.is_none());
-        assert!(request.branch.is_none());
         assert!(request.policy.allow_provision);
         assert!(request.policy.allow_write);
         assert!(request.policy.allow_shell);

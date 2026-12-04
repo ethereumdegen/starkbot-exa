@@ -26,13 +26,11 @@ fn skill_invocation_tokens_are_leading_or_standalone() {
     }
 }
 
-/// Makes the fixture project the agent context of a fresh bot and adds `members` to it.
+/// Names the fixture project's bot and adds `members` to it.
 async fn bot(f: &Fixture, members: &[(&Actor, &str)]) -> Uuid {
-    let bot = Uuid::new_v4();
-    sqlx::query("INSERT INTO bots(id,name,color,created_by) VALUES($1,'Skill bot','#7c9cff',$2)")
+    let bot = f.project_id;
+    sqlx::query("UPDATE bots SET name='Skill bot',created_by=$2 WHERE id=$1")
         .bind(bot).bind(f.actor.user_id).execute(&f.pool).await.unwrap();
-    sqlx::query("UPDATE projects SET bot_id=$2,is_agent_context=true WHERE id=$1")
-        .bind(f.project_id).bind(bot).execute(&f.pool).await.unwrap();
     for (actor, role) in members {
         sqlx::query("INSERT INTO bot_memberships(id,bot_id,user_id,role) VALUES($1,$2,$3,$4)")
             .bind(Uuid::new_v4()).bind(bot).bind(actor.user_id).bind(*role).execute(&f.pool).await.unwrap();

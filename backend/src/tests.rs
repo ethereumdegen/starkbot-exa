@@ -23,6 +23,8 @@ mod publication_tests;
 mod checkout_tests;
 #[path = "bot_workspace_tests.rs"]
 mod bot_workspace_tests;
+#[path = "migration_tests.rs"]
+mod migration_tests;
 use crate::store::{self, Fence};
 use axum::{
     Router,
@@ -67,7 +69,7 @@ async fn postgres_http_auth_isolation_queue_replay_and_release() {
             "POST",
             "/sessions",
             Some(&f.read_key),
-            Some(json!({"repo":"test/app","provider":"openai","model":"test"}))
+            Some(json!({"provider":"openai","model":"test"}))
         )
         .await
         .0,
@@ -78,17 +80,23 @@ async fn postgres_http_auth_isolation_queue_replay_and_release() {
             "POST",
             "/sessions",
             Some(&f.key),
-            Some(json!({"repo":"test/app","provider":"openai","model":"x".repeat(129)}))
+            Some(json!({"provider":"openai","model":"x".repeat(129)}))
         )
         .await
         .0,
         StatusCode::BAD_REQUEST
     );
+    for (field, value) in [("repo", json!("test/app")), ("branch", json!("main")), ("workspace_id", json!(Uuid::new_v4()))] {
+        let mut pinned = json!({"provider":"openai","model":"test","policy":starkbot_core::Policy::default()});
+        pinned[field] = value;
+        let (status, body) = f.request("POST", "/sessions", Some(&f.key), Some(pinned)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "sessions cannot pin a source or workspace: {body}");
+    }
     let session = f.session().await;
     let foreign = Uuid::new_v4();
     let foreign_project = f.project().await;
     let foreign_actor = f.actor(foreign_project, "admin", "admin").await;
-    sqlx::query("INSERT INTO sessions(id,project_id,user_id,repo,provider,model,policy,context) VALUES($1,$2,$3,'test/private','openai','test','{}','[]')")
+    sqlx::query("INSERT INTO sessions(id,project_id,user_id,provider,model,policy,context) VALUES($1,$2,$3,'openai','test','{}','[]')")
         .bind(foreign).bind(foreign_project).bind(foreign_actor.user_id).execute(&f.pool).await.unwrap();
     assert_eq!(
         f.request("GET", &format!("/sessions/{foreign}"), Some(&f.key), None)
@@ -96,13 +104,7 @@ async fn postgres_http_auth_isolation_queue_replay_and_release() {
             .0,
         StatusCode::NOT_FOUND
     );
-    let workspace = Uuid::new_v4();
-    sqlx::query("UPDATE sessions SET workspace_id=$2 WHERE id=$1")
-        .bind(session)
-        .bind(workspace)
-        .execute(&f.pool)
-        .await
-        .unwrap();
+    f.bind_workspace(session, Uuid::new_v4()).await;
     let path = format!("/sessions/{session}/messages");
     let (status, accepted) = f
         .request(
@@ -625,24 +627,15 @@ async fn postgres_expired_approval_records_denial_and_changed_binding_is_rejecte
         arguments: json!({"path":"file","content":"text"}),
     };
     let mut binding_tx = f.pool.begin().await.unwrap();
-    let branch: Option<String> = sqlx::query_scalar("SELECT branch FROM sessions WHERE id=$1")
-        .bind(session)
-        .fetch_one(&mut *binding_tx)
-        .await
-        .unwrap();
     let binding = store::approval_binding(
         &mut binding_tx,
         run,
         &starkbot_core::ToolContext {
             session_id: session,
             run_id: run,
-            repo: "test/app".into(),
             workspace_id: None,
-            branch,
             checkouts: vec![],
-            bot_session: false,
             bot_workspace: None,
-            shared_workspace: false,
         },
         &call,
     )
@@ -674,12 +667,7 @@ async fn postgres_expired_approval_records_denial_and_changed_binding_is_rejecte
         .execute(&f.pool)
         .await
         .unwrap();
-    sqlx::query("UPDATE sessions SET workspace_id=$2 WHERE id=$1")
-        .bind(session)
-        .bind(Uuid::new_v4())
-        .execute(&f.pool)
-        .await
-        .unwrap();
+    f.bind_workspace(session, Uuid::new_v4()).await;
     assert_eq!(
         f.request(
             "POST",
@@ -760,12 +748,7 @@ async fn reconciliation_case(no_start: bool) {
         axum::serve(listener, remote).await.unwrap();
     });
     f.controller_origin(&format!("http://{address}")).await;
-    sqlx::query("UPDATE sessions SET workspace_id=$2 WHERE id=$1")
-        .bind(session)
-        .bind(workspace)
-        .execute(&f.pool)
-        .await
-        .unwrap();
+    f.bind_workspace(session, workspace).await;
     let (_, accepted) = f
         .request(
             "POST",
@@ -902,12 +885,7 @@ async fn postgres_shutdown_preserves_pending_known_job_for_same_call_recovery() 
     let job = Uuid::new_v4();
     let run = Uuid::new_v4();
     let holder = Uuid::new_v4();
-    sqlx::query("UPDATE sessions SET workspace_id=$2 WHERE id=$1")
-        .bind(session)
-        .bind(workspace)
-        .execute(&f.pool)
-        .await
-        .unwrap();
+    f.bind_workspace(session, workspace).await;
     f.running_run(session, run, 1).await;
     sqlx::query("UPDATE scheduler_lease SET holder=$1,token=1,run_id=$2,expires_at=now()+interval '1 minute'").bind(holder).bind(run).execute(&f.pool).await.unwrap();
     let call = ToolCall {
@@ -1056,12 +1034,7 @@ async fn postgres_malformed_poll_keeps_known_job_recoverable() {
     f.state.executor = Some(starkbot_buildr::ToolExecutor::new(
         starkbot_buildr::BuildrClient::new(&format!("http://{address}"), "test-only").unwrap(),
     ));
-    sqlx::query("UPDATE sessions SET workspace_id=$2 WHERE id=$1")
-        .bind(session)
-        .bind(workspace)
-        .execute(&f.pool)
-        .await
-        .unwrap();
+    f.bind_workspace(session, workspace).await;
     f.running_run(session, run, 1).await;
     sqlx::query("UPDATE scheduler_lease SET holder=$1,token=1,run_id=$2,expires_at=now()+interval '1 minute'")
         .bind(holder).bind(run).execute(&f.pool).await.unwrap();

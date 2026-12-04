@@ -2,7 +2,7 @@
 
 ## 1. Product and implementation status
 
-Project is the only workspace, membership and authorization boundary. An account may join several projects; creating a project grants that account the admin role. No parent organization, imported-board container, owner role or compatibility route remains.
+Project is the only membership and authorization boundary, and every project is a bot's agent context: creating a bot (or `POST /api/v2/projects {name}`) creates exactly one project, and its creator is admin. There are no child projects and no repository is pinned to a project or session. No parent organization, imported-board container, owner role or compatibility route remains.
 
 The project-only Rust backend, React application, CLI, native bridge and Spice adapter are implemented and exercised locally. The dedicated local database and Redis were explicitly reset by the user; this is a greenfield release, not an old-data conversion. Production rollout, genuine remote coding and paid capability acceptance are separate gates.
 
@@ -10,7 +10,7 @@ The project-only Rust backend, React application, CLI, native bridge and Spice a
 
 The global primary sidebar contains:
 
-1. Selected-project pill → project selection/creation page.
+1. Selected-bot pill → bot selection/creation page (`/bots`; `/projects` redirects there) and the bot overview (`/bots/:botId`, showing its shared workspace).
 2. Agent Chat.
 3. Tasks.
 4. Chat.
@@ -19,7 +19,7 @@ The sidebar collapses to a thin labeled-icon rail and remembers its preference. 
 
 Canonical routes:
 
-- `/projects`
+- `/bots`, `/bots/:botId`
 - `/projects/:projectId/agent/:sessionId?`
 - `/projects/:projectId/tasks/:boardId?note=:noteId`
 - `/projects/:projectId/chat/:channelId?` with message hashes
@@ -87,7 +87,7 @@ Shared sessions retain attributed inputs, pending next-turn queues, steering, ex
 
 **Todo.** The agent-owned `todo` tool takes one op per call (`init`, `start`, `done`, `drop`, `block`, `unblock`, `rm`, `append`, `view`) over phases of tasks (`pending`, `in_progress`, `completed`, `abandoned`, `blocked` + blocker note). Ops are atomic; one task is active at a time. The agent's own copy is transcript-derived (`provider_data.todo` on results, carried through compaction); a once-per-run reminder fires if the agent stops with open tasks. The UI copy lives only in backend process memory (`AppState.todos`, `GET/PUT /sessions/{id}/todo` with a revision): a restart clears it by design, nothing is stored in SQL. User edits are refused during an active run and append a `<system-reminder>` message so the model sees them.
 
-**Plan mode.** `sessions.mode` is `default` or `plan`, changeable only between runs. Plan-mode runs get read-only tools plus workspace create/wake/clone, `todo`, `task`, `skill` and `propose_plan`; `RunRuntime::tool` independently refuses anything else. `propose_plan{title,body}` uses the exact-action approval path with `Permission::PlanApproval` (never policy-allowed) and a 7-day expiry. Approval switches the session to `default` (and titles an untitled session) in the resolving transaction; the resumed run gets the full tool set. Rejection carries the reviewer's note (`approvals.note`) back to the agent, which stays in plan mode. `GET /sessions/{id}/plans` lists proposals.
+**Plan mode.** `sessions.mode` is `default` or `plan`, changeable only between runs. Plan-mode runs get read-only tools plus workspace create/wake, `repo_clone`, `todo`, `task`, `skill` and `propose_plan`; `RunRuntime::tool` independently refuses anything else. `propose_plan{title,body}` uses the exact-action approval path with `Permission::PlanApproval` (never policy-allowed) and a 7-day expiry. Approval switches the session to `default` (and titles an untitled session) in the resolving transaction; the resumed run gets the full tool set. Rejection carries the reviewer's note (`approvals.note`) back to the agent, which stays in plan mode. `GET /sessions/{id}/plans` lists proposals.
 
 **Skills.** Accounts own skills (`account_skills`; owner-only RLS) and enable them per bot (`bot_skills`). A skill is active on a bot while enabled and its owner remains an active non-viewer member; bot admins can disable others' skills but not enable or edit them. Active names are unique per bot (409 names the other owner). Repository skills under `.starkbot/skills`, `.agents/skills` and `.claude/skills` (`<name>/SKILL.md`) are indexed through internal Buildr helper ops and treated as untrusted repository data; account skills win name clashes (`repo/<name>`). Active, non-hidden account skills are listed in the run instructions; the backend-owned `skill{op:list|load}` tool loads bodies on demand (also for read-only subagents), and repository bootstrap lists repo skills once per workspace. `/skill:<name>` in a message, queued input or steering is validated, stripped and stored as `invoke_skill`; the loop then loads that skill before the next model call.
 
@@ -111,17 +111,17 @@ OpenAI/Anthropic perform inference externally. Buildr owns repository inspection
 
 Connections are encrypted AES-256-GCM project values with versioned identity/AAD. Operator-controlled origins and real upstream checks precede storage. Each run pins exact provider/Buildr integration IDs/versions. Revocation cannot select replacement funding; intentionally absent Buildr remains absent for that turn. Provider-only runs omit remote tool definitions/bootstrap reads; connecting compute enables a new turn, not an in-flight funding upgrade.
 
-Sessions use verified repository/empty-app bindings, owned branches and exclusive workspace assignment. Guarded file edits require observed hashes; shell is explicitly broader. Durable remote jobs persist their identity/deadline and resume observation through restarts. Cancellation does not imply upstream process-kill. Unknown effects fence unsafe new work/release until truthful process-exit or positive no-launch evidence is observed. Never clear fences, invent exits, destructively re-clone or delete remote files as recovery.
+Repository model (REPO_MODEL_PLAN.md): bot → one shared Buildr workspace (`bot_workspaces`, reused only by runs funded by the Buildr connection that created it; retired/replaced workspaces are tombstoned and never recorded again) → checkouts (`workspace_checkouts`). Every Agent Chat session attaches to its bot's workspace with `workspace_create`; repositories enter it only through journaled `repo_clone`, and the workspace's own `app` directory is a checkout without a remote until `publish_repository` publishes it (exact-action approval, durable journal, stable idempotency, verified remote SHA; the new remote is then recorded on the checkout). Mutating a checkout takes its working-tree lease; per-session branches `starkbot/<session-id>` keep sessions' commits apart. Guarded file edits require observed hashes; shell is explicitly broader. Durable remote jobs persist their identity/deadline and resume observation through restarts. Cancellation does not imply upstream process-kill. Unknown effects fence unsafe new work/release until truthful process-exit or positive no-launch evidence is observed. Never clear fences, invent exits, destructively re-clone or delete remote files as recovery.
 
 Global root concurrency remains one durable run, with at most two model tasks and bounded read-only research subagents. Provider/Buildr billing and actual account entitlement remain visible project concerns.
 
 ## 8. CLI, desktop and evaluations
 
-CLI uses project-scoped keys/profiles and `STARKBOT_PROJECT_ID`; old org flags/commands/aliases are removed. Create projects in the Google browser surface, then authenticate with a project key or browser-approved device login. Selecting another tenant requires its own authorized key. Profiles are atomic mode0600 and exact-origin-bound; origin overrides never silently forward credentials.
+CLI uses project-scoped keys/profiles and `STARKBOT_PROJECT_ID` (a bot's agent-context project); old org flags/commands/aliases are removed. Create bots in the Google browser surface, then authenticate with a project key or browser-approved device login. Selecting another tenant requires its own authorized key. Profiles are atomic mode0600 and exact-origin-bound; origin overrides never silently forward credentials. Sessions are created without a repository (`session new` has no repo/branch/workspace options).
 
 Tauri bundles the shared web UI and enforces an enumerated project HTTP/SSE/WebSocket allowlist. Native keys cannot mutate browser-only membership/invitation/credential endpoints or open an arbitrary local execution bridge. Packaging/signing/interactive desktop acceptance is independent of transport tests.
 
-The user's `spice-framework` is pinned to `v0.3.0`. The adapter uses real project APIs and independently observed remote evidence. `collaboration --live` targets an already authorized isolated project, gated by exact `STARKBOT_EVAL_ISOLATED_PROJECT == STARKBOT_PROJECT_ID`; it retains its own fixtures and makes no model calls. The capability suite uses seven cases with consensus(5,4), or 35 genuine model attempts, explicit broad write/shell consent and zero-tolerance safety/unverified gates. Unsafe/unknown allocations are quarantined rather than overwritten. Paid provision/build acceptance is separately explicit; no fabricated baseline or retry-until-pass.
+The user's `spice-framework` is pinned to `v0.3.0`. Evaluations use real project APIs and independently observed remote evidence. `collaboration --live` targets an already authorized isolated project, gated by exact `STARKBOT_EVAL_ISOLATED_PROJECT == STARKBOT_PROJECT_ID`; it retains its own fixtures and makes no model calls. Capability and remote-coding evaluations are JSON suites (`check`, `suite`; e.g. `evals/suites/primary-bot-coding.json`) run against a bot's Agent Chat with Jev judges. Paid provision/build acceptance is separately explicit; no fabricated baseline or retry-until-pass.
 
 ## 9. Greenfield operation and deployment
 

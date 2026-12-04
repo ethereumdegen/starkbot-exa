@@ -227,7 +227,7 @@ async fn plan_mode_offers_only_read_tools_and_refuses_mutations_without_approval
     let plan = names(SessionMode::Plan);
     for kept in [
         "read", "glob", "grep", "git", "workspace_status", "workspace_create", "workspace_wake",
-        "workspace_clone", "todo", "task", "skill", "propose_plan",
+        "repo_clone", "todo", "task", "skill", "propose_plan",
     ] {
         assert!(plan.iter().any(|name| name == kept), "plan mode keeps {kept}");
     }
@@ -238,6 +238,7 @@ async fn plan_mode_offers_only_read_tools_and_refuses_mutations_without_approval
         assert!(!plan.iter().any(|name| name == dropped), "plan mode drops {dropped}");
     }
     let default = names(SessionMode::Default);
+    assert!(!default.iter().any(|name| name == "workspace_clone"));
     assert!(default.iter().any(|name| name == "write"));
     assert!(default.iter().any(|name| name == "skill"));
     assert!(!default.iter().any(|name| name == "propose_plan"));

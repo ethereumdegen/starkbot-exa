@@ -1,6 +1,6 @@
-//! Phase 2 of REPO_MODEL_PLAN.md: a bot's Agent Chat sessions share one persistent
-//! Buildr workspace and its checkouts (real PostgreSQL, stub Buildr simulator).
-use super::test_support::{Fixture,ScratchDatabase};
+//! A bot's Agent Chat sessions share one persistent Buildr workspace and its
+//! checkouts (real PostgreSQL, stub Buildr simulator).
+use super::test_support::Fixture;
 use crate::{runtime::RunRuntime, store::{self,Fence}};
 use serde_json::{Value,json};
 use sqlx::Row;
@@ -38,16 +38,10 @@ async fn connect(f:&mut Fixture,fake:&FakeBuildr) {
     let client=starkbot_buildr::BuildrClient::new(&fake.url,"fixture-key").unwrap();
     f.state.buildr=Some(client.clone());f.state.executor=Some(starkbot_buildr::ToolExecutor::new(client));
 }
-/// The fixture project as a bot's agent context (Agent Chat: no repository) with two
-/// unbound sessions.
+/// Two unbound sessions of the fixture bot (Agent Chat: no repository).
 async fn bot_sessions(f:&mut Fixture,fake:&FakeBuildr)->(Uuid,Uuid) {
     let (a,b)=(f.session().await,f.session().await);
-    let bot=Uuid::new_v4();
-    sqlx::query("INSERT INTO bots(id,name,color,created_by) VALUES($1,'Release bot','#7c9cff',$2)")
-        .bind(bot).bind(f.actor.user_id).execute(&f.pool).await.unwrap();
-    sqlx::query("UPDATE projects SET source_kind='empty',repo=NULL,bot_id=$2,is_agent_context=true WHERE id=$1")
-        .bind(f.project_id).bind(bot).execute(&f.pool).await.unwrap();
-    sqlx::query("UPDATE sessions SET repo='',branch=NULL,policy=$2 WHERE project_id=$1")
+    sqlx::query("UPDATE sessions SET policy=$2 WHERE project_id=$1")
         .bind(f.project_id).bind(serde_json::to_value(Policy::requested()).unwrap()).execute(&f.pool).await.unwrap();
     connect(f,fake).await;
     (a,b)
@@ -56,9 +50,8 @@ async fn lease(f:&Fixture,workspace:Uuid)->Option<Uuid> {
     sqlx::query_scalar("SELECT lease_session_id FROM workspace_checkouts WHERE workspace_id=$1 AND dir='reclipr'")
         .bind(workspace).fetch_one(&f.pool).await.unwrap()
 }
-async fn binding(f:&Fixture,session:Uuid)->(Option<Uuid>,bool) {
-    let row=sqlx::query("SELECT workspace_id,bot_workspace FROM sessions WHERE id=$1").bind(session).fetch_one(&f.pool).await.unwrap();
-    (row.get("workspace_id"),row.get("bot_workspace"))
+async fn binding(f:&Fixture,session:Uuid)->Option<Uuid> {
+    sqlx::query_scalar("SELECT workspace_id FROM sessions WHERE id=$1").bind(session).fetch_one(&f.pool).await.unwrap()
 }
 
 #[tokio::test]
@@ -77,7 +70,12 @@ async fn bot_sessions_share_one_workspace_with_working_tree_leases_and_per_sessi
         .bind(f.project_id).fetch_one(&f.pool).await.unwrap();
     assert_eq!(bot.get::<Uuid,_>("workspace_id"),workspace);assert_eq!(bot.get::<Uuid,_>("integration_id"),f.buildr_id);
     assert_eq!(bot.get::<i64,_>("integration_version"),1);assert_eq!(bot.get::<Uuid,_>("created_by_session"),a);
-    assert_eq!(binding(&f,a).await,(Some(workspace),true));
+    assert_eq!(binding(&f,a).await,Some(workspace));
+    let app=sqlx::query("SELECT repo,created_by_session,lease_session_id,run_id,call_id FROM workspace_checkouts WHERE workspace_id=$1 AND dir='app'")
+        .bind(workspace).fetch_one(&f.pool).await.unwrap();
+    assert_eq!(app.get::<Option<String>,_>("repo"),None,"the workspace's own app directory is an unpublished checkout");
+    assert_eq!(app.get::<Uuid,_>("created_by_session"),a);assert_eq!(app.get::<Option<Uuid>,_>("lease_session_id"),None);
+    assert_eq!(app.get::<Option<Uuid>,_>("run_id"),Some(run));assert_eq!(app.get::<Option<String>,_>("call_id").as_deref(),Some("create"));
     let cloned=completed(&runtime,"clone","repo_clone",json!({"repo":"ethereumdegen/reclipr"})).await;
     assert!(!cloned.is_error,"{:?}",cloned.content);
     let wrote=completed(&runtime,"write","write",json!({"repo":"reclipr","path":"NOTES.md","content":"A notes\n"})).await;
@@ -89,7 +87,7 @@ async fn bot_sessions_share_one_workspace_with_working_tree_leases_and_per_sessi
     let (runtime,run)=start(&f,b).await;
     let mut tx=store::tenant_tx(&f.runtime,f.project_id).await.unwrap();
     let context=store::tool_context(&mut tx,b,run).await.unwrap();
-    assert!(context.bot_session);assert_eq!(context.bot_workspace,Some(workspace));
+    assert_eq!((context.workspace_id,context.bot_workspace),(None,Some(workspace)));
     let call=ToolCall{id:"attach".into(),name:"workspace_create".into(),arguments:json!({})};
     let approval=store::approval_binding(&mut tx,run,&context,&call).await.unwrap();
     assert_eq!(approval["target"],json!({"bot_workspace":workspace}));
@@ -97,9 +95,11 @@ async fn bot_sessions_share_one_workspace_with_working_tree_leases_and_per_sessi
     let attached=completed(&runtime,"attach","workspace_create",json!({})).await;
     assert!(!attached.is_error,"{:?}",attached.content);
     assert_eq!(attached.content["attached"],true);
-    assert_eq!(attached.content["checkouts"],json!([{"repo":"ethereumdegen/reclipr","dir":"reclipr","branch":null,"default_branch":"main","lease_session_id":a}]));
+    assert_eq!(attached.content["checkouts"],json!([
+        {"repo":null,"dir":"app","branch":null,"default_branch":null,"lease_session_id":null},
+        {"repo":"ethereumdegen/reclipr","dir":"reclipr","branch":null,"default_branch":"main","lease_session_id":a}]));
     assert_eq!(fake.requests_to("POST","/api/v1/workspaces").len(),1,"attaching provisions nothing");
-    assert_eq!(binding(&f,b).await,(Some(workspace),true));
+    assert_eq!(binding(&f,b).await,Some(workspace));
     // B reads A's checkout as it is, uncommitted work included, without taking the lease.
     let read=completed(&runtime,"read","read",json!({"repo":"ethereumdegen/reclipr","path":"NOTES.md"})).await;
     assert_eq!(read.content["content"],"A notes\n","{:?}",read.content);
@@ -140,12 +140,13 @@ async fn bot_sessions_share_one_workspace_with_working_tree_leases_and_per_sessi
     assert_eq!(branches,vec![(a,branch_a.clone()),(b,branch_b.clone())]);
     finish(&f,run).await;
 
-    // The bot page shows the workspace, its checkout and the lease holder.
+    // The bot page shows the workspace, its checkouts and the lease holder.
     let(status,page)=f.request("GET","/bot-workspace",Some(&f.read_key),None).await;
     assert_eq!(status,axum::http::StatusCode::OK,"{page}");
     assert_eq!(page["workspace_id"],json!(workspace));assert_eq!(page["status"],"ready");assert_eq!(page["current_connection"],true);
-    assert_eq!(page["checkouts"][0]["lease_session_id"],json!(b));
-    assert_eq!(page["checkouts"][0]["branches"],json!([branch_a,branch_b]));
+    assert_eq!((&page["checkouts"][0]["dir"],&page["checkouts"][0]["repo"]),(&json!("app"),&Value::Null));
+    assert_eq!(page["checkouts"][1]["lease_session_id"],json!(b));
+    assert_eq!(page["checkouts"][1]["branches"],json!([branch_a,branch_b]));
     assert_eq!(page["sessions"].as_array().unwrap().len(),2);
 
     // Releasing keeps the bot workspace and its checkouts. A holds no lease; B left its
@@ -155,13 +156,13 @@ async fn bot_sessions_share_one_workspace_with_working_tree_leases_and_per_sessi
     std::fs::write(fake.dir("reclipr").join("scratch.txt"),"wip\n").unwrap();
     let(status,body)=f.request("POST",&format!("/sessions/{b}/release-workspace"),Some(&f.key),Some(json!({}))).await;
     assert_eq!(status,axum::http::StatusCode::OK,"{body}");
-    assert_eq!((binding(&f,a).await,binding(&f,b).await),((None,false),(None,false)));
+    assert_eq!((binding(&f,a).await,binding(&f,b).await),(None,None));
     assert_eq!(lease(&f,workspace).await,Some(b),"a dirty tree keeps its lease");
     let audit:Value=sqlx::query_scalar("SELECT data FROM audit_log WHERE action='workspace_released' AND resource_id=$1").bind(b).fetch_one(&f.pool).await.unwrap();
     assert_eq!(audit["leases_kept"],json!(["reclipr"]));
     let kept:(i64,i64)=sqlx::query_as("SELECT (SELECT count(*) FROM bot_workspaces WHERE workspace_id=$1),(SELECT count(*) FROM workspace_checkouts WHERE workspace_id=$1)")
         .bind(workspace).fetch_one(&f.pool).await.unwrap();
-    assert_eq!(kept,(1,1),"release never deletes the bot workspace or its checkouts");
+    assert_eq!(kept,(1,2),"release never deletes the bot workspace or its checkouts");
     assert!(fake.dir("reclipr").join("scratch.txt").exists());
     // B re-attaches, cleans up, and a clean release frees the lease.
     let (runtime,run)=start(&f,b).await;
@@ -173,9 +174,8 @@ async fn bot_sessions_share_one_workspace_with_working_tree_leases_and_per_sessi
     assert_eq!(lease(&f,workspace).await,None);
     assert_eq!(fake.requests_to("POST","/api/v1/workspaces").len(),1);
 
-    // Other bots and projects never see or bind the workspace.
+    // Other bots never see or bind the workspace.
     let other=f.project().await;
-    sqlx::query("UPDATE projects SET is_agent_context=true WHERE id=$1").bind(other).execute(&f.pool).await.unwrap();
     let mut tx=store::tenant_tx(&f.runtime,other).await.unwrap();
     for table in ["bot_workspaces","workspace_checkouts","checkout_branches"] {
         let visible:i64=sqlx::query_scalar(&format!("SELECT count(*) FROM {table}")).fetch_one(&mut *tx).await.unwrap();
@@ -183,43 +183,10 @@ async fn bot_sessions_share_one_workspace_with_working_tree_leases_and_per_sessi
     }
     drop(tx);
     let stranger=Uuid::new_v4();
-    sqlx::query("INSERT INTO sessions(id,project_id,repo,policy) VALUES($1,$2,'',$3)")
+    sqlx::query("INSERT INTO sessions(id,project_id,policy) VALUES($1,$2,$3)")
         .bind(stranger).bind(other).bind(serde_json::to_value(Policy::default()).unwrap()).execute(&f.pool).await.unwrap();
-    for shared in [true,false] {
-        assert!(sqlx::query("UPDATE sessions SET workspace_id=$2,bot_workspace=$3 WHERE id=$1").bind(stranger).bind(workspace).bind(shared)
-            .execute(&f.pool).await.is_err(),"another project's session cannot bind the bot workspace (shared={shared})");
-    }
-    drop(fake);f.cleanup().await;
-}
-
-#[tokio::test]
-#[ignore="requires isolated PostgreSQL TEST_DATABASE_URL with CREATEDB/CREATEROLE"]
-async fn legacy_repository_project_sessions_keep_dedicated_workspaces() {
-    let mut f=Fixture::new().await;let fake=FakeBuildr::start().await;
-    // A legacy repository project is its own bot's agent context, with a repository.
-    sqlx::query("UPDATE projects SET is_agent_context=true WHERE id=$1").bind(f.project_id).execute(&f.pool).await.unwrap();
-    let session=f.session().await;
-    sqlx::query("UPDATE sessions SET policy=$2 WHERE id=$1").bind(session).bind(serde_json::to_value(Policy::requested()).unwrap()).execute(&f.pool).await.unwrap();
-    connect(&mut f,&fake).await;
-    let (runtime,run)=start(&f,session).await;
-    let context=runtime.binding().await.unwrap();
-    assert!(!context.bot_session&&context.bot_workspace.is_none());
-    let call=ToolCall{id:"create".into(),name:"workspace_create".into(),arguments:json!({})};
-    assert_eq!(starkbot_buildr::approval_target(&call,&context),Value::Null,"legacy approval digests are unchanged");
-    let created=completed(&runtime,"create","workspace_create",json!({})).await;
-    assert!(!created.is_error,"{:?}",created.content);
-    assert_eq!(fake.requests_to("POST","/api/v1/workspaces"),vec![json!({"name":null,"repo_full_name":"test/app"})]);
-    assert_eq!(binding(&f,session).await,(Some(fake.workspace),false));
-    let bots:i64=sqlx::query_scalar("SELECT count(*) FROM bot_workspaces").fetch_one(&f.pool).await.unwrap();
-    assert_eq!(bots,0,"legacy sessions never create a bot workspace");
-    // A second session asking for a workspace provisions its own, never attaches.
-    let second=f.session().await;
-    finish(&f,run).await;
-    let (runtime,_)=start(&f,second).await;
-    assert!(runtime.binding().await.unwrap().bot_workspace.is_none());
-    // Dedicated bindings stay unique.
-    assert!(sqlx::query("UPDATE sessions SET workspace_id=$2 WHERE id=$1").bind(second).bind(fake.workspace)
-        .execute(&f.pool).await.is_err(),"a dedicated workspace binds exactly one session");
+    assert!(sqlx::query("UPDATE sessions SET workspace_id=$2 WHERE id=$1").bind(stranger).bind(workspace)
+        .execute(&f.pool).await.is_err(),"another bot's session cannot bind the bot workspace");
     drop(fake);f.cleanup().await;
 }
 
@@ -229,10 +196,7 @@ async fn scheduler_admits_one_running_run_per_shared_workspace() {
     let mut f=Fixture::new().await;let fake=FakeBuildr::start().await;
     let (a,b)=bot_sessions(&mut f,&fake).await;
     let workspace=fake.workspace;
-    sqlx::query("INSERT INTO bot_workspaces(project_id,workspace_id,integration_id,integration_version,created_by_session) VALUES($1,$2,$3,1,$4)")
-        .bind(f.project_id).bind(workspace).bind(f.buildr_id).bind(a).execute(&f.pool).await.unwrap();
-    sqlx::query("UPDATE sessions SET workspace_id=$2,bot_workspace=true WHERE project_id=$1")
-        .bind(f.project_id).bind(workspace).execute(&f.pool).await.unwrap();
+    f.bind_workspace(a,workspace).await;f.bind_workspace(b,workspace).await;
     let (running,queued)=(Uuid::new_v4(),Uuid::new_v4());
     f.running_run(a,running,1).await;
     f.running_run(b,queued,0).await;
@@ -251,66 +215,23 @@ async fn scheduler_admits_one_running_run_per_shared_workspace() {
 
 #[tokio::test]
 #[ignore="requires isolated PostgreSQL TEST_DATABASE_URL with CREATEDB/CREATEROLE"]
-async fn migration_0007_moves_session_checkouts_forward() {
-    let scratch=ScratchDatabase::new().await;let pool=&scratch.pool;
-    // Apply the schema as of phase 1 (0001..0006) from a copy of those migration files.
-    let phase1=std::env::temp_dir().join(format!("starkbot-migrations-{}",Uuid::new_v4().simple()));
-    std::fs::create_dir_all(&phase1).unwrap();
-    for entry in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"),"/migrations")).unwrap() {
-        let path=entry.unwrap().path();
-        if path.file_name().unwrap().to_str().unwrap()<"0007" {
-            std::fs::copy(&path,phase1.join(path.file_name().unwrap())).unwrap();
-        }
-    }
-    sqlx::migrate::Migrator::new(phase1.as_path()).await.unwrap().run(pool).await.unwrap();
-    std::fs::remove_dir_all(&phase1).unwrap();
-    let (project,session,workspace)=(Uuid::new_v4(),Uuid::new_v4(),Uuid::new_v4());
-    sqlx::query("INSERT INTO projects(id,name) VALUES($1,'Agent')").bind(project).execute(pool).await.unwrap();
-    sqlx::query("INSERT INTO sessions(id,project_id,repo,policy,workspace_id) VALUES($1,$2,'',$3,$4)")
-        .bind(session).bind(project).bind(serde_json::to_value(Policy::default()).unwrap()).bind(workspace).execute(pool).await.unwrap();
-    for (repo,dir,branch) in [("ethereumdegen/reclipr","reclipr",Some(format!("starkbot/{session}"))),("acme/api","api",None)] {
-        sqlx::query("INSERT INTO session_checkouts(project_id,session_id,workspace_id,repo,dir,branch,run_id,call_id) VALUES($1,$2,$3,$4,$5,$6,$7,'clone')")
-            .bind(project).bind(session).bind(workspace).bind(repo).bind(dir).bind(branch).bind(Uuid::new_v4()).execute(pool).await.unwrap();
-    }
-    crate::MIGRATOR.run(pool).await.unwrap();
-    let moved:Vec<(String,Uuid,Option<Uuid>,Option<String>)>=sqlx::query_as("SELECT repo,created_by_session,lease_session_id,default_branch FROM workspace_checkouts WHERE workspace_id=$1 ORDER BY dir")
-        .bind(workspace).fetch_all(pool).await.unwrap();
-    assert_eq!(moved,vec![("acme/api".into(),session,Some(session),None),("ethereumdegen/reclipr".into(),session,Some(session),None)],
-        "rows keep their dirs, and the cloning session keeps its possibly dirty tree's lease");
-    let dirs:Vec<String>=sqlx::query_scalar("SELECT dir FROM workspace_checkouts ORDER BY dir").fetch_all(pool).await.unwrap();
-    assert_eq!(dirs,["api","reclipr"]);
-    let branches:Vec<(Uuid,String,String)>=sqlx::query_as("SELECT session_id,dir,branch FROM checkout_branches").fetch_all(pool).await.unwrap();
-    assert_eq!(branches,vec![(session,"reclipr".into(),format!("starkbot/{session}"))]);
-    let dropped:Option<String>=sqlx::query_scalar("SELECT to_regclass('public.session_checkouts')::text").fetch_one(pool).await.unwrap();
-    assert_eq!(dropped,None);
-    let shared:bool=sqlx::query_scalar("SELECT bot_workspace FROM sessions WHERE id=$1").bind(session).fetch_one(pool).await.unwrap();
-    assert!(!shared,"existing bindings stay dedicated");
-    scratch.cleanup().await;
-}
-
-#[tokio::test]
-#[ignore="requires isolated PostgreSQL TEST_DATABASE_URL with CREATEDB/CREATEROLE"]
-async fn shared_bindings_stay_shared_and_runs_of_other_connections_never_use_them() {
+async fn bot_workspaces_serve_only_their_creating_connection_and_are_never_reused() {
     let mut f=Fixture::new().await;let fake=FakeBuildr::start().await;
     let (a,b)=bot_sessions(&mut f,&fake).await;
     let (old,new)=(fake.workspace,Uuid::new_v4());
-    sqlx::query("INSERT INTO bot_workspaces(project_id,workspace_id,integration_id,integration_version,created_by_session) VALUES($1,$2,$3,1,$4)")
-        .bind(f.project_id).bind(old).bind(f.buildr_id).bind(a).execute(&f.pool).await.unwrap();
-    sqlx::query("UPDATE sessions SET workspace_id=$2,bot_workspace=true WHERE id=$1").bind(a).bind(old).execute(&f.pool).await.unwrap();
+    f.bind_workspace(a,old).await;
     sqlx::query("INSERT INTO workspace_checkouts(project_id,workspace_id,repo,dir,created_by_session,run_id,call_id,lease_session_id) VALUES($1,$2,'ethereumdegen/reclipr','reclipr',$3,$4,'clone',$3)")
         .bind(f.project_id).bind(old).bind(a).bind(Uuid::new_v4()).execute(&f.pool).await.unwrap();
-
-    // A shared session never gets a session repository (publication would bind the
-    // shared app directory to it).
-    assert!(sqlx::query("UPDATE sessions SET repo='ethereumdegen/app',branch=$2 WHERE id=$1").bind(a).bind(format!("starkbot/{a}"))
-        .execute(&f.pool).await.is_err(),"a shared session cannot take a repository");
+    // A session binds only its own bot's current workspace.
+    assert!(sqlx::query("UPDATE sessions SET workspace_id=$2 WHERE id=$1").bind(b).bind(Uuid::new_v4())
+        .execute(&f.pool).await.is_err(),"a session cannot hold a dedicated workspace");
 
     // Runs pinned to the creating connection use the workspace; after the connection is
     // replaced, runs see no binding (tools refuse, workspace_create re-attaches/creates).
     let current=Uuid::new_v4();f.running_run(a,current,1).await;
     let mut tx=store::tenant_tx(&f.runtime,f.project_id).await.unwrap();
     let context=store::tool_context(&mut tx,a,current).await.unwrap();
-    assert_eq!((context.workspace_id,context.checkouts.len()),(Some(old),1));
+    assert_eq!((context.workspace_id,context.checkouts.len()),(Some(old),2));
     tx.commit().await.unwrap();
     finish(&f,current).await;
     sqlx::query("UPDATE project_integrations SET version=2 WHERE id=$1").bind(f.buildr_id).execute(&f.pool).await.unwrap();
@@ -318,24 +239,36 @@ async fn shared_bindings_stay_shared_and_runs_of_other_connections_never_use_the
     sqlx::query("UPDATE runs SET integration_version=2 WHERE id=$1").bind(replaced).execute(&f.pool).await.unwrap();
     let mut tx=store::tenant_tx(&f.runtime,f.project_id).await.unwrap();
     let context=store::tool_context(&mut tx,a,replaced).await.unwrap();
-    assert_eq!((context.workspace_id,context.bot_workspace,context.checkouts.len()),(None,None,0),"a stale shared workspace is never used");
-    assert!(context.shared_workspace);
+    assert_eq!((context.workspace_id,context.bot_workspace,context.checkouts.len()),(None,None,0),"a stale bot workspace is never used");
     let view=store::tool_context(&mut tx,a,Uuid::nil()).await.unwrap();
     assert_eq!(view.workspace_id,Some(old),"read-only views still show the binding");
     tx.commit().await.unwrap();
     finish(&f,replaced).await;
 
-    // The replacement keeps a tombstone: neither the old nor the new bot workspace can
-    // become a dedicated binding, even while sessions still share the old one.
+    // The replacement keeps a tombstone: the old workspace is never recorded or bound
+    // again, by this bot or another, even while a session still sits in it.
     sqlx::query("UPDATE bot_workspaces SET workspace_id=$2,integration_version=2 WHERE project_id=$1").bind(f.project_id).bind(new).execute(&f.pool).await.unwrap();
-    for workspace in [old,new] {
-        assert!(sqlx::query("UPDATE sessions SET workspace_id=$2 WHERE id=$1").bind(b).bind(workspace)
-            .execute(&f.pool).await.is_err(),"{workspace} cannot be bound as a dedicated workspace");
-        assert!(sqlx::query("INSERT INTO sessions(id,project_id,repo,policy,workspace_id) VALUES($1,$2,'',$3,$4)")
-            .bind(Uuid::new_v4()).bind(f.project_id).bind(serde_json::to_value(Policy::default()).unwrap()).bind(workspace)
-            .execute(&f.pool).await.is_err(),"a new session cannot claim {workspace}");
-    }
-    let leased:Option<Uuid>=sqlx::query_scalar("SELECT lease_session_id FROM workspace_checkouts WHERE workspace_id=$1").bind(old).fetch_one(&f.pool).await.unwrap();
-    assert_eq!(leased,Some(a),"the shared checkout and its lease are untouched");
+    assert!(sqlx::query("UPDATE sessions SET workspace_id=$2 WHERE id=$1").bind(b).bind(old)
+        .execute(&f.pool).await.is_err(),"a replaced bot workspace cannot be bound");
+    assert!(sqlx::query("INSERT INTO sessions(id,project_id,policy,workspace_id) VALUES($1,$2,$3,$4)")
+        .bind(Uuid::new_v4()).bind(f.project_id).bind(serde_json::to_value(Policy::default()).unwrap()).bind(old)
+        .execute(&f.pool).await.is_err(),"a new session cannot claim the replaced workspace");
+    assert!(sqlx::query("UPDATE bot_workspaces SET workspace_id=$2 WHERE project_id=$1").bind(f.project_id).bind(old)
+        .execute(&f.pool).await.is_err(),"a tombstoned workspace is never recorded again");
+    let other=f.project().await;
+    let creator=Uuid::new_v4();
+    sqlx::query("INSERT INTO sessions(id,project_id,policy) VALUES($1,$2,$3)")
+        .bind(creator).bind(other).bind(serde_json::to_value(Policy::default()).unwrap()).execute(&f.pool).await.unwrap();
+    let connection=Uuid::new_v4();
+    sqlx::query("INSERT INTO project_integrations(id,project_id,kind,name,secret_ciphertext,metadata) SELECT $1,$2,kind,name,secret_ciphertext,metadata FROM project_integrations WHERE id=$3")
+        .bind(connection).bind(other).bind(f.buildr_id).execute(&f.pool).await.unwrap();
+    let record="INSERT INTO bot_workspaces(project_id,workspace_id,integration_id,integration_version,created_by_session) VALUES($1,$2,$3,1,$4)";
+    assert!(sqlx::query(record).bind(other).bind(old).bind(connection).bind(creator)
+        .execute(&f.pool).await.is_err(),"another bot cannot record a tombstoned workspace");
+    sqlx::query(record).bind(other).bind(Uuid::new_v4()).bind(connection).bind(creator).execute(&f.pool).await.unwrap();
+    // The current bot workspace binds normally.
+    sqlx::query("UPDATE sessions SET workspace_id=$2 WHERE id=$1").bind(b).bind(new).execute(&f.pool).await.unwrap();
+    let leased:Option<Uuid>=sqlx::query_scalar("SELECT lease_session_id FROM workspace_checkouts WHERE workspace_id=$1 AND dir='reclipr'").bind(old).fetch_one(&f.pool).await.unwrap();
+    assert_eq!(leased,Some(a),"the old checkout and its lease are untouched");
     drop(fake);f.cleanup().await;
 }
