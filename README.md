@@ -195,7 +195,7 @@ Connect to the exact server origin with a project key. Credentials stay in Rust,
 
 ## Hosting
 
-Production runs on DigitalOcean App Platform. **Every push to `main` deploys** once CI passes: the `offline` job pushes the exact image it built and smoke-tested, then the `deploy` job points the app at it, waits for the rollout and checks `/health/ready`. Deploys never overlap. Pushes to other branches and pull requests only test.
+Production runs on DigitalOcean App Platform. **Every push to `main` deploys** once CI passes: the `offline` job builds and smoke-tests the image and hands it over as an artifact; the `deploy` job pushes that exact image, points the app at it with the run commands pinned (`/usr/local/bin/web`, `/usr/local/bin/migrate`), waits for the rollout and checks `/health/ready`. Deploys never overlap. Pushes to other branches and pull requests only test.
 
 | Resource | Value |
 | --- | --- |
@@ -209,7 +209,7 @@ Production runs on DigitalOcean App Platform. **Every push to `main` deploys** o
 
 DigitalOcean allows one container registry per account. Its name, `reclipr-efe0fb24`, comes from the first project that used it and cannot be renamed; only the `starkbot-exa` repository inside it belongs to this project. App environment variables (Google client, encryption keys, `DATABASE_URL`, provider/Buildr base URLs) live in the app spec; secrets are stored encrypted there. `PUBLIC_URL` is `${APP_URL}`, so the Google redirect URI is `https://starkbot-exa-eqas8.ondigitalocean.app/auth/google/callback`.
 
-CI needs the repository secret `DIGITALOCEAN_ACCESS_TOKEN` (registry push plus app read/update).
+The `deploy` job runs in the GitHub environment `production`, whose deployment branch policy allows only `main`. `DIGITALOCEAN_ACCESS_TOKEN` (registry push plus app read/update) must be an **environment** secret there (`gh secret set DIGITALOCEAN_ACCESS_TOKEN --env production -R ethereumdegen/starkbot-exa`), never a repository secret: repository secrets are readable by any branch's workflow.
 
 Roll back or deploy a specific commit by hand with an image CI already pushed (`doctl registry repository list-tags starkbot-exa`):
 
