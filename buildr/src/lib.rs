@@ -23,7 +23,7 @@
 //! a 150-second deadline, and a 1 MiB response cap. No external URL fetch tool is
 //! exposed; approved remote shell may use its own network authority explicitly.
 mod tools;
-pub use tools::{RemoteEvents, ToolExecutor, approval_target, resolve_checkout, valid_repo};
+pub use tools::{RemoteEvents, ToolExecutor, approval_target, repo_scoped, resolve_checkout, targeted_checkout, valid_repo};
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 
@@ -306,6 +306,14 @@ impl BuildrClient {
         Ok(())
     }
     pub(crate) async fn owned_workspace(&self, id: Uuid) -> Result<Value> {
+        let ws = self.workspace_record(id).await?;
+        if ws["status"] == "deleted" {
+            bail!("Buildr workspace is deleted");
+        }
+        Ok(ws)
+    }
+    /// The workspace record, verified to be owned by this connection's account; may be deleted.
+    pub(crate) async fn workspace_record(&self, id: Uuid) -> Result<Value> {
         let identity = self.whoami().await?;
         let ws = self
             .request("GET", &format!("/api/v1/workspaces/{id}"), None)
@@ -315,9 +323,6 @@ impl BuildrClient {
             || identity["sub"].as_str().is_none()
         {
             bail!("Buildr workspace ownership could not be verified");
-        }
-        if ws["status"] == "deleted" {
-            bail!("Buildr workspace is deleted");
         }
         Ok(ws)
     }
@@ -364,14 +369,62 @@ impl BuildrClient {
         self.inspect_project(id, dir, repo, branch, false).await?;
         Ok((ws, dir.to_owned()))
     }
-    /// Verify a recorded session checkout against Buildr's records and the actual
-    /// git origin (and session branch once one exists). Returns the helper data,
-    /// including HEAD. Read-only: never creates a branch.
+    /// Owner-verified workspace record for observation (status included, even `deleted`).
+    pub async fn workspace_status(&self, id: Uuid) -> Result<Value> {
+        self.workspace_record(id).await
+    }
+    /// Whether a recorded checkout's shared working tree is verified clean (origin
+    /// checked; staged, unstaged and untracked changes all count as dirty).
+    pub async fn checkout_clean(&self, id: Uuid, checkout: &starkbot_core::Checkout) -> Result<bool> {
+        Ok(self.checkout_tree(id, checkout).await?["clean"] == true)
+    }
+    /// Verify a recorded checkout against Buildr's records and the actual git origin
+    /// (and `branch` when given). Returns the helper data, including the current
+    /// branch and HEAD. Read-only: never creates or switches a branch.
     pub(crate) async fn checkout_binding(
         &self,
         id: Uuid,
         checkout: &starkbot_core::Checkout,
+        branch: Option<&str>,
     ) -> Result<Value> {
+        self.checkout_present(id, checkout).await?;
+        self.inspect_project(id, &checkout.dir, &checkout.repo, branch, false)
+            .await
+    }
+    /// Read-only state of a checkout's shared working tree: verified origin, current
+    /// branch, whether it is clean (no staged, unstaged or untracked changes) and the
+    /// single local non-session branch as a default-branch guess.
+    pub(crate) async fn checkout_tree(
+        &self,
+        id: Uuid,
+        checkout: &starkbot_core::Checkout,
+    ) -> Result<Value> {
+        self.checkout_present(id, checkout).await?;
+        let data = self
+            .checkout_helper(id, &checkout.dir, "tree", serde_json::json!({"repo":checkout.repo}), false)
+            .await?;
+        if data["repo"] != checkout.repo.as_str() || !data["clean"].is_boolean() {
+            bail!("remote project verification binding mismatch");
+        }
+        Ok(data)
+    }
+    /// Switch a clean checkout to an existing local `branch`; the helper re-verifies
+    /// origin and cleanliness first and never creates, resets or discards anything.
+    pub(crate) async fn switch_checkout(
+        &self,
+        id: Uuid,
+        checkout: &starkbot_core::Checkout,
+        branch: &str,
+    ) -> Result<Value> {
+        let data = self
+            .checkout_helper(id, &checkout.dir, "switch", serde_json::json!({"repo":checkout.repo,"branch":branch}), true)
+            .await?;
+        if data["repo"] != checkout.repo.as_str() || data["branch"] != branch {
+            bail!("remote project verification binding mismatch");
+        }
+        Ok(data)
+    }
+    async fn checkout_present(&self, id: Uuid, checkout: &starkbot_core::Checkout) -> Result<()> {
         self.owned_workspace(id).await?;
         let entries = self.workspace_repos(id).await?;
         if !entries.iter().any(|entry| {
@@ -386,8 +439,7 @@ impl BuildrClient {
                 checkout.dir
             );
         }
-        self.inspect_project(id, &checkout.dir, &checkout.repo, checkout.branch.as_deref(), false)
-            .await
+        Ok(())
     }
     pub(crate) async fn inspect_project(
         &self,
@@ -397,21 +449,40 @@ impl BuildrClient {
         branch: Option<&str>,
         create_branch: bool,
     ) -> Result<Value> {
-        let command = tools::helper_command(
-            dir,
-            if create_branch {
-                "bind_branch"
-            } else {
-                "verify"
-            },
-            &serde_json::json!({"repo":repo,"branch":branch}),
-        )?;
+        let data = self
+            .checkout_helper(
+                id,
+                dir,
+                if create_branch { "bind_branch" } else { "verify" },
+                serde_json::json!({"repo":repo,"branch":branch}),
+                create_branch,
+            )
+            .await?;
+        if (repo.is_empty() && !data["repo"].is_null())
+            || (!repo.is_empty() && data["repo"] != repo)
+            || branch.is_some_and(|expected| data["branch"] != expected)
+        {
+            bail!("remote project verification binding mismatch");
+        }
+        Ok(data)
+    }
+    /// Run one trust-boundary helper operation in `/workspace/<dir>`. Refusals never
+    /// return arbitrary remote output.
+    async fn checkout_helper(
+        &self,
+        id: Uuid,
+        dir: &str,
+        operation: &str,
+        args: Value,
+        effect: bool,
+    ) -> Result<Value> {
+        let command = tools::helper_command(dir, operation, &args)?;
         let response = self
             .request_with_effect(
                 "POST",
                 &format!("/api/v1/workspaces/{id}/exec"),
                 Some(&serde_json::json!({"cmd":command,"repo":dir})),
-                create_branch,
+                effect,
             )
             .await?;
         let result = tools::parse_helper_output(
@@ -427,11 +498,7 @@ impl BuildrClient {
                 result["code"].as_str().unwrap_or("remote_error")
             );
         }
-        if result["data"]["root"] != format!("/workspace/{dir}")
-            || (repo.is_empty() && !result["data"]["repo"].is_null())
-            || (!repo.is_empty() && result["data"]["repo"] != repo)
-            || branch.is_some_and(|expected| result["data"]["branch"] != expected)
-        {
+        if result["data"]["root"] != format!("/workspace/{dir}") {
             bail!("remote project verification binding mismatch");
         }
         Ok(result["data"].clone())

@@ -172,6 +172,38 @@ def head_commit():
         return None
     return {'sha': fields[0], 'subject': fields[1][:1000], 'author': fields[2][:300], 'date': fields[3]}
 
+def working_tree_clean():
+    status = git('status', '--porcelain=v1', '--untracked-files=normal')
+    if status.returncode:
+        refuse('status_failed', 'could not inspect the working tree')
+    return status.stdout == ''
+
+def tree_state(root, a):
+    # Read-only view of a shared checkout for its working-tree lease. Branch names are
+    # untrusted repository text; the caller bounds them before any use.
+    result = verify(root, {'repo': a['repo']})
+    heads = git('for-each-ref', '--format=%(refname:short)', 'refs/heads/')
+    local = [name for name in heads.stdout.splitlines() if not name.startswith('starkbot/')] if heads.returncode == 0 else []
+    result['clean'] = working_tree_clean()
+    result['default_branch'] = local[0] if len(local) == 1 else None
+    return result
+
+def switch_branch(root, a):
+    # Hand a clean shared tree to the next lease holder. Never creates, resets or
+    # discards anything: refuses unless the tree is clean and the branch exists.
+    branch = a.get('branch')
+    if not a.get('repo') or not isinstance(branch, str) or not branch or branch.startswith('-') \
+            or git('check-ref-format', '--branch', branch).returncode:
+        refuse('invalid_branch', 'a valid existing branch is required')
+    verify(root, {'repo': a['repo']})
+    if not working_tree_clean():
+        refuse('dirty_tree', 'the working tree has uncommitted changes')
+    if git('show-ref', '--verify', '--quiet', 'refs/heads/' + branch).returncode:
+        refuse('missing_branch', 'the branch does not exist in this checkout')
+    if git('switch', '--no-guess', branch).returncode:
+        refuse('switch_failed', 'could not switch the checkout')
+    return verify(root, {'repo': a['repo'], 'branch': branch})
+
 def candidate_snapshot(root):
     # A temporary Git directory supplies real hierarchical ignore semantics without
     # initializing or inventing a checkout in the candidate source directory.
@@ -408,6 +440,10 @@ def run(q):
                     refuse('branch_failed', 'could not create the dedicated session branch')
                 result = verify(root, a)
             return result
+        if op == 'tree':
+            return tree_state(root, a)
+        if op == 'switch':
+            return switch_branch(root, a)
         if op == 'skills':
             return skills_index(root)
         if op == 'skill_read':

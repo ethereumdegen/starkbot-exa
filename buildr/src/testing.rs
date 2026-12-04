@@ -191,6 +191,18 @@ async fn serve(mut socket: TcpStream, workspace: Uuid, state: Arc<Mutex<SimState
             let s = state.lock().unwrap();
             Some(json!({"id":workspace,"user_id":s.owner,"status":s.status,"repo_full_name":s.repo_full_name}))
         }
+        // The simulator serves one workspace: creating "provisions" it (ready at once).
+        ("POST", "/api/v1/workspaces") => {
+            let mut s = state.lock().unwrap();
+            s.status = "ready".into();
+            s.repo_full_name = body["repo_full_name"].as_str().map(str::to_owned);
+            Some(json!({"id":workspace,"user_id":s.owner,"status":s.status,"repo_full_name":s.repo_full_name,"name":body["name"]}))
+        }
+        ("POST", p) if p == format!("{base}/wake") || p == format!("{base}/hibernate") => {
+            let mut s = state.lock().unwrap();
+            s.status = if p.ends_with("/wake") { "ready" } else { "hibernated" }.into();
+            Some(json!({"id":workspace,"user_id":s.owner,"status":s.status,"repo_full_name":s.repo_full_name}))
+        }
         ("GET", p) if p == format!("{base}/repos") => Some(Value::Array(state.lock().unwrap().repos.clone())),
         ("POST", p) if p == format!("{base}/clone") => {
             let repo = body["repo_full_name"].as_str().unwrap().to_owned();

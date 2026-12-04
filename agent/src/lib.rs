@@ -54,6 +54,12 @@ pub trait Runtime: Send + Sync {
     async fn replace_context(&self, messages: Vec<Message>) -> Result<()>;
     /// Current durable binding; merely connecting Buildr does not provision a workspace.
     async fn workspace_id(&self) -> Result<Option<uuid::Uuid>>;
+    /// `(workspace_id, dir)` of the recorded checkout a repository-scoped call would act
+    /// in, if any. Lets the loop bootstrap a checkout this session did not clone (in a
+    /// workspace shared with other sessions) before the call runs.
+    async fn checkout_target(&self, _call: &ToolCall) -> Result<Option<(uuid::Uuid, String)>> {
+        Ok(None)
+    }
     async fn tool(&self, call: &ToolCall, cancel: &CancellationToken) -> Result<ToolAction>;
     /// Atomically persist and emit returned attributed user messages before consuming the queue.
     /// The loop appends them only to its in-memory context; it must not save or emit them twice.
@@ -337,14 +343,14 @@ async fn run_loop(
         } else {
             None
         };
-        // The injected per-checkout context batch itself must run even while other
+        // The injected repository/checkout context batch itself must run even while other
         // checkouts cloned in the same earlier batch still await their own bootstrap.
-        let checkout_bootstrap_batch = messages
+        let context_batch = messages
             .iter()
             .rev()
             .find(|m| m.role == "assistant")
             .and_then(|m| m.provider_data.as_ref())
-            .is_some_and(|data| data.get("checkout_context").is_some());
+            .is_some_and(|data| data.get("checkout_context").is_some() || data.get("repo_context").is_some());
         if !pending.is_empty() {
             for call in pending {
                 if cancel.is_cancelled() {
@@ -358,48 +364,71 @@ async fn run_loop(
                     };
                 // Likewise a checkout cloned earlier in this batch gets its AGENTS.md first.
                 let cloned_mid_batch = bootstrap_tool
-                    && !checkout_bootstrap_batch
+                    && !context_batch
                     && call.name != "repo_clone"
                     && bound_before_batch
-                        .is_some_and(|workspace_id| !pending_checkouts(&messages, workspace_id).is_empty());
+                        .is_some_and(|workspace_id| !pending_checkouts(&messages, workspace_id, false).is_empty());
+                // A checkout of a shared workspace that this session did not clone gets its
+                // AGENTS.md (and skills) before this session's first call targeting it.
+                let unloaded_checkout = if bootstrap_tool && !context_batch && !bound_mid_batch && !cloned_mid_batch {
+                    runtime
+                        .checkout_target(&call)
+                        .await?
+                        .filter(|target| !checkout_contexts(&messages).contains(target))
+                } else {
+                    None
+                };
                 if settings.depth == 0 && matches!(call.name.as_str(), "task" | "todo") {
                     runtime
                         .emit("tool_start", json!({"call":call,"tool_call_id":call.id}))
                         .await?;
                 }
                 let mut todo_state = None;
-                let action = match call.name.as_str() {
-                    _ if bound_mid_batch => ToolAction::Completed(ToolResult::error(
-                        "This workspace was bound during the current tool batch; its repository instructions are not loaded yet. Request this call again in the next turn.",
-                    )),
-                    _ if cloned_mid_batch => ToolAction::Completed(ToolResult::error(
-                        "A repository was cloned during the current tool batch; its instructions (AGENTS.md) are not loaded yet. Request this call again in the next turn.",
-                    )),
-                    "todo" if settings.depth == 0 => {
-                        let (result, state) = todo::execute(&call, &messages);
-                        todo_state = state;
-                        ToolAction::Completed(result)
+                let action = if let Some((workspace_id, dir)) = unloaded_checkout {
+                    // The marker makes the next turn inject this checkout's bootstrap.
+                    ToolAction::Completed(ToolResult {
+                        content: json!({
+                            "error":format!("This session has not loaded the instructions (AGENTS.md) of checkout {dir} yet; they are loaded now. Request this call again in the next turn."),
+                            "checkout_context_required":{"workspace_id":workspace_id,"dir":dir},
+                        }),
+                        is_error: true,
+                        remote_job_id: None,
+                        disposition: None,
+                    })
+                } else {
+                    match call.name.as_str() {
+                        _ if bound_mid_batch => ToolAction::Completed(ToolResult::error(
+                            "This workspace was bound during the current tool batch; its repository instructions are not loaded yet. Request this call again in the next turn.",
+                        )),
+                        _ if cloned_mid_batch => ToolAction::Completed(ToolResult::error(
+                            "A repository was cloned during the current tool batch; its instructions (AGENTS.md) are not loaded yet. Request this call again in the next turn.",
+                        )),
+                        "todo" if settings.depth == 0 => {
+                            let (result, state) = todo::execute(&call, &messages);
+                            todo_state = state;
+                            ToolAction::Completed(result)
+                        }
+                        "task"
+                            if settings.depth == 0
+                                && task_calls(&messages, Some(&call.id)) > MAX_TASK_CALLS =>
+                        {
+                            ToolAction::Completed(ToolResult::error(
+                                "Root run's four-task delegation budget is exhausted",
+                            ))
+                        }
+                        "task" if settings.depth == 0 => {
+                            execute_task(settings, runtime, tools, &call, cancel).await?
+                        }
+                        "task" | "todo" | "propose_plan" if settings.depth > 0 => {
+                            ToolAction::Completed(ToolResult::error(
+                                "Child tasks cannot delegate, alter the root todo plan or propose plans",
+                            ))
+                        }
+                        _ if !tools.iter().any(|tool| tool.name == call.name) => {
+                            ToolAction::Completed(ToolResult::error("Unknown tool"))
+                        }
+                        _ => runtime.tool(&call, cancel).await?,
                     }
-                    "task"
-                        if settings.depth == 0
-                            && task_calls(&messages, Some(&call.id)) > MAX_TASK_CALLS =>
-                    {
-                        ToolAction::Completed(ToolResult::error(
-                            "Root run's four-task delegation budget is exhausted",
-                        ))
-                    }
-                    "task" if settings.depth == 0 => {
-                        execute_task(settings, runtime, tools, &call, cancel).await?
-                    }
-                    "task" | "todo" | "propose_plan" if settings.depth > 0 => {
-                        ToolAction::Completed(ToolResult::error(
-                            "Child tasks cannot delegate, alter the root todo plan or propose plans",
-                        ))
-                    }
-                    _ if !tools.iter().any(|tool| tool.name == call.name) => {
-                        ToolAction::Completed(ToolResult::error("Unknown tool"))
-                    }
-                    _ => runtime.tool(&call, cancel).await?,
                 };
                 match action {
                     ToolAction::AwaitingInput(reason) => {
@@ -466,6 +495,9 @@ async fn run_loop(
                 arguments: json!({"path":"AGENTS.md","offset":1,"limit":200}),
             };
             used_ids.insert(call.id.clone());
+            // In a shared workspace with exactly one checkout this reads that checkout's
+            // AGENTS.md, which then counts as its per-checkout bootstrap.
+            let checkout = runtime.checkout_target(&call).await?;
             let mut message = Message::text("assistant", "");
             message.tool_calls.push(call);
             if tools.iter().any(|tool| tool.name == "skill") {
@@ -478,7 +510,11 @@ async fn run_loop(
                 used_ids.insert(call.id.clone());
                 message.tool_calls.push(call);
             }
-            message.provider_data = Some(json!({"repo_context":workspace_id}));
+            let mut data = json!({"repo_context":workspace_id});
+            if let Some((workspace_id, dir)) = checkout {
+                data["checkout_context"] = json!({"workspace_id":workspace_id,"dir":dir});
+            }
+            message.provider_data = Some(data);
             save(runtime, &message).await?;
             messages.push(message);
             continue;
@@ -486,10 +522,11 @@ async fn run_loop(
         if settings.depth == 0
             && tools.iter().any(|tool| tool.name == "read")
             && let Some(workspace_id) = runtime.workspace_id().await?
-            && let Some(dir) = pending_checkouts(&messages, workspace_id).into_iter().next()
+            && let Some(dir) = pending_checkouts(&messages, workspace_id, true).into_iter().next()
         {
-            // Each checkout cloned with repo_clone gets its own AGENTS.md (and repository
-            // skills) once, keyed by workspace + checkout dir, through ordinary saved calls.
+            // Each checkout gets its own AGENTS.md (and repository skills) once per session,
+            // keyed by workspace + checkout dir, through ordinary saved calls: after this
+            // session clones it, or before its first call targeting one it did not clone.
             let call = ToolCall {
                 id: format!("context_{}", uuid::Uuid::new_v4().simple()),
                 name: "read".into(),
@@ -750,31 +787,42 @@ fn checkout_contexts(messages: &[Message]) -> BTreeSet<(uuid::Uuid, String)> {
     loaded
 }
 
-/// Dirs of successful `repo_clone` checkouts in `workspace_id` whose AGENTS.md and
-/// repository skills have not been injected yet, in clone order.
-fn pending_checkouts(messages: &[Message], workspace_id: uuid::Uuid) -> Vec<String> {
+/// Dirs of checkouts in `workspace_id` whose AGENTS.md and repository skills have not
+/// been injected yet, in transcript order: successful `repo_clone` results and, with
+/// `targeted`, calls refused because they targeted a not-yet-loaded checkout of a
+/// shared workspace (`checkout_context_required`).
+fn pending_checkouts(messages: &[Message], workspace_id: uuid::Uuid, targeted: bool) -> Vec<String> {
     let clones: BTreeSet<&str> = messages
         .iter()
         .flat_map(|m| &m.tool_calls)
         .filter(|call| call.name == "repo_clone")
         .map(|call| call.id.as_str())
         .collect();
-    if clones.is_empty() {
+    if clones.is_empty() && !targeted {
         return Vec::new();
     }
     let loaded = checkout_contexts(messages);
     let mut pending: Vec<String> = Vec::new();
-    for message in messages.iter().filter(|m| m.role == "tool" && !m.is_error) {
-        if !message.tool_call_id.as_deref().is_some_and(|id| clones.contains(id)) {
+    for message in messages.iter().filter(|m| m.role == "tool") {
+        let Some(id) = message.tool_call_id.as_deref() else {
+            continue;
+        };
+        let cloned = clones.contains(id) && !message.is_error;
+        if !(cloned || targeted && message.is_error) {
             continue;
         }
         let Ok(result) = serde_json::from_str::<ToolResult>(&message.text) else {
             continue;
         };
-        let checkout = &result.content;
-        if result.is_error
-            || checkout["workspace_id"].as_str().and_then(|id| uuid::Uuid::parse_str(id).ok())
-                != Some(workspace_id)
+        let checkout = if cloned && !result.is_error {
+            &result.content
+        } else if !cloned && result.is_error {
+            &result.content["checkout_context_required"]
+        } else {
+            continue;
+        };
+        if checkout["workspace_id"].as_str().and_then(|id| uuid::Uuid::parse_str(id).ok())
+            != Some(workspace_id)
         {
             continue;
         }
@@ -1248,20 +1296,32 @@ mod tests {
         messages.extend(clone("a", workspace, "reclipr", false));
         messages.extend(clone("b", workspace, "broken", true));
         messages.extend(clone("c", uuid::Uuid::new_v4(), "elsewhere", false));
-        assert_eq!(pending_checkouts(&messages, workspace), vec!["reclipr"]);
+        assert_eq!(pending_checkouts(&messages, workspace, true), vec!["reclipr"]);
         let mut bootstrap = Message::text("assistant", "");
         bootstrap.provider_data = Some(json!({"checkout_context":{"workspace_id":workspace,"dir":"reclipr"}}));
         messages.push(bootstrap);
-        assert!(pending_checkouts(&messages, workspace).is_empty());
+        assert!(pending_checkouts(&messages, workspace, true).is_empty());
         let cut = messages.len();
         messages.push(Message::text("user", "next"));
         let summary = compaction_summary("summary", &messages, cut);
         let mut compacted = vec![summary];
         compacted.extend(clone("d", workspace, "reclipr", false));
-        assert!(pending_checkouts(&compacted, workspace).is_empty(), "re-clone after compaction must not re-bootstrap");
+        assert!(pending_checkouts(&compacted, workspace, true).is_empty(), "re-clone after compaction must not re-bootstrap");
         compacted.extend(clone("e", workspace, "api", false));
-        assert_eq!(pending_checkouts(&compacted, workspace), vec!["api"]);
+        assert_eq!(pending_checkouts(&compacted, workspace, true), vec!["api"]);
         assert!(checkout_contexts(&compacted).contains(&(workspace, "reclipr".to_owned())));
+        // A refused call that targeted a shared checkout this session did not clone
+        // queues that checkout's bootstrap; clone-only checks ignore it.
+        let mut refused = Message::text("tool", serde_json::to_string(&ToolResult {
+            content: json!({"error":"not loaded","checkout_context_required":{"workspace_id":workspace,"dir":"shared"}}),
+            is_error: true, remote_job_id: None, disposition: None,
+        }).unwrap());
+        refused.tool_call_id = Some("f".into());
+        refused.is_error = true;
+        compacted.push(refused);
+        assert_eq!(pending_checkouts(&compacted, workspace, true), vec!["api", "shared"]);
+        assert_eq!(pending_checkouts(&compacted, workspace, false), vec!["api"]);
+        assert!(pending_checkouts(&compacted, uuid::Uuid::new_v4(), true).is_empty());
     }
 
     #[test]

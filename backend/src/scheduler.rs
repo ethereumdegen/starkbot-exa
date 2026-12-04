@@ -74,6 +74,18 @@ pub(crate) async fn claim(state: &AppState) -> Result<Option<(starkbot_core::Ses
         tx.commit().await?;
         return Ok(None);
     }
+    // Explicit per-workspace guard (starkbot_next_run already skips such runs): never
+    // admit a second running run into a workspace shared by a bot's sessions.
+    let workspace: Option<Uuid> = sqlx::query_scalar("SELECT workspace_id FROM sessions WHERE id=$1")
+        .bind(current.try_get::<Uuid, _>("session_id")?)
+        .fetch_one(&mut *tx)
+        .await?;
+    if let Some(workspace) = workspace
+        && store::workspace_busy(&mut tx, workspace, id).await?
+    {
+        tx.commit().await?;
+        return Ok(None);
+    }
     sqlx::query("INSERT INTO agent_queue_fairness(project_id,served_at) VALUES($1,clock_timestamp()) ON CONFLICT(project_id) DO UPDATE SET served_at=EXCLUDED.served_at")
         .bind(project_id).execute(&mut *tx).await?;
     if !store::run_authorized(&mut tx, id).await? {
@@ -312,7 +324,7 @@ pub(crate) fn plan_allows(name: &str, permission: &Permission) -> bool {
     matches!(name, "propose_plan" | "workspace_clone" | "repo_clone")
         || (PLAN_TOOLS.contains(&name) && matches!(permission, Permission::Read | Permission::Provision))
 }
-const REPOSITORY_INSTRUCTIONS: &str = "\nExisting-repository workflow: to work on an existing GitHub repository, resolve its exact owner/name with github_repos (read-only, no workspace needed; when the user says \"my ...\", prefer the repository under their personal account), ensure a workspace (workspace_create, then workspace_status until ready), clone it with repo_clone, then pass repo (owner/name or the returned dir) to read/glob/grep/write/edit/bash/build/test/serve/git. Use repo_list to recall checkouts. Read-only questions need no branch: inspect with git log/show and read. Commits go to the session branch starkbot/<session-id>, created by the first commit; push only pushes that branch. Report concrete evidence from tool results (commit SHA, subject, author, changed files) rather than guesses.";
+const REPOSITORY_INSTRUCTIONS: &str = "\nExisting-repository workflow: to work on an existing GitHub repository, resolve its exact owner/name with github_repos (read-only, no workspace needed; when the user says \"my ...\", prefer the repository under their personal account), ensure a workspace (workspace_create, then workspace_status until ready), clone it with repo_clone, then pass repo (owner/name or the returned dir) to read/glob/grep/write/edit/bash/build/test/serve/git. Use repo_list to recall checkouts. Read-only questions need no branch: inspect with git log/show and read. Commits go to the session branch starkbot/<session-id>, created by the first commit; push only pushes that branch. Report concrete evidence from tool results (commit SHA, subject, author, changed files) rather than guesses.\nIn Agent Chat the bot has one persistent workspace shared by all its sessions: workspace_create attaches to it (no new compute) and lists the checkouts already there; never repo_clone a repository repo_list already shows. Reads see a checkout's current shared tree. Mutating a checkout takes its working-tree lease; if another session holds it with uncommitted changes the call is refused naming that session: tell the user instead of working around it (no bash workarounds, no other directories).";
 pub(crate) fn propose_plan_definition() -> starkbot_core::ToolDefinition {
     starkbot_core::ToolDefinition {
         name: "propose_plan".into(),

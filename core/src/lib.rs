@@ -340,15 +340,21 @@ pub struct ErrorDetail {
     pub message: String,
 }
 
-/// One repository checkout this session cloned into its bound workspace
-/// (`session_checkouts`). `branch` is set once the first commit creates the
-/// session branch `starkbot/<session-id>`.
+/// One repository checkout in the session's bound workspace (`workspace_checkouts`),
+/// shared by every session attached to that workspace. `branch` is *this* session's
+/// branch `starkbot/<session-id>` in it, set once its first commit there created it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, utoipa::ToSchema)]
 pub struct Checkout {
     pub repo: String,
     pub dir: String,
     #[serde(default)]
     pub branch: Option<String>,
+    /// Branch the clone checked out; sessions without their own branch work on it.
+    #[serde(default)]
+    pub default_branch: Option<String>,
+    /// Session holding the checkout's working-tree lease (mutating tools need it).
+    #[serde(default)]
+    pub lease_session_id: Option<Uuid>,
 }
 
 /// Per-execution remote binding. Never contains provider/control-plane credentials.
@@ -359,6 +365,14 @@ pub struct ToolContext {
     pub repo: String,
     pub workspace_id: Option<Uuid>,
     pub branch: Option<String>,
-    /// Authoritative checkouts of this session in `workspace_id` (empty when unbound).
+    /// Authoritative checkouts of `workspace_id` (empty when unbound).
     pub checkouts: Vec<Checkout>,
+    /// Agent Chat session of a bot (agent-context project without a repository):
+    /// `workspace_create` attaches it to the bot's shared workspace.
+    pub bot_session: bool,
+    /// The bot's workspace reusable by this run's pinned Buildr connection.
+    pub bot_workspace: Option<Uuid>,
+    /// `workspace_id` is a bot workspace shared with other sessions (possibly no
+    /// longer the reusable one), not a dedicated per-session workspace.
+    pub shared_workspace: bool,
 }

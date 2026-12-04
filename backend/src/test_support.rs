@@ -75,6 +75,41 @@ impl Drop for DatabaseGuard {
     }
 }
 
+/// A fresh database with no migrations applied, for upgrade tests; dropped by `cleanup`
+/// (or, on panic, by its guard).
+pub(super) struct ScratchDatabase {
+    pub pool: PgPool,
+    guard: DatabaseGuard,
+}
+impl ScratchDatabase {
+    pub async fn new() -> Self {
+        let url = std::env::var("TEST_DATABASE_URL")
+            .expect("TEST_DATABASE_URL is required: dedicated disposable PostgreSQL cluster");
+        let options = PgConnectOptions::from_str(&url).expect("valid TEST_DATABASE_URL");
+        let database = format!("sbe_scratch_{}", Uuid::new_v4().simple());
+        let guard = DatabaseGuard {
+            options: options.clone(),
+            database: database.clone(),
+            role: format!("sbe_scratch_role_{}", Uuid::new_v4().simple()),
+            cleaned: false,
+        };
+        let admin = PgPoolOptions::new().max_connections(1).connect_with(options.clone()).await.unwrap();
+        sqlx::query(&format!("CREATE DATABASE {database}")).execute(&admin).await.unwrap();
+        admin.close().await;
+        let pool = PgPoolOptions::new()
+            .max_connections(2)
+            .connect_with(options.database(&database))
+            .await
+            .unwrap();
+        Self { pool, guard }
+    }
+    pub async fn cleanup(self) {
+        let Self { pool, mut guard } = self;
+        pool.close().await;
+        guard.clean().await.unwrap();
+    }
+}
+
 pub(super) fn config() -> Config {
     Config {
         database_url: None,

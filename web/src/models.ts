@@ -20,8 +20,13 @@ export const noteDetail = z.object({note:noteSchema,cursor:z.string().regex(/^\d
 export const policySchema = z.object({allow_provision:z.boolean(),allow_write:z.boolean(),allow_shell:z.boolean(),allow_publish:z.boolean(),allow_public_preview:z.boolean()});
 export const sessionModeSchema = z.enum(['default','plan']);
 export const sessionSchema = z.object({id:z.string().uuid(),user_id:z.string().uuid().nullish(),title:z.string(),repo:z.string(),provider:z.string().nullable(),model:z.string().nullable(),workspace_id:z.string().uuid().nullish(),branch:z.string().nullish(),project_id:z.string().uuid(),task_id:z.string().uuid().nullish(),archived:z.boolean(),policy:policySchema,mode:sessionModeSchema,created_at:z.string(),updated_at:z.string().optional(),run_status:z.string().nullish()});
-export const checkoutSchema = z.object({repo:z.string(),dir:z.string(),branch:z.string().nullish()});
+export const checkoutSchema = z.object({repo:z.string(),dir:z.string(),branch:z.string().nullish(),default_branch:z.string().nullish(),lease_session_id:z.string().uuid().nullish()});
 export const checkoutsSchema = z.array(checkoutSchema);
+/** A bot's persistent Buildr workspace shared by its Agent Chat sessions (`null` when none). */
+export const botWorkspaceSchema = z.object({workspace_id:z.string().uuid(),created_at:z.string(),created_by_session:z.string().uuid(),current_connection:z.boolean(),status:z.string().nullish(),status_error:z.string().nullish(),
+ checkouts:z.array(z.object({repo:z.string(),dir:z.string(),default_branch:z.string().nullish(),created_by_session:z.string().uuid(),lease_session_id:z.string().uuid().nullish(),lease_session_title:z.string().nullish(),branches:z.array(z.string())})),
+ sessions:z.array(z.object({id:z.string().uuid(),title:z.string()}))}).nullable();
+export type BotWorkspace = NonNullable<z.infer<typeof botWorkspaceSchema>>;
 export type Session = z.infer<typeof sessionSchema>;
 export const todoStatusSchema = z.enum(['pending','in_progress','completed','abandoned','blocked']);
 export type TodoStatus = z.infer<typeof todoStatusSchema>;

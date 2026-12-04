@@ -697,6 +697,23 @@ pub async fn state_for_remote_session(state: &AppState, session: &Session) -> Ap
     resolve_session_state(state, session, false, None).await
 }
 
+/// The project's live Buildr connection `((id, version), client)` for observation only
+/// (for example a bot workspace's status). Grants no actor authority or funding.
+pub async fn project_buildr(
+    state: &AppState,
+    project_id: Uuid,
+) -> ApiResult<Option<((Uuid, i64), BuildrClient)>> {
+    let mut tx = crate::store::tenant_tx(state.pool()?, project_id).await?;
+    let row = sqlx::query("SELECT * FROM project_integrations WHERE project_id=$1 AND kind='buildr' AND revoked_at IS NULL")
+        .bind(project_id).fetch_optional(&mut *tx).await?;
+    tx.commit().await?;
+    let Some(row) = row else { return Ok(None) };
+    let connection = (row.try_get("id")?, row.try_get("version")?);
+    Ok(scoped_connections(state, None, Some(&row), None)?
+        .buildr
+        .map(|client| (connection, client)))
+}
+
 async fn resolve_session_state(
     state: &AppState,
     session: &Session,

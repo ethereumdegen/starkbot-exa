@@ -21,6 +21,8 @@ mod test_support;
 mod publication_tests;
 #[path = "checkout_tests.rs"]
 mod checkout_tests;
+#[path = "bot_workspace_tests.rs"]
+mod bot_workspace_tests;
 use crate::store::{self, Fence};
 use axum::{
     Router,
@@ -638,6 +640,9 @@ async fn postgres_expired_approval_records_denial_and_changed_binding_is_rejecte
             workspace_id: None,
             branch,
             checkouts: vec![],
+            bot_session: false,
+            bot_workspace: None,
+            shared_workspace: false,
         },
         &call,
     )

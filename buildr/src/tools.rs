@@ -25,7 +25,7 @@ pub trait RemoteEvents: Send + Sync {
     async fn bind_repository(&self, _publication: &Value) -> Result<()> {
         bail!("durable repository adoption is not supported by this runtime")
     }
-    /// Record a verified fresh `repo_clone` as this session's checkout authority,
+    /// Record a verified fresh `repo_clone` as the bound workspace's checkout authority,
     /// inside the run's fenced transaction.
     async fn record_checkout(&self, _workspace_id: Uuid, _checkout: &Checkout) -> Result<()> {
         bail!("durable checkout recording is not supported by this runtime")
@@ -33,6 +33,20 @@ pub trait RemoteEvents: Send + Sync {
     /// Record the session branch lazily created in a checkout by its first commit.
     async fn record_checkout_branch(&self, _workspace_id: Uuid, _checkout: &Checkout) -> Result<()> {
         bail!("durable checkout recording is not supported by this runtime")
+    }
+    /// Attach this Agent Chat session to its bot's existing workspace (no new compute)
+    /// and return that workspace's checkouts as this session sees them.
+    async fn attach_workspace(&self, _id: Uuid) -> Result<Vec<Checkout>> {
+        bail!("shared bot workspaces are not supported by this runtime")
+    }
+    /// Forget a bot workspace Buildr reports deleted, so a new one can be created.
+    async fn retire_bot_workspace(&self, _id: Uuid) -> Result<()> {
+        bail!("shared bot workspaces are not supported by this runtime")
+    }
+    /// Take `checkout`'s working-tree lease for this session, only if it is still held
+    /// by `checkout.lease_session_id` (compare-and-set in the run's fenced transaction).
+    async fn take_checkout_lease(&self, _workspace_id: Uuid, _checkout: &Checkout) -> Result<()> {
+        bail!("checkout leases are not supported by this runtime")
     }
 }
 
@@ -271,7 +285,7 @@ fn segment(value: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
 }
-/// GitHub `owner/name`, matching the `session_checkouts.repo` constraint.
+/// GitHub `owner/name`, matching the `workspace_checkouts.repo` constraint.
 pub fn valid_repo(value: &str) -> bool {
     value
         .split_once('/')
@@ -288,9 +302,10 @@ fn repo_selector(value: Option<&str>) -> Result<()> {
 const REPO_SCOPED: [&str; 10] = [
     "read", "glob", "grep", "write", "edit", "bash", "build", "test", "serve", "git",
 ];
-/// Resolve where a repository-scoped tool runs. `Some` is a recorded session
-/// checkout; `None` is the legacy session repository (or the empty project's
-/// `app` directory). Repositories this session never cloned are refused.
+/// Resolve where a repository-scoped tool runs. `Some` is a recorded checkout of the
+/// bound workspace (shared by every session attached to it); `None` is the legacy
+/// session repository (or the empty project's `app` directory). Repositories never
+/// cloned into the workspace are refused.
 pub fn resolve_checkout<'a>(
     requested: Option<&str>,
     context: &'a ToolContext,
@@ -322,7 +337,7 @@ pub fn resolve_checkout<'a>(
                 return Ok(None);
             }
             bail!(
-                "{requested} is not a repository checkout of this session; resolve it with github_repos and clone it with repo_clone first (session checkouts: {})",
+                "{requested} is not a repository checkout of this session's workspace; resolve it with github_repos and clone it with repo_clone first (workspace checkouts: {})",
                 listed()
             )
         }
@@ -332,7 +347,7 @@ pub fn resolve_checkout<'a>(
             [] => Ok(None),
             [only] => Ok(Some(only)),
             _ => bail!(
-                "several repositories are cloned in this session; pass repo (one of: {}; or app for the empty project directory)",
+                "several repositories are cloned in this workspace; pass repo (one of: {}; or app for the empty project directory)",
                 listed()
             ),
         },
@@ -342,6 +357,10 @@ pub fn resolve_checkout<'a>(
 pub fn approval_target(call: &ToolCall, context: &ToolContext) -> Value {
     if call.name == "repo_clone" {
         return json!({"repo":call.arguments["repo"]});
+    }
+    if call.name == "workspace_create" && context.bot_session {
+        // Attaching to the bot's existing workspace (named) versus creating one (null).
+        return json!({"bot_workspace":context.bot_workspace});
     }
     if !REPO_SCOPED.contains(&call.name.as_str()) {
         return Value::Null;
@@ -355,6 +374,33 @@ pub fn approval_target(call: &ToolCall, context: &ToolContext) -> Value {
         Ok(None) => json!({"repo":context.repo,"dir":null}),
         Err(_) => json!({"unresolved":requested}),
     }
+}
+/// Whether a call names a checkout target: repository-scoped tools, or `skill` with `repo`.
+pub fn repo_scoped(call: &ToolCall) -> bool {
+    REPO_SCOPED.contains(&call.name.as_str())
+        || (call.name == "skill" && call.arguments.get("repo").is_some_and(Value::is_string))
+}
+/// The recorded checkout a [`repo_scoped`] call acts in, if any. Unresolvable
+/// selectors are `None`; execution reports them.
+pub fn targeted_checkout<'a>(call: &ToolCall, context: &'a ToolContext) -> Option<&'a Checkout> {
+    if !repo_scoped(call) {
+        return None;
+    }
+    let requested = call.arguments.get("repo").and_then(Value::as_str);
+    resolve_checkout(requested, context).ok().flatten()
+}
+/// A branch name taken from repository state (untrusted): bounded, no whitespace or
+/// control characters and no option-like prefix, matching the database constraint.
+fn safe_branch(value: &Value) -> Option<String> {
+    value
+        .as_str()
+        .filter(|name| {
+            !name.is_empty()
+                && name.len() <= 255
+                && !name.starts_with('-')
+                && !name.chars().any(|c| c.is_whitespace() || c.is_control())
+        })
+        .map(str::to_owned)
 }
 /// Directory for a fresh clone: the sanitized repository name (as Buildr would
 /// choose), suffixed `-2`…`-9` when the workspace or this session already uses it.
@@ -532,8 +578,9 @@ impl ToolExecutor {
             Err(result["error"].as_str().unwrap_or("workspace helper failed").to_owned())
         })
     }
-    /// Verified directory of the resolved target: a recorded checkout (origin and,
-    /// once created, session branch checked) or the legacy project directory.
+    /// Verified directory of the resolved target for reading: a recorded checkout
+    /// (origin checked; the shared tree is read as it is, on whatever branch) or the
+    /// legacy project directory. Never takes the working-tree lease.
     async fn target_dir<'a>(
         &self,
         id: Uuid,
@@ -542,11 +589,120 @@ impl ToolExecutor {
     ) -> Result<(String, Option<&'a Checkout>)> {
         Ok(match resolve_checkout(repo, context)? {
             Some(checkout) => {
-                self.client.checkout_binding(id, checkout).await?;
+                self.client.checkout_binding(id, checkout, None).await?;
                 (checkout.dir.clone(), Some(checkout))
             }
             None => (self.repo_dir(id, context).await?, None),
         })
+    }
+    /// Verified directory of the resolved target for a mutating call. A checkout's
+    /// working tree is shared by the workspace's sessions, so this session must hold
+    /// its lease: a free lease is taken; another holder's lease transfers only when
+    /// that tree is verified clean, else the call is refused naming the holder. On
+    /// acquiring, the tree switches to this session's branch (or, without one, to the
+    /// checkout's default branch). A holder's tree must stay on its own branch.
+    async fn leased_dir<'a>(
+        &self,
+        id: Uuid,
+        context: &'a ToolContext,
+        repo: Option<&str>,
+        call: &ToolCall,
+        cancel: &CancellationToken,
+        sink: &dyn RemoteEvents,
+    ) -> Result<(String, Option<&'a Checkout>)> {
+        let target = resolve_checkout(repo, context)?;
+        // Shell reaches every directory of a shared workspace, so it must not run while
+        // another session holds the lease of any other checkout there.
+        if context.shared_workspace
+            && matches!(call.name.as_str(), "bash" | "build" | "test" | "serve")
+            && let Some(leased) = context.checkouts.iter().find(|c| {
+                c.lease_session_id.is_some_and(|holder| holder != context.session_id)
+                    && target.is_none_or(|target| target.dir != c.dir)
+            })
+        {
+            bail!(
+                "{} can reach every checkout of this shared workspace, and checkout {} (dir {}) is leased by session {}; it is refused until that lease is released or taken over (a write, edit or git commit in that checkout takes it once its tree is clean)",
+                call.name,
+                leased.repo,
+                leased.dir,
+                leased.lease_session_id.unwrap_or_default()
+            );
+        }
+        let Some(checkout) = target else {
+            return Ok((self.repo_dir(id, context).await?, None));
+        };
+        let tree = self.client.checkout_tree(id, checkout).await?;
+        let clean = tree["clean"] == true;
+        let current = tree["branch"].as_str();
+        let holding = checkout.lease_session_id == Some(context.session_id);
+        if !holding && !clean {
+            match checkout.lease_session_id {
+                Some(holder) => bail!(
+                    "checkout {} (dir {}) has uncommitted changes from session {holder}, which holds its working-tree lease; mutating tools are refused until that session commits or discards them (read tools still see the current tree)",
+                    checkout.repo,
+                    checkout.dir
+                ),
+                None => bail!(
+                    "checkout {} (dir {}) has uncommitted changes made outside any working-tree lease; inspect them (read tools see the current tree) and have them committed or discarded before mutating",
+                    checkout.repo,
+                    checkout.dir
+                ),
+            }
+        }
+        let default = checkout
+            .default_branch
+            .clone()
+            .or_else(|| safe_branch(&tree["default_branch"]));
+        let desired = checkout.branch.clone().or_else(|| default.clone());
+        let foreign = |branch: &str| {
+            branch.starts_with("starkbot/") && Some(branch) != checkout.branch.as_deref()
+        };
+        let switch = match (holding, &checkout.branch) {
+            // A holder whose own branch exists is put back on it from the default or
+            // another session's branch (e.g. after an interrupted switch); any other
+            // branch means the checkout was moved, which fails verification.
+            (true, Some(own)) if current != Some(own.as_str()) => {
+                if !current.is_some_and(|branch| foreign(branch) || Some(branch) == default.as_deref()) {
+                    bail!(
+                        "remote project verification failed: checkout {} is on {}, not this session's branch {own}",
+                        checkout.dir,
+                        current.unwrap_or("a detached HEAD")
+                    );
+                }
+                Some(own.clone())
+            }
+            // The holder may work on any non-session branch until its first commit.
+            (true, _) if !current.is_some_and(foreign) => None,
+            _ if current.is_some() && current == desired.as_deref() => None,
+            (false, _) if desired.is_none() && !current.is_some_and(foreign) => None,
+            _ => Some(desired.clone().with_context(|| format!(
+                "checkout {} is on {}, and its default branch is unknown; inspect it before mutating",
+                checkout.dir,
+                current.unwrap_or("a detached HEAD")
+            ))?),
+        };
+        if let Some(branch) = switch.as_deref().filter(|_| !clean) {
+            bail!(
+                "checkout {} (dir {}) has uncommitted changes on {} and cannot be switched to {branch}; commit or discard them first",
+                checkout.repo,
+                checkout.dir,
+                current.unwrap_or("a detached HEAD")
+            );
+        }
+        if holding && switch.is_none() {
+            return Ok((checkout.dir.clone(), Some(checkout)));
+        }
+        self.dispatching(call, Some(id), cancel, sink).await?;
+        if !holding {
+            sink.take_checkout_lease(id, checkout).await?;
+        }
+        if let Some(branch) = switch {
+            // Verified clean just now and serialized by the lease: no work can be lost.
+            self.client.switch_checkout(id, checkout, &branch).await.with_context(|| {
+                format!("this session now holds the working-tree lease of checkout {}, but switching it to {branch} failed and nothing was written; repeating the call retries the switch", checkout.dir)
+            })?;
+        }
+        Ok((checkout.dir.clone(), Some(checkout)))
     }
     /// Validate the complete arguments *before* obtaining a policy decision.
     /// Shell is intentionally broad: code can use the workspace's network and secrets.
@@ -837,6 +993,11 @@ impl ToolExecutor {
         sink: &dyn RemoteEvents,
     ) -> Result<ToolResult> {
         let permission = Self::permission(call)?;
+        if context.shared_workspace && matches!(call.name.as_str(), "publish_repository" | "publication_snapshot") {
+            // The shared app directory belongs to every session of the bot; publishing
+            // would bind it to one session's new repository.
+            bail!("publish from a dedicated workspace: this session shares its bot's workspace, whose app directory every session uses; checkout publication arrives in phase 3");
+        }
         if call.name == "publish_repository" {
             return self.publish_repository(call, context, cancel, sink).await;
         }
@@ -892,7 +1053,8 @@ impl ToolExecutor {
         }
         if call.name == "repo_list" {
             let result = json!({
-                "workspace_id":context.workspace_id,"checkouts":context.checkouts,
+                "workspace_id":context.workspace_id,"shared_workspace":context.shared_workspace,
+                "session_id":context.session_id,"checkouts":context.checkouts,
                 "project_repo":if context.repo.is_empty() { None } else { Some(&context.repo) },
             });
             return self.finish(call, context.workspace_id, ToolResult::success(result), sink).await;
@@ -923,7 +1085,23 @@ impl ToolExecutor {
             }
         }
         if call.name == "workspace_create" {
-            if context.workspace_id.is_some() {
+            if context.bot_session {
+                if context.workspace_id.is_some() && !context.shared_workspace {
+                    bail!("session already has its own dedicated workspace; release it to join the bot's shared workspace");
+                }
+                if let Some(id) = context.bot_workspace {
+                    // Ownership by this run's pinned Buildr connection is verified first.
+                    let workspace = self.client.workspace_record(id).await?;
+                    if workspace["status"] != "deleted" {
+                        return self.attach(call, id, workspace, context, cancel, sink).await;
+                    }
+                    sink.retire_bot_workspace(id).await?;
+                    // The approval named that workspace; a new one needs its own approval.
+                    bail!("the bot's workspace {id} was deleted in Buildr and is now retired; call workspace_create again to provision a new one (it needs a new approval)");
+                }
+                // No reusable bot workspace (or only a stale shared one): create one
+                // below; the binding records it as the bot's workspace.
+            } else if context.workspace_id.is_some() {
                 bail!("session already has a workspace");
             }
             if context.repo.is_empty() && context.branch.is_some() {
@@ -1089,11 +1267,12 @@ impl ToolExecutor {
                     .iter()
                     .find(|c| c.repo.eq_ignore_ascii_case(&a.repo))
                 {
-                    let inspected = self.client.checkout_binding(id, checkout).await?;
+                    // Possibly cloned by another session of this workspace: nothing is recorded.
+                    let inspected = self.client.checkout_binding(id, checkout, None).await?;
                     return self.finish(call, Some(id), ToolResult::success(json!({
                         "already_cloned":true,"workspace_id":id,"repo":checkout.repo,"dir":checkout.dir,
-                        "branch":checkout.branch,"head":inspected["head"],
-                        "message":"Checkout origin verified; preserved the existing checkout and all uncommitted changes."
+                        "branch":checkout.branch,"lease_session_id":checkout.lease_session_id,"head":inspected["head"],
+                        "message":"Checkout origin verified; preserved the existing (workspace-shared) checkout and all uncommitted changes."
                     })), sink).await;
                 }
                 let workspace = self.client.owned_workspace(id).await?;
@@ -1111,7 +1290,7 @@ impl ToolExecutor {
                 }) {
                     // Possibly an earlier clone whose outcome was never recorded.
                     bail!(
-                        "{} is present in this workspace but was never recorded by a successful repo_clone of this session; an earlier clone may be unresolved. Inspect it externally; it will not be cloned again.",
+                        "{} is present in this workspace but was never recorded by a successful repo_clone; an earlier clone may be unresolved. Inspect it externally; it will not be cloned again.",
                         a.repo
                     );
                 }
@@ -1139,9 +1318,18 @@ impl ToolExecutor {
                 }
                 // The clone, its origin verification and the authority record are one
                 // journaled effect. Any interruption stays fenced; never reclone.
-                let checkout = Checkout { repo: a.repo.clone(), dir: dir.clone(), branch: None };
+                let mut checkout = Checkout {
+                    repo: a.repo.clone(),
+                    dir: dir.clone(),
+                    branch: None,
+                    default_branch: None,
+                    lease_session_id: None,
+                };
                 let recorded = async {
-                    let inspected = self.client.checkout_binding(id, &checkout).await?;
+                    let inspected = self.client.checkout_binding(id, &checkout, None).await?;
+                    // The fresh clone's branch is the default branch for lease holders
+                    // without their own session branch.
+                    checkout.default_branch = safe_branch(&inspected["branch"]);
                     sink.record_checkout(id, &checkout).await?;
                     Ok::<Value, anyhow::Error>(inspected)
                 }
@@ -1157,12 +1345,13 @@ impl ToolExecutor {
             }
             "read" | "glob" | "grep" | "write" | "edit" | "publication_snapshot" => {
                 // Publication always inspects the empty project's own directory.
+                let repo = call.arguments.get("repo").and_then(Value::as_str);
                 let dir = if call.name == "publication_snapshot" {
                     self.repo_dir(id, context).await?
+                } else if mutating {
+                    self.leased_dir(id, context, repo, call, cancel, sink).await?.0
                 } else {
-                    self.target_dir(id, context, call.arguments.get("repo").and_then(Value::as_str))
-                        .await?
-                        .0
+                    self.target_dir(id, context, repo).await?.0
                 };
                 let mut arguments = call.arguments.clone();
                 if let Some(object) = arguments.as_object_mut() {
@@ -1209,7 +1398,7 @@ impl ToolExecutor {
             }
             "bash" => {
                 let a: Command = parse(call)?;
-                let (dir, _) = self.target_dir(id, context, a.repo.as_deref()).await?;
+                let (dir, _) = self.leased_dir(id, context, a.repo.as_deref(), call, cancel, sink).await?;
                 self.dispatching(call, Some(id), cancel, sink).await?;
                 self.client
                     .request(
@@ -1221,7 +1410,7 @@ impl ToolExecutor {
             }
             "build" | "test" => {
                 let a: BuildCommand = parse(call)?;
-                let (dir, _) = self.target_dir(id, context, a.repo.as_deref()).await?;
+                let (dir, _) = self.leased_dir(id, context, a.repo.as_deref(), call, cancel, sink).await?;
                 self.dispatching(call, Some(id), cancel, sink).await?;
                 let mut request = json!({"cmd":a.cmd,"repo":dir,"wait_secs":0});
                 if let Some(seconds) = a.timeout_secs {
@@ -1244,8 +1433,8 @@ impl ToolExecutor {
             }
             "git" => {
                 let a: Git = parse(call)?;
-                let (dir, checkout) = self.target_dir(id, context, a.repo.as_deref()).await?;
-                if checkout.is_none() && context.repo.is_empty() {
+                let target = resolve_checkout(a.repo.as_deref(), context)?;
+                if target.is_none() && context.repo.is_empty() {
                     return self
                         .finish(
                             call,
@@ -1258,7 +1447,8 @@ impl ToolExecutor {
                         .await;
                 }
                 if matches!(a.op.as_str(), "status" | "diff" | "log" | "show") {
-                    // Read operations never create or switch branches.
+                    // Read operations never create or switch branches, nor take the lease.
+                    let (dir, _) = self.target_dir(id, context, a.repo.as_deref()).await?;
                     let cmd = safe_git_read(&a.op, a.limit, a.rev.as_deref());
                     self.client
                         .request(
@@ -1268,7 +1458,7 @@ impl ToolExecutor {
                         )
                         .await?
                 } else {
-                    let branch = match checkout {
+                    let branch = match target {
                         Some(_) => Some(format!("starkbot/{}", context.session_id)),
                         None => context.branch.clone(),
                     };
@@ -1278,6 +1468,14 @@ impl ToolExecutor {
                     {
                         bail!("git operation must use the dedicated session branch");
                     }
+                    if target.is_some_and(|c| c.branch.is_none()) && a.op != "commit" {
+                        bail!(
+                            "git {} needs this checkout's session branch, which its first commit creates; commit first",
+                            a.op
+                        );
+                    }
+                    // commit/pull change the shared tree; push runs in it too.
+                    let (dir, checkout) = self.leased_dir(id, context, a.repo.as_deref(), call, cancel, sink).await?;
                     let mut created = false;
                     if let Some(checkout) = checkout.filter(|c| c.branch.is_none()) {
                         if a.op != "commit" {
@@ -1312,7 +1510,7 @@ impl ToolExecutor {
             }
             "serve" => {
                 let a: Serve = parse(call)?;
-                let (dir, _) = self.target_dir(id, context, a.repo.as_deref()).await?;
+                let (dir, _) = self.leased_dir(id, context, a.repo.as_deref(), call, cancel, sink).await?;
                 self.dispatching(call, Some(id), cancel, sink).await?;
                 self.client.request("POST", &format!("{base}/serve"), Some(&json!({"cmd":a.cmd,"port":a.port,"ready_timeout_secs":a.ready_timeout_secs,"repo":dir}))).await?
             }
@@ -1418,6 +1616,37 @@ impl ToolExecutor {
         .await
     }
 
+    /// Attach an Agent Chat session to its bot's existing workspace: no new compute;
+    /// a hibernated workspace is woken under the same Provision authority.
+    async fn attach(
+        &self,
+        call: &ToolCall,
+        id: Uuid,
+        workspace: Value,
+        context: &ToolContext,
+        cancel: &CancellationToken,
+        sink: &dyn RemoteEvents,
+    ) -> Result<ToolResult> {
+        self.dispatching(call, Some(id), cancel, sink).await?;
+        let workspace = if workspace["status"] == "hibernated" {
+            self.client
+                .request("POST", &format!("/api/v1/workspaces/{id}/wake"), None)
+                .await?
+        } else {
+            workspace
+        };
+        let checkouts = if context.workspace_id == Some(id) {
+            context.checkouts.clone()
+        } else {
+            sink.attach_workspace(id).await?
+        };
+        let result = json!({
+            "attached":true,"shared":true,"workspace_id":id,"status":workspace["status"],
+            "workspace":bounded_value(workspace),"checkouts":checkouts,
+            "message":"Attached to this bot's persistent workspace; no new compute was provisioned. Its checkouts are shared with the bot's other sessions: read them freely (pass repo); mutating a checkout takes its working-tree lease, refused while another session has uncommitted changes there. Poll workspace_status until ready; repo_clone only repositories not listed here."
+        });
+        self.finish(call, Some(id), ToolResult::success(result), sink).await
+    }
     async fn repo_dir(&self, id: Uuid, context: &ToolContext) -> Result<String> {
         let (_, dir) = self
             .client
@@ -1646,7 +1875,7 @@ impl ToolExecutor {
         let string = json!({"type":"string"});
         let hash = json!({"type":"string","description":"Full lowercase SHA256 returned by read; 'missing' only when creating a new file."});
         let path = json!({"type":"string","description":"Checkout-relative path; no absolute paths, parent traversal, symlinks, or .git."});
-        let repo = json!({"type":"string","description":"Checkout to act in: owner/name or its dir from repo_clone/repo_list. Optional when the session has exactly one checkout or a project repository."});
+        let repo = json!({"type":"string","description":"Checkout to act in: owner/name or its dir from repo_clone/repo_list. Optional when the workspace has exactly one checkout or the session a project repository. Mutating a checkout (write, edit, bash, build, test, serve, git commit/pull/push) takes its working-tree lease, refused while another session holds it with uncommitted changes."});
         vec![
             definition("github_installations",
                 "Discover connected GitHub installation destinations and grants. Read-only; no workspace required. Choose the user's exact installation; repository_creation:write must be granted and accepted, not assumed.",
@@ -1655,10 +1884,10 @@ impl ToolExecutor {
                 "List GitHub repositories reachable through the user's connected installations (full_name, private, installation_id, account_login, default_branch), optionally filtered by a case-insensitive substring of full_name. Read-only; no workspace required. Use it to resolve a name like \"my reclipr\" to owner/name; per-installation errors are reported, not hidden.",
                 json!({"query":string}), &[]),
             definition("repo_clone",
-                "Clone an existing GitHub repository (owner/name) into this session's bound, ready workspace as a new checkout, verify its origin, and report its directory and HEAD commit. Requires Write approval. Re-cloning a repository this session already cloned only verifies and returns it, preserving changes. Never repeat after an indeterminate outcome. Repository projects use workspace_clone instead.",
+                "Clone an existing GitHub repository (owner/name) into the bound, ready workspace as a new checkout, verify its origin, and report its directory and HEAD commit. Requires Write approval. A repository already checked out in the workspace (by any session sharing it) is only verified and returned, preserving changes. Never repeat after an indeterminate outcome. Repository projects use workspace_clone instead.",
                 json!({"repo":{"type":"string","description":"GitHub owner/name, e.g. from github_repos."}}), &["repo"]),
             definition("repo_list",
-                "List this session's checkouts (repo, dir, branch) in the bound workspace. Read-only.",
+                "List the bound workspace's checkouts (repo, dir, this session's branch, default_branch, lease_session_id = session holding the working-tree lease). In a bot's shared workspace these include checkouts other sessions cloned. Read-only.",
                 json!({}), &[]),
             definition("publication_snapshot",
                 "Inspect an empty project's exact candidate publication manifest (filenames, modes, SHA256 and snapshot digest) using Git ignore rules, without initializing Git. Review .gitignore first. Refresh after any source change; never fabricate the returned digest.",
@@ -1678,7 +1907,7 @@ impl ToolExecutor {
             ),
             definition(
                 "workspace_create",
-                "Provision a dedicated remote Buildr workspace for this session's bound project. Empty projects get a real empty directory, not a fake repository. Costs compute; binds it durably. Poll workspace_status until ready, then repo_clone an existing repository (or workspace_clone for a repository project).",
+                "Agent Chat: attach this session to its bot's persistent workspace, shared by the bot's sessions (no new compute; a hibernated one is woken), returning its status and checkouts; only when the bot has none for this Buildr connection is one provisioned. Other sessions: provision a dedicated workspace for this session's project. Empty projects get a real empty directory, not a fake repository. Costs compute; binds it durably. Poll workspace_status until ready, then repo_clone an existing repository (or workspace_clone for a repository project).",
                 json!({"name":string}),
                 &[],
             ),
@@ -1690,13 +1919,13 @@ impl ToolExecutor {
             ),
             definition(
                 "workspace_wake",
-                "Wake the bound workspace. Requires provisioning permission and may incur compute cost.",
+                "Wake the bound workspace (in Agent Chat, the bot's shared workspace). Requires provisioning permission and may incur compute cost.",
                 json!({}),
                 &[],
             ),
             definition(
                 "workspace_hibernate",
-                "Hibernate the bound workspace, stopping running apps and revoking public exposure.",
+                "Hibernate the bound workspace (in Agent Chat, the bot's shared workspace, for all its sessions), stopping running apps and revoking public exposure.",
                 json!({}),
                 &[],
             ),

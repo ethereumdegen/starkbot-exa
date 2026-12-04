@@ -74,6 +74,8 @@ struct Fake {
     transcript: Mutex<Vec<Message>>,
     workspace: Option<Uuid>,
     tools: Mutex<Vec<ToolCall>>,
+    /// Dirs of checkouts other sessions cloned into the shared workspace.
+    shared: Vec<&'static str>,
 }
 impl Fake {
     fn new(transcript: Vec<Message>, workspace: Option<Uuid>) -> Self {
@@ -81,6 +83,7 @@ impl Fake {
             transcript: Mutex::new(transcript),
             workspace,
             tools: Mutex::new(vec![]),
+            shared: vec![],
         }
     }
     fn transcript(&self) -> Vec<Message> {
@@ -104,6 +107,13 @@ impl Runtime for Fake {
     }
     async fn workspace_id(&self) -> Result<Option<Uuid>> {
         Ok(self.workspace)
+    }
+    async fn checkout_target(&self, call: &ToolCall) -> Result<Option<(Uuid, String)>> {
+        // Mirrors resolution: `repo` names a checkout by dir or owner/name.
+        let requested = call.arguments["repo"].as_str().map(|repo| repo.rsplit('/').next().unwrap());
+        Ok(self.workspace.zip(
+            requested.and_then(|dir| self.shared.iter().find(|shared| **shared == dir)).map(|dir| dir.to_string()),
+        ))
     }
     async fn tool(&self, call: &ToolCall, _cancel: &CancellationToken) -> Result<ToolAction> {
         self.tools.lock().unwrap().push(call.clone());
@@ -496,4 +506,61 @@ async fn two_clones_in_one_batch_each_get_agents_md_and_skills_exactly_once() {
             .all(|m| !m.is_error),
         "no bootstrap call may be refused"
     );
+}
+
+#[tokio::test]
+async fn first_target_of_a_shared_checkout_this_session_did_not_clone_bootstraps_it_once() {
+    let workspace = Uuid::new_v4();
+    // This session attached to the bot's workspace, where another session cloned reclipr.
+    let loaded = user("Earlier", Some(json!({"compacted":true,"repo_context":workspace})));
+    let provider = fake_provider(vec![
+        call("early_read", "read", json!({"repo":"ethereumdegen/reclipr","path":"README.md"})),
+        call("read_again", "read", json!({"repo":"reclipr","path":"README.md"})),
+        call("write", "write", json!({"repo":"reclipr","path":"B.md","content":"b"})),
+        text("done"),
+    ])
+    .await;
+    let mut runtime = Fake::new(vec![loaded, user("what is in reclipr?", None)], Some(workspace));
+    runtime.shared = vec!["reclipr"];
+    let outcome = run(
+        &config(&provider.url),
+        &runtime,
+        &tools(&["read", "write", "skill"]),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome.status, RunStatus::Succeeded);
+    let calls: Vec<(String, Value)> = runtime
+        .tools
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|c| (c.name.clone(), c.arguments.clone()))
+        .collect();
+    assert_eq!(
+        calls,
+        vec![
+            (
+                "read".into(),
+                json!({"repo":"reclipr","path":"AGENTS.md","offset":1,"limit":200})
+            ),
+            ("skill".into(), json!({"op":"list","repo":"reclipr"})),
+            ("read".into(), json!({"repo":"reclipr","path":"README.md"})),
+            ("write".into(), json!({"repo":"reclipr","path":"B.md","content":"b"})),
+        ],
+        "the first targeting call waits for one bootstrap; later calls run directly"
+    );
+    let transcript = runtime.transcript();
+    let refused = transcript
+        .iter()
+        .find(|m| m.tool_call_id.as_deref() == Some("early_read"))
+        .unwrap();
+    assert!(refused.is_error && refused.text.contains("not loaded the instructions"), "{}", refused.text);
+    let markers = transcript
+        .iter()
+        .filter_map(|m| m.provider_data.as_ref())
+        .filter(|v| v.get("checkout_context").is_some())
+        .count();
+    assert_eq!(markers, 1);
 }

@@ -304,6 +304,9 @@ fn context(id: Uuid) -> ToolContext {
         workspace_id: Some(id),
         branch: None,
         checkouts: vec![],
+        bot_session: false,
+        bot_workspace: None,
+        shared_workspace: false,
     }
 }
 #[tokio::test]

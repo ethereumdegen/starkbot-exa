@@ -1,4 +1,4 @@
-//! Session checkouts (`repo_clone`) against the loopback Buildr simulator: real
+//! Workspace checkouts (`repo_clone`) against the loopback Buildr simulator: real
 //! local git checkouts and the real remote helper behind Buildr's HTTP routes.
 use super::*;
 use crate::testing::FakeBuildr;
@@ -9,6 +9,9 @@ struct Sink {
     saved: Mutex<Option<Value>>,
     recorded: Mutex<Vec<(Uuid, Checkout)>>,
     branches: Mutex<Vec<(Uuid, Checkout)>>,
+    leases: Mutex<Vec<(Uuid, Checkout)>>,
+    attached: Mutex<Vec<Uuid>>,
+    retired: Mutex<Vec<Uuid>>,
 }
 #[async_trait]
 impl RemoteEvents for Sink {
@@ -33,22 +36,48 @@ impl RemoteEvents for Sink {
         self.branches.lock().unwrap().push((workspace, checkout.clone()));
         Ok(())
     }
+    async fn take_checkout_lease(&self, workspace: Uuid, checkout: &Checkout) -> Result<()> {
+        self.leases.lock().unwrap().push((workspace, checkout.clone()));
+        Ok(())
+    }
+    async fn attach_workspace(&self, workspace: Uuid) -> Result<Vec<Checkout>> {
+        self.attached.lock().unwrap().push(workspace);
+        Ok(vec![checkout("ethereumdegen/reclipr", "reclipr", None)])
+    }
+    async fn retire_bot_workspace(&self, workspace: Uuid) -> Result<()> {
+        self.retired.lock().unwrap().push(workspace);
+        Ok(())
+    }
 }
 fn tool(name: &str, arguments: Value) -> ToolCall {
     ToolCall { id: format!("call-{}", Uuid::new_v4().simple()), name: name.into(), arguments }
 }
+const SESSION: Uuid = Uuid::from_u128(7);
 fn session(workspace: Option<Uuid>, checkouts: Vec<Checkout>) -> ToolContext {
     ToolContext {
-        session_id: Uuid::from_u128(7),
+        session_id: SESSION,
         run_id: Uuid::new_v4(),
         repo: String::new(),
         workspace_id: workspace,
         branch: None,
         checkouts,
+        bot_session: false,
+        bot_workspace: None,
+        shared_workspace: false,
     }
 }
+/// A recorded checkout cloned from the simulator's `main`, with a free lease.
 fn checkout(repo: &str, dir: &str, branch: Option<String>) -> Checkout {
-    Checkout { repo: repo.into(), dir: dir.into(), branch }
+    Checkout {
+        repo: repo.into(),
+        dir: dir.into(),
+        branch,
+        default_branch: Some("main".into()),
+        lease_session_id: None,
+    }
+}
+fn leased(checkout: Checkout, holder: Uuid) -> Checkout {
+    Checkout { lease_session_id: Some(holder), ..checkout }
 }
 fn executor(fake: &FakeBuildr) -> ToolExecutor {
     ToolExecutor::new(BuildrClient::new(&fake.url, "test-only-key").unwrap())
@@ -169,7 +198,8 @@ async fn fresh_clone_is_recorded_once_and_read_only_tools_never_create_a_branch(
     let refused = run(&executor, &tool("read", json!({"path":"README.md","repo":"acme/secret"})), &context, &sink).await.unwrap_err();
     assert!(refused.to_string().contains("not a repository checkout of this session"), "{refused}");
     let listed = run(&executor, &tool("repo_list", json!({})), &context, &sink).await.unwrap();
-    assert_eq!(listed.content["checkouts"], json!([{"repo":"ethereumdegen/reclipr","dir":"reclipr","branch":null}]));
+    assert_eq!(listed.content["checkouts"], json!([{"repo":"ethereumdegen/reclipr","dir":"reclipr","branch":null,"default_branch":"main","lease_session_id":null}]));
+    assert!(sink.leases.lock().unwrap().is_empty(), "read tools never take the lease");
 }
 
 #[tokio::test]
@@ -254,7 +284,7 @@ async fn first_commit_lazily_creates_the_session_branch_and_push_is_restricted_t
     fake.seed_checkout("ethereumdegen/reclipr", "reclipr");
     let executor = executor(&fake);
     let sink = Sink::default();
-    let fresh = session(Some(fake.workspace), vec![checkout("ethereumdegen/reclipr", "reclipr", None)]);
+    let fresh = session(Some(fake.workspace), vec![leased(checkout("ethereumdegen/reclipr", "reclipr", None), SESSION)]);
     let branch = format!("starkbot/{}", fresh.session_id);
     let early = run(&executor, &tool("git", json!({"op":"push","repo":"reclipr"})), &fresh, &sink).await.unwrap_err();
     assert!(early.to_string().contains("commit first"), "{early}");
@@ -272,9 +302,10 @@ async fn first_commit_lazily_creates_the_session_branch_and_push_is_restricted_t
     assert_eq!(fake.git("reclipr", &["symbolic-ref", "--short", "HEAD"]), branch);
     assert_eq!(fake.git("reclipr", &["log", "-1", "--format=%s"]), "Add notes");
     assert_eq!(fake.git("reclipr", &["rev-parse", "main"]), fake.git("reclipr", &["rev-parse", "HEAD~1"]), "main is untouched");
-    assert_eq!(sink.branches.lock().unwrap().clone(), vec![(fake.workspace, checkout("ethereumdegen/reclipr", "reclipr", Some(branch.clone())))]);
+    assert_eq!(sink.branches.lock().unwrap().clone(), vec![(fake.workspace, leased(checkout("ethereumdegen/reclipr", "reclipr", Some(branch.clone())), SESSION))]);
+    assert!(sink.leases.lock().unwrap().is_empty(), "the holder never re-takes its lease");
 
-    let bound = session(Some(fake.workspace), vec![checkout("ethereumdegen/reclipr", "reclipr", Some(branch.clone()))]);
+    let bound = session(Some(fake.workspace), vec![leased(checkout("ethereumdegen/reclipr", "reclipr", Some(branch.clone())), SESSION)]);
     std::fs::write(fake.dir("reclipr").join("NOTES.md"), "more\n").unwrap();
     let again = run(&executor, &tool("git", json!({"op":"commit","message":"More notes"})), &bound, &sink).await.unwrap();
     assert_eq!(again.content["branch_created"], false);
@@ -284,11 +315,24 @@ async fn first_commit_lazily_creates_the_session_branch_and_push_is_restricted_t
     let pushed = run(&executor, &tool("git", json!({"op":"push"})), &bound, &sink).await.unwrap();
     assert!(!pushed.is_error, "{:?}", pushed.content);
     assert_eq!(fake.state.lock().unwrap().pushed, vec![("reclipr".to_owned(), branch.clone())]);
-    // Moving the checkout off the recorded branch fails verification before any effect.
+    // A clean tree left on the default branch (e.g. by an interrupted lease switch) is put
+    // back on the holder's own branch instead of wedging every later call.
     fake.git("reclipr", &["switch", "main"]);
+    let resumed = run(&executor, &tool("git", json!({"op":"push"})), &bound, &sink).await.unwrap();
+    assert!(!resumed.is_error, "{:?}", resumed.content);
+    assert_eq!(fake.git("reclipr", &["symbolic-ref", "--short", "HEAD"]), branch);
+    assert_eq!(fake.state.lock().unwrap().pushed.len(), 2);
+    // A dirty tree is never switched, and a checkout moved to any other branch fails
+    // verification before any effect.
+    fake.git("reclipr", &["switch", "main"]);
+    std::fs::write(fake.dir("reclipr").join("wip.txt"), "wip\n").unwrap();
+    let dirty = run(&executor, &tool("git", json!({"op":"push"})), &bound, &sink).await.unwrap_err();
+    assert!(dirty.to_string().contains("uncommitted"), "{dirty}");
+    std::fs::remove_file(fake.dir("reclipr").join("wip.txt")).unwrap();
+    fake.git("reclipr", &["switch", "-c", "feature"]);
     let moved = run(&executor, &tool("git", json!({"op":"push"})), &bound, &sink).await.unwrap_err();
     assert!(moved.to_string().contains("verification"), "{moved}");
-    assert_eq!(fake.state.lock().unwrap().pushed.len(), 1);
+    assert_eq!(fake.state.lock().unwrap().pushed.len(), 2);
 }
 
 #[tokio::test]
@@ -309,4 +353,160 @@ async fn empty_project_dir_stays_verifiable_beside_checkouts_and_diff_selects_a_
     let empty = executor.diff(&context, Some("app")).await.unwrap();
     assert_eq!(empty.content["diff"], Value::Null);
     assert!(executor.diff(&context, Some("other/repo")).await.is_err());
+}
+
+const OTHER: Uuid = Uuid::from_u128(8);
+fn as_session(id: Uuid, checkouts: Vec<Checkout>, workspace: Uuid) -> ToolContext {
+    ToolContext { session_id: id, ..session(Some(workspace), checkouts) }
+}
+
+#[tokio::test]
+async fn shared_checkout_lease_refuses_a_dirty_foreign_tree_and_switches_branches_on_transfer() {
+    let fake = FakeBuildr::start().await;
+    fake.seed_checkout("ethereumdegen/reclipr", "reclipr");
+    let executor = executor(&fake);
+    let sink = Sink::default();
+    let (mine, theirs) = (format!("starkbot/{SESSION}"), format!("starkbot/{OTHER}"));
+    let base = checkout("ethereumdegen/reclipr", "reclipr", None);
+    // SESSION holds the lease and leaves uncommitted work in the shared tree.
+    let holder = as_session(SESSION, vec![leased(base.clone(), SESSION)], fake.workspace);
+    let wrote = run(&executor, &tool("write", json!({"path":"NOTES.md","content":"A\n"})), &holder, &sink).await.unwrap();
+    assert!(!wrote.is_error, "{:?}", wrote.content);
+
+    // Another session reads the current tree but cannot mutate it.
+    let other = as_session(OTHER, vec![leased(base.clone(), SESSION)], fake.workspace);
+    let read = run(&executor, &tool("read", json!({"path":"NOTES.md"})), &other, &sink).await.unwrap();
+    assert_eq!(read.content["content"], "A\n");
+    for call in [tool("write", json!({"path":"B.md","content":"B\n"})), tool("bash", json!({"cmd":"touch B.md"})),
+        tool("git", json!({"op":"commit","message":"B"}))] {
+        let refused = run(&executor, &call, &other, &sink).await.unwrap_err().to_string();
+        assert!(refused.contains(&SESSION.to_string()) && refused.contains("uncommitted"), "{refused}");
+    }
+    assert!(!fake.dir("reclipr").join("B.md").exists());
+    assert!(sink.leases.lock().unwrap().is_empty() && sink.branches.lock().unwrap().is_empty());
+    assert!(fake.requests_to("POST", "/git").is_empty());
+
+    // Once the holder commits (clean tree on its own branch), the lease transfers and the
+    // tree returns to the default branch for a session without its own branch.
+    let committed = run(&executor, &tool("git", json!({"op":"commit","message":"A notes"})), &holder, &sink).await.unwrap();
+    assert!(!committed.is_error, "{:?}", committed.content);
+    assert_eq!(fake.git("reclipr", &["symbolic-ref", "--short", "HEAD"]), mine);
+    let wrote = run(&executor, &tool("write", json!({"path":"B.md","content":"B\n"})), &other, &sink).await.unwrap();
+    assert!(!wrote.is_error, "{:?}", wrote.content);
+    assert_eq!(sink.leases.lock().unwrap().clone(), vec![(fake.workspace, leased(base.clone(), SESSION))], "compare-and-set names the previous holder");
+    assert_eq!(fake.git("reclipr", &["symbolic-ref", "--short", "HEAD"]), "main");
+    assert!(!fake.dir("reclipr").join("NOTES.md").exists(), "the other session's commit stays on its branch");
+    let other = as_session(OTHER, vec![leased(base.clone(), OTHER)], fake.workspace);
+    let committed = run(&executor, &tool("git", json!({"op":"commit","message":"B notes"})), &other, &sink).await.unwrap();
+    assert_eq!(committed.content["branch"], theirs);
+    assert_eq!(fake.git("reclipr", &["symbolic-ref", "--short", "HEAD"]), theirs);
+    assert_eq!(fake.git("reclipr", &["log", "-2", "--format=%s", &theirs]), "B notes\nAdd clip trimming", "branches stay per session");
+    assert_eq!(fake.git("reclipr", &["log", "-1", "--format=%s", &mine]), "A notes");
+
+    // The first session takes the clean tree back onto its own branch.
+    let holder = as_session(SESSION, vec![leased(checkout("ethereumdegen/reclipr", "reclipr", Some(mine.clone())), OTHER)], fake.workspace);
+    let wrote = run(&executor, &tool("write", json!({"path":"MORE.md","content":"A2\n"})), &holder, &sink).await.unwrap();
+    assert!(!wrote.is_error, "{:?}", wrote.content);
+    assert_eq!(fake.git("reclipr", &["symbolic-ref", "--short", "HEAD"]), mine);
+    assert_eq!(sink.leases.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn agent_chat_workspace_create_attaches_to_the_bot_workspace_without_provisioning() {
+    let fake = FakeBuildr::start().await;
+    fake.state.lock().unwrap().status = "hibernated".into();
+    let executor = executor(&fake);
+    let sink = Sink::default();
+    let context = ToolContext { bot_session: true, bot_workspace: Some(fake.workspace), ..session(None, vec![]) };
+    let call = tool("workspace_create", json!({}));
+    assert_eq!(approval_target(&call, &context), json!({"bot_workspace":fake.workspace}));
+    let attached = run(&executor, &call, &context, &sink).await.unwrap();
+    assert!(!attached.is_error, "{:?}", attached.content);
+    assert_eq!(attached.content["attached"], true);
+    assert_eq!(attached.content["workspace_id"], json!(fake.workspace));
+    assert_eq!(attached.content["checkouts"][0]["repo"], "ethereumdegen/reclipr");
+    assert_eq!(*sink.attached.lock().unwrap(), vec![fake.workspace]);
+    assert!(fake.requests_to("POST", "/api/v1/workspaces").is_empty(), "no new compute");
+    assert_eq!(fake.requests_to("POST", "/wake").len(), 1, "a hibernated bot workspace is woken");
+    // A dedicated workspace is never silently swapped for the bot's.
+    let dedicated = ToolContext { workspace_id: Some(Uuid::new_v4()), ..context.clone() };
+    let refused = run(&executor, &tool("workspace_create", json!({})), &dedicated, &sink).await.unwrap_err();
+    assert!(refused.to_string().contains("dedicated workspace"), "{refused}");
+    // Without a reusable bot workspace a new one is provisioned.
+    let fresh = ToolContext { bot_workspace: None, ..context.clone() };
+    assert_eq!(approval_target(&tool("workspace_create", json!({})), &fresh), json!({"bot_workspace":null}));
+    let created = run(&executor, &tool("workspace_create", json!({})), &fresh, &sink).await.unwrap();
+    assert!(!created.is_error, "{:?}", created.content);
+    assert_eq!(fake.requests_to("POST", "/api/v1/workspaces").len(), 1);
+    // Legacy sessions keep their binding shape.
+    assert_eq!(approval_target(&tool("workspace_create", json!({})), &session(None, vec![])), Value::Null);
+}
+
+fn shared(id: Uuid, checkouts: Vec<Checkout>, workspace: Uuid) -> ToolContext {
+    ToolContext { shared_workspace: true, bot_session: true, bot_workspace: Some(workspace), ..as_session(id, checkouts, workspace) }
+}
+
+#[tokio::test]
+async fn shared_workspaces_never_publish_and_shell_waits_for_other_sessions_leases() {
+    let fake = FakeBuildr::start().await;
+    fake.seed_checkout("ethereumdegen/reclipr", "reclipr");
+    fake.seed_checkout("acme/api", "api");
+    let executor = executor(&fake);
+    let sink = Sink::default();
+    // Publication would turn the shared app directory into one session's repository.
+    let context = shared(SESSION, vec![], fake.workspace);
+    let publish = json!({"installation_id":42,"name":"new-app","commit_message":"Publish","expected_snapshot":"a".repeat(64)});
+    for call in [tool("publication_snapshot", json!({})), tool("publish_repository", publish)] {
+        let refused = run(&executor, &call, &context, &sink).await.unwrap_err().to_string();
+        assert!(refused.contains("dedicated workspace"), "{refused}");
+    }
+    // Shell can reach any directory: while another session leases reclipr, bash/build/
+    // test/serve are refused in app and in other checkouts alike.
+    let (reclipr, api) = (checkout("ethereumdegen/reclipr", "reclipr", None), checkout("acme/api", "api", None));
+    let context = shared(SESSION, vec![leased(reclipr.clone(), OTHER), api.clone()], fake.workspace);
+    for (name, arguments) in [("bash", json!({"cmd":"rm -rf ../reclipr","repo":"app"})), ("bash", json!({"cmd":"ls","repo":"api"})),
+        ("serve", json!({"cmd":"npm start","repo":"api"})), ("serve", json!({"cmd":"npm start","repo":"app"}))] {
+        let refused = run(&executor, &tool(name, arguments), &context, &sink).await.unwrap_err().to_string();
+        assert!(refused.contains(&OTHER.to_string()) && refused.contains("reclipr"), "{name}: {refused}");
+    }
+    assert!(fake.requests_to("POST", "/exec").is_empty() && sink.leases.lock().unwrap().is_empty(), "nothing ran");
+    // Typed file tools stay scoped to their own checkout and take its lease.
+    let wrote = run(&executor, &tool("write", json!({"path":"NOTES.md","content":"x\n","repo":"api"})), &context, &sink).await.unwrap();
+    assert!(!wrote.is_error, "{:?}", wrote.content);
+    // With no foreign lease, shell runs and takes the target checkout's lease.
+    let context = shared(SESSION, vec![reclipr.clone(), leased(api.clone(), SESSION)], fake.workspace);
+    let ran = run(&executor, &tool("bash", json!({"cmd":"git add -A && git -c user.name=t -c user.email=t@x commit -qm notes","repo":"api"})), &context, &sink).await.unwrap();
+    assert!(!ran.is_error, "{:?}", ran.content);
+    let ran = run(&executor, &tool("bash", json!({"cmd":"ls","repo":"reclipr"})), &context, &sink).await.unwrap();
+    assert!(!ran.is_error, "{:?}", ran.content);
+    assert_eq!(sink.leases.lock().unwrap().iter().map(|(_, c)| c.dir.as_str()).collect::<Vec<_>>(), ["api", "reclipr"]);
+}
+
+#[tokio::test]
+async fn a_free_lease_on_a_dirty_tree_is_never_taken() {
+    let fake = FakeBuildr::start().await;
+    fake.seed_checkout("ethereumdegen/reclipr", "reclipr");
+    std::fs::write(fake.dir("reclipr").join("stray.txt"), "left behind\n").unwrap();
+    let executor = executor(&fake);
+    let sink = Sink::default();
+    let context = as_session(SESSION, vec![checkout("ethereumdegen/reclipr", "reclipr", None)], fake.workspace);
+    for call in [tool("write", json!({"path":"B.md","content":"b\n"})), tool("git", json!({"op":"commit","message":"take it"}))] {
+        let refused = run(&executor, &call, &context, &sink).await.unwrap_err().to_string();
+        assert!(refused.contains("outside any working-tree lease"), "{refused}");
+    }
+    assert!(sink.leases.lock().unwrap().is_empty());
+    assert!(!fake.dir("reclipr").join("B.md").exists());
+}
+
+#[tokio::test]
+async fn an_attach_approval_never_provisions_when_the_bot_workspace_was_deleted() {
+    let fake = FakeBuildr::start().await;
+    fake.state.lock().unwrap().status = "deleted".into();
+    let executor = executor(&fake);
+    let sink = Sink::default();
+    let context = ToolContext { bot_session: true, bot_workspace: Some(fake.workspace), ..session(None, vec![]) };
+    let error = run(&executor, &tool("workspace_create", json!({})), &context, &sink).await.unwrap_err().to_string();
+    assert!(error.contains("call workspace_create again"), "{error}");
+    assert_eq!(*sink.retired.lock().unwrap(), vec![fake.workspace]);
+    assert!(fake.requests_to("POST", "/api/v1/workspaces").is_empty(), "the attach approval provisions nothing");
 }

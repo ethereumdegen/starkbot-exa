@@ -599,36 +599,85 @@ pub async fn insert_run(
 }
 
 /// Durable tool binding of a session: its project repository/branch, bound
-/// workspace and the authoritative checkouts this session cloned into it.
+/// workspace and that workspace's authoritative checkouts, plus the bot workspace
+/// this run's pinned Buildr connection may attach an Agent Chat session to.
 pub async fn tool_context(
     tx: &mut Transaction<'_, Postgres>,
     session_id: Uuid,
     run_id: Uuid,
 ) -> Result<starkbot_core::ToolContext> {
-    let row = sqlx::query("SELECT repo,workspace_id,branch FROM sessions WHERE id=$1")
+    let row = sqlx::query("SELECT s.project_id,s.repo,s.workspace_id,s.branch,s.bot_workspace,(p.is_agent_context AND p.source_kind='empty' AND s.repo='') AS bot_session FROM sessions s JOIN projects p ON p.id=s.project_id WHERE s.id=$1")
         .bind(session_id).fetch_one(&mut **tx).await?;
-    let workspace_id: Option<Uuid> = row.try_get("workspace_id")?;
+    let mut workspace_id: Option<Uuid> = row.try_get("workspace_id")?;
+    let bot_session: bool = row.try_get("bot_session")?;
+    let shared_workspace: bool = row.try_get("bot_workspace")?;
+    let bot_workspace = if bot_session {
+        reusable_bot_workspace(tx, row.try_get("project_id")?, run_id).await?
+    } else {
+        None
+    };
+    // A run never uses a shared workspace its pinned Buildr connection may not reuse
+    // (created by a revoked or replaced connection): tools see no binding, and
+    // workspace_create re-attaches or provisions. Read-only API views (nil run) keep it.
+    if shared_workspace && !run_id.is_nil() && workspace_id != bot_workspace {
+        workspace_id = None;
+    }
     Ok(starkbot_core::ToolContext {
         session_id,
         run_id,
         repo: row.try_get("repo")?,
         workspace_id,
         branch: row.try_get("branch")?,
-        checkouts: session_checkouts(tx, session_id, workspace_id).await?,
+        checkouts: workspace_checkouts(tx, session_id, workspace_id).await?,
+        bot_session,
+        bot_workspace,
+        shared_workspace,
     })
 }
-/// Checkouts of `session_id` recorded in its bound workspace, oldest first.
-pub async fn session_checkouts(
+/// The bot workspace of an agent-context project, only when it was created by the
+/// exact live Buildr connection `run_id` is pinned to; other runs create a new one.
+pub async fn reusable_bot_workspace(
+    tx: &mut Transaction<'_, Postgres>,
+    project_id: Uuid,
+    run_id: Uuid,
+) -> Result<Option<Uuid>> {
+    Ok(sqlx::query_scalar("SELECT b.workspace_id FROM bot_workspaces b JOIN runs r ON r.id=$2 AND r.project_id=b.project_id AND r.integration_id=b.integration_id AND r.integration_version=b.integration_version JOIN project_integrations k ON k.project_id=b.project_id AND k.id=b.integration_id AND k.version=b.integration_version AND k.kind='buildr' AND k.revoked_at IS NULL WHERE b.project_id=$1")
+        .bind(project_id).bind(run_id).fetch_optional(&mut **tx).await?)
+}
+/// Checkouts of `workspace_id`, oldest first, seen by `session_id`: its own branch in
+/// each and who holds each working-tree lease.
+pub async fn workspace_checkouts(
     tx: &mut Transaction<'_, Postgres>,
     session_id: Uuid,
     workspace_id: Option<Uuid>,
 ) -> Result<Vec<starkbot_core::Checkout>> {
     let Some(workspace_id) = workspace_id else { return Ok(Vec::new()) };
-    sqlx::query("SELECT repo,dir,branch FROM session_checkouts WHERE session_id=$1 AND workspace_id=$2 ORDER BY created_at,dir")
+    sqlx::query("SELECT w.repo,w.dir,b.branch,w.default_branch,w.lease_session_id FROM workspace_checkouts w LEFT JOIN checkout_branches b ON b.workspace_id=w.workspace_id AND b.dir=w.dir AND b.session_id=$1 WHERE w.workspace_id=$2 ORDER BY w.created_at,w.dir")
         .bind(session_id).bind(workspace_id).fetch_all(&mut **tx).await?
         .iter()
-        .map(|row| Ok(starkbot_core::Checkout { repo: row.try_get("repo")?, dir: row.try_get("dir")?, branch: row.try_get("branch")? }))
+        .map(|row| Ok(starkbot_core::Checkout {
+            repo: row.try_get("repo")?,
+            dir: row.try_get("dir")?,
+            branch: row.try_get("branch")?,
+            default_branch: row.try_get("default_branch")?,
+            lease_session_id: row.try_get("lease_session_id")?,
+        }))
         .collect()
+}
+/// Explicit per-workspace run guard: serializes on `workspace_id` and reports whether a
+/// run other than `run_id` is running in a session bound to it. The global scheduler
+/// lease already admits one root run; this keeps shared workspaces serialized if not.
+pub async fn workspace_busy(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace_id: Uuid,
+    run_id: Uuid,
+) -> Result<bool> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
+        .bind(format!("starkbot:workspace:{workspace_id}"))
+        .execute(&mut **tx)
+        .await?;
+    Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sessions s JOIN runs r ON r.project_id=s.project_id AND r.session_id=s.id WHERE s.workspace_id=$1 AND r.status='running' AND r.id<>$2)")
+        .bind(workspace_id).bind(run_id).fetch_one(&mut **tx).await?)
 }
 
 pub async fn approval_binding(

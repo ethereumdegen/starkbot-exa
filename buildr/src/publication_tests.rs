@@ -172,7 +172,7 @@ async fn prepared_publication_reuses_idempotency_after_lost_admission_acknowledg
         }
     });
     let executor=ToolExecutor::new(BuildrClient::new(&format!("http://{address}"),"test-key").unwrap());
-    let context=ToolContext{session_id:session,run_id:Uuid::new_v4(),workspace_id:Some(workspace),repo:String::new(),branch:None,checkouts:vec![]};
+    let context=ToolContext{session_id:session,run_id:Uuid::new_v4(),workspace_id:Some(workspace),repo:String::new(),branch:None,checkouts:vec![],bot_session:false,bot_workspace:None,shared_workspace:false};
     let call=call("publish_repository",arguments());
     assert!(executor.execute(&call,&context,&CancellationToken::new(),&sink).await.is_err());
     let result=executor.execute(&call,&context,&CancellationToken::new(),&sink).await.unwrap();
@@ -190,7 +190,7 @@ async fn installation_discovery_does_not_require_or_provision_workspace() {
         socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
     });
     let executor=ToolExecutor::new(BuildrClient::new(&format!("http://{address}"),"test-key").unwrap());
-    let context=ToolContext{session_id:Uuid::new_v4(),run_id:Uuid::new_v4(),workspace_id:None,repo:String::new(),branch:None,checkouts:vec![]};
+    let context=ToolContext{session_id:Uuid::new_v4(),run_id:Uuid::new_v4(),workspace_id:None,repo:String::new(),branch:None,checkouts:vec![],bot_session:false,bot_workspace:None,shared_workspace:false};
     let sink=Events{saved:Mutex::new(None)};
     let result=executor.execute(&call("github_installations",json!({})),&context,&CancellationToken::new(),&sink).await.unwrap();
     assert!(!result.is_error);assert_eq!(result.content[0]["id"],42);server.await.unwrap();
@@ -219,7 +219,7 @@ async fn missing_creation_grant_resumes_known_publication_by_get_only() {
         }
     });
     let executor=ToolExecutor::new(BuildrClient::new(&format!("http://{address}"),"test-key").unwrap());
-    let context=ToolContext{session_id:session,run_id:Uuid::new_v4(),workspace_id:Some(workspace),repo:String::new(),branch:None,checkouts:vec![]};
+    let context=ToolContext{session_id:session,run_id:Uuid::new_v4(),workspace_id:Some(workspace),repo:String::new(),branch:None,checkouts:vec![],bot_session:false,bot_workspace:None,shared_workspace:false};
     let publication_call=call("publish_repository",arguments());
     let blocked=executor.execute(&publication_call,&context,&CancellationToken::new(),&sink).await.unwrap();
     assert!(!blocked.is_error);assert_eq!(blocked.content["publication"]["code"],"repository_creation_permission_required");
@@ -238,7 +238,7 @@ async fn unknown_creation_never_permits_changed_destination_or_new_create() {
         "publication":{"id":Uuid::new_v4(),"status":"needs_reconciliation","phase":"creating","repository_id":null}});
     let sink=PublicationEvents{state:Mutex::new(state.clone()),bound:Mutex::new(vec![])};
     let executor=ToolExecutor::new(BuildrClient::new("http://127.0.0.1:9","test-key").unwrap());
-    let context=ToolContext{session_id:session,run_id:Uuid::new_v4(),workspace_id:Some(workspace),repo:String::new(),branch:None,checkouts:vec![]};
+    let context=ToolContext{session_id:session,run_id:Uuid::new_v4(),workspace_id:Some(workspace),repo:String::new(),branch:None,checkouts:vec![],bot_session:false,bot_workspace:None,shared_workspace:false};
     let mut changed=arguments();changed["name"]=json!("different-name");
     let error=executor.execute(&call("publish_repository",changed),&context,&CancellationToken::new(),&sink).await.unwrap_err();
     assert!(error.to_string().contains("publication already owns this source"),"{error}");
@@ -270,7 +270,7 @@ async fn authoritative_precreation_rejection_allows_new_approved_destination_pre
         socket.write_all(format!("HTTP/1.1 202 Accepted\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
     });
     let executor=ToolExecutor::new(BuildrClient::new(&format!("http://{address}"),"test-key").unwrap());
-    let context=ToolContext{session_id:session,run_id:Uuid::new_v4(),workspace_id:Some(workspace),repo:String::new(),branch:None,checkouts:vec![]};
+    let context=ToolContext{session_id:session,run_id:Uuid::new_v4(),workspace_id:Some(workspace),repo:String::new(),branch:None,checkouts:vec![],bot_session:false,bot_workspace:None,shared_workspace:false};
     let mut changed=arguments();changed["name"]=json!("different-name");
     let result=executor.execute(&call("publish_repository",changed),&context,&CancellationToken::new(),&sink).await.unwrap();
     assert!(!result.is_error);assert_eq!(sink.state.lock().unwrap()["previous_operation_id"],json!(operation));
