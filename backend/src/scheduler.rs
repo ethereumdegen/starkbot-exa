@@ -172,7 +172,7 @@ async fn drive(state: AppState, session: starkbot_core::Session, fence: Fence) -
                 let prepared = async {
                     let base = if state.executor.is_some() {
                         format!(
-                            "{INSTRUCTIONS}{PUBLICATION_INSTRUCTIONS}{PUBLICATION_REAPPROVAL}\nWorkspace at run start: {}. Conversation does not require a workspace. If none is bound and the user requests remote coding, request workspace_create before reads or other workspace-bound tools; provisioning still requires runtime authorization. Never provision compute just to answer a conversational message.",
+                            "{INSTRUCTIONS}{REPOSITORY_INSTRUCTIONS}{PUBLICATION_INSTRUCTIONS}{PUBLICATION_REAPPROVAL}\nWorkspace at run start: {}. Conversation does not require a workspace. If none is bound and the user requests remote coding, request workspace_create before reads or other workspace-bound tools; provisioning still requires runtime authorization. Never provision compute just to answer a conversational message.",
                             session.workspace_id.map_or_else(|| "none".into(), |id| id.to_string())
                         )
                     } else {
@@ -286,7 +286,7 @@ pub(crate) fn tools_for_run(
     }
     tools
 }
-const PLAN_TOOLS: [&str; 15] = [
+const PLAN_TOOLS: [&str; 18] = [
     "read",
     "glob",
     "grep",
@@ -295,20 +295,24 @@ const PLAN_TOOLS: [&str; 15] = [
     "buildr_limits",
     "serve_logs",
     "github_installations",
+    "github_repos",
+    "repo_list",
     "browser",
     "workspace_create",
     "workspace_wake",
     "workspace_clone",
+    "repo_clone",
     "todo",
     "task",
     "skill",
 ];
 /// Runtime enforcement of plan mode: plan tools with a read or provisioning permission,
-/// plus `workspace_clone` (needed to read code) and `propose_plan`. Never creates approvals.
+/// plus `workspace_clone`/`repo_clone` (needed to read code) and `propose_plan`. Never creates approvals.
 pub(crate) fn plan_allows(name: &str, permission: &Permission) -> bool {
-    matches!(name, "propose_plan" | "workspace_clone")
+    matches!(name, "propose_plan" | "workspace_clone" | "repo_clone")
         || (PLAN_TOOLS.contains(&name) && matches!(permission, Permission::Read | Permission::Provision))
 }
+const REPOSITORY_INSTRUCTIONS: &str = "\nExisting-repository workflow: to work on an existing GitHub repository, resolve its exact owner/name with github_repos (read-only, no workspace needed; when the user says \"my ...\", prefer the repository under their personal account), ensure a workspace (workspace_create, then workspace_status until ready), clone it with repo_clone, then pass repo (owner/name or the returned dir) to read/glob/grep/write/edit/bash/build/test/serve/git. Use repo_list to recall checkouts. Read-only questions need no branch: inspect with git log/show and read. Commits go to the session branch starkbot/<session-id>, created by the first commit; push only pushes that branch. Report concrete evidence from tool results (commit SHA, subject, author, changed files) rather than guesses.";
 pub(crate) fn propose_plan_definition() -> starkbot_core::ToolDefinition {
     starkbot_core::ToolDefinition {
         name: "propose_plan".into(),

@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use sqlx::Row;
 use starkbot_agent::{Runtime, ToolAction};
 use starkbot_buildr::{IndeterminateError, RemoteError, RemoteEvents, ToolExecutor};
-use starkbot_core::{Message, Permission, Session, SessionMode, ToolCall, ToolContext, ToolResult};
+use starkbot_core::{Checkout, Message, Permission, Session, SessionMode, ToolCall, ToolContext, ToolResult};
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -107,15 +107,7 @@ impl RunRuntime {
     }
     pub(crate) async fn binding(&self) -> Result<ToolContext> {
         let mut tx = self.fence.transaction().await?;
-        let row = sqlx::query("SELECT repo,workspace_id,branch FROM sessions WHERE id=$1")
-            .bind(self.session.id).fetch_one(&mut *tx).await?;
-        Ok(ToolContext {
-            session_id: self.session.id,
-            run_id: self.fence.run_id,
-            repo: row.try_get("repo")?,
-            workspace_id: row.try_get("workspace_id")?,
-            branch: row.try_get("branch")?,
-        })
+        store::tool_context(&mut tx, self.session.id, self.fence.run_id).await
     }
     async fn complete(&self, call: &ToolCall, mut result: ToolResult) -> Result<ToolAction> {
         if self.state.shutdown.is_cancelled() {
@@ -422,7 +414,7 @@ impl Runtime for RunRuntime {
             "SELECT state FROM session_publications WHERE session_id=$1 AND state->>'stage'<>'succeeded'")
             .bind(self.session.id).fetch_optional(&mut *tx).await?;
         if transition.is_some() && !backend_tool && !matches!(call.name.as_str(),
-            "publish_repository" | "github_installations" | "workspace_status" | "workspace_wake" | "buildr_limits") {
+            "publish_repository" | "github_installations" | "github_repos" | "repo_list" | "workspace_status" | "workspace_wake" | "buildr_limits") {
             tx.commit().await?;
             return self.complete(call, ToolResult::error(
                 "An empty-to-repository publication is unresolved. Ordinary source tools are fenced. Resolve the reported dependency and call publish_repository with its exact saved arguments to observe/resume; do not initialize Git or clone manually.")).await;
@@ -493,7 +485,7 @@ impl Runtime for RunRuntime {
             .map_err(|e| anyhow::anyhow!("{}", e.2))?;
         let policy = store::intersect_policy(&self.session.policy, &project_policy);
         if (!policy.allows(&permission) || permission == Permission::RepositoryPublish) && !recovering {
-            let binding = store::approval_binding(&mut tx, self.fence.run_id, &context).await?;
+            let binding = store::approval_binding(&mut tx, self.fence.run_id, &context, call).await?;
             let approval_digest = store::digest(&json!({"call":call,"binding":binding}))?;
             let approval =
                 sqlx::query("SELECT * FROM approvals WHERE run_id=$1 AND call_id=$2 FOR UPDATE")
@@ -746,17 +738,9 @@ impl RemoteEvents for ToolSink<'_> {
                     approval.try_get::<Option<String>,_>("approver_credential_kind")?.as_deref()).await? {
                     bail!("exact-action approver authority was revoked before dispatch");
                 }
-                let row = sqlx::query("SELECT repo,workspace_id,branch FROM sessions WHERE id=$1")
-                    .bind(self.runtime.session.id).fetch_one(&mut *tx).await?;
-                let context = ToolContext {
-                    session_id: self.runtime.session.id,
-                    run_id: self.runtime.fence.run_id,
-                    repo: row.try_get("repo")?,
-                    workspace_id: row.try_get("workspace_id")?,
-                    branch: row.try_get("branch")?,
-                };
+                let context = store::tool_context(&mut tx, self.runtime.session.id, self.runtime.fence.run_id).await?;
                 let binding =
-                    store::approval_binding(&mut tx, self.runtime.fence.run_id, &context).await?;
+                    store::approval_binding(&mut tx, self.runtime.fence.run_id, &context, &call).await?;
                 let digest = store::digest(&json!({"call":call,"binding":binding}))?;
                 if approval.try_get::<String, _>("status")? != "consumed"
                     || approval.try_get::<chrono::DateTime<chrono::Utc>, _>("expires_at")?
@@ -863,6 +847,52 @@ impl RemoteEvents for ToolSink<'_> {
             .bind(self.runtime.session.id).execute(&mut *tx).await?;
         store::append_event(&mut tx,self.runtime.fence.run_id,"repository_bound",
             json!({"workspace_id":id,"repo":repo,"branch":branch,"publication_id":publication["id"],"repository_id":publication["repository_id"],"observed_remote_sha":publication["observed_remote_sha"]})).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+    async fn record_checkout(&self, workspace_id: Uuid, checkout: &Checkout) -> Result<()> {
+        let runtime = self.runtime;
+        let mut tx = runtime.fence.transaction().await?;
+        // Authority comes only from this run's own journaled repo_clone of that repository
+        // into the session's still-bound workspace of an empty-project session.
+        let session = sqlx::query("SELECT repo,workspace_id FROM sessions WHERE id=$1 FOR UPDATE")
+            .bind(runtime.session.id).fetch_one(&mut *tx).await?;
+        if session.try_get::<Option<Uuid>, _>("workspace_id")? != Some(workspace_id)
+            || !session.try_get::<String, _>("repo")?.is_empty()
+        {
+            bail!("session workspace or source binding changed during repo_clone");
+        }
+        let call: Value = sqlx::query_scalar("SELECT call FROM tool_invocations WHERE run_id=$1 AND call_id=$2 AND state='started'")
+            .bind(runtime.fence.run_id).bind(&self.call_id).fetch_one(&mut *tx).await?;
+        if call["name"] != "repo_clone" || call["arguments"]["repo"] != checkout.repo.as_str() || checkout.branch.is_some() {
+            bail!("checkout does not match the journaled repo_clone");
+        }
+        sqlx::query("INSERT INTO session_checkouts(project_id,session_id,workspace_id,repo,dir,run_id,call_id) VALUES($1,$2,$3,$4,$5,$6,$7)")
+            .bind(runtime.session.project_id).bind(runtime.session.id).bind(workspace_id)
+            .bind(&checkout.repo).bind(&checkout.dir).bind(runtime.fence.run_id).bind(&self.call_id)
+            .execute(&mut *tx).await?;
+        store::append_event(&mut tx, runtime.fence.run_id, "checkout_recorded",
+            json!({"tool_call_id":self.call_id,"workspace_id":workspace_id,"repo":checkout.repo,"dir":checkout.dir})).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+    async fn record_checkout_branch(&self, workspace_id: Uuid, checkout: &Checkout) -> Result<()> {
+        let runtime = self.runtime;
+        let mut tx = runtime.fence.transaction().await?;
+        let call: Value = sqlx::query_scalar("SELECT call FROM tool_invocations WHERE run_id=$1 AND call_id=$2 AND state='started'")
+            .bind(runtime.fence.run_id).bind(&self.call_id).fetch_one(&mut *tx).await?;
+        if call["name"] != "git" || call["arguments"]["op"] != "commit" {
+            bail!("only a journaled commit creates a checkout's session branch");
+        }
+        // The CHECK constraint pins the branch to starkbot/<session-id>.
+        let changed = sqlx::query("UPDATE session_checkouts SET branch=$5 FROM sessions s WHERE s.id=session_checkouts.session_id AND s.workspace_id=session_checkouts.workspace_id AND session_checkouts.session_id=$1 AND session_checkouts.workspace_id=$2 AND session_checkouts.dir=$3 AND session_checkouts.repo=$4 AND session_checkouts.branch IS NULL")
+            .bind(runtime.session.id).bind(workspace_id).bind(&checkout.dir).bind(&checkout.repo).bind(&checkout.branch)
+            .execute(&mut *tx).await?.rows_affected();
+        if changed != 1 {
+            bail!("checkout binding changed before its session branch was recorded");
+        }
+        store::append_event(&mut tx, runtime.fence.run_id, "checkout_branch_created",
+            json!({"tool_call_id":self.call_id,"workspace_id":workspace_id,"repo":checkout.repo,"dir":checkout.dir,"branch":checkout.branch})).await?;
         tx.commit().await?;
         Ok(())
     }

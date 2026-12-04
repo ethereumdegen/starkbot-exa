@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Existing repositories in Agent Chat (repo model phase 1: checkouts)
+
+- Agent Chat sessions (empty agent-context projects) can now work on existing GitHub repositories: `github_repos {query?}` lists reachable repositories with per-installation errors, `repo_clone {repo}` clones one into the session's ready workspace (Write approval naming the repository), verifies its origin and reports `{dir, head}`, and `repo_list` shows the session's checkouts. Several repositories can share a workspace.
+- `read`, `glob`, `grep`, `write`, `edit`, `bash`, `build`, `test`, `serve`, `git` and `skill` take an optional `repo` (`owner/name` or checkout dir). Repositories this session never cloned are refused; exact-action approvals bind the resolved repository/dir/branch.
+- `git` gains read-only `log {limit≤50}` and `show {rev?}`. Read-only work never creates a branch; the first commit in a checkout creates `starkbot/<session-id>` and push only pushes that branch.
+- New `session_checkouts` table (migration `0006`, tenant RLS) is the authority record, written only by a successful journaled `repo_clone` inside the cloning run's fenced transaction; interrupted clones stay indeterminate and are never repeated, and unrecorded repositories found in the workspace are not recloned. Releasing a workspace drops its checkout rows into the audit log.
+- The agent loads each new checkout's `AGENTS.md` and repository skills once (kept through compaction, also when several are cloned in one batch); `skill list` results carry their checkout, every checkout's skills stay `/skill:`-invocable, and a load without `repo` uses the unique checkout defining the skill; the prompt describes the resolve → provision → clone → inspect workflow. `GET /sessions/{id}/checkouts`, `GET /sessions/{id}/diff?repo=`, and session settings list checkouts. Repository projects and `workspace_clone` are unchanged.
+- Tests use a new loopback Buildr simulator (`starkbot_buildr::testing`, `testing` feature) backed by real local git checkouts and the real remote helper.
+
+Verification: `cargo build --workspace --bins`, `cargo test --workspace --all-targets` (agent 24 unit + 7 integration, Buildr 50), real-PostgreSQL backend suite 79 of 80 (only the Redis realtime test fails, as before without `TEST_REDIS_URL`), `cargo clippy` with no new warnings, and `npm run build`. No live model, Buildr, GitHub or eval run was used.
+
 ### Todo list, plan mode and skills in Agent Chat
 
 - Replace the whole-list `todo` tool with one-op-per-call phases (`init`, `start`, `done`, `drop`, `block`, `unblock`, `rm`, `append`, `view`), blocked/abandoned states, atomic ops and a once-per-run reminder when the agent stops with open tasks. Agent Chat shows a progress strip and a side panel that members can edit between runs. The UI copy lives in server memory only (`GET/PUT /sessions/{id}/todo`) and is cleared on restart; old-format lists are not read.

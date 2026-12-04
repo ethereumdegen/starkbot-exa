@@ -340,6 +340,17 @@ pub struct ErrorDetail {
     pub message: String,
 }
 
+/// One repository checkout this session cloned into its bound workspace
+/// (`session_checkouts`). `branch` is set once the first commit creates the
+/// session branch `starkbot/<session-id>`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, utoipa::ToSchema)]
+pub struct Checkout {
+    pub repo: String,
+    pub dir: String,
+    #[serde(default)]
+    pub branch: Option<String>,
+}
+
 /// Per-execution remote binding. Never contains provider/control-plane credentials.
 #[derive(Debug, Clone)]
 pub struct ToolContext {
@@ -348,4 +359,6 @@ pub struct ToolContext {
     pub repo: String,
     pub workspace_id: Option<Uuid>,
     pub branch: Option<String>,
+    /// Authoritative checkouts of this session in `workspace_id` (empty when unbound).
+    pub checkouts: Vec<Checkout>,
 }

@@ -598,14 +598,48 @@ pub async fn insert_run(
     Ok(id)
 }
 
+/// Durable tool binding of a session: its project repository/branch, bound
+/// workspace and the authoritative checkouts this session cloned into it.
+pub async fn tool_context(
+    tx: &mut Transaction<'_, Postgres>,
+    session_id: Uuid,
+    run_id: Uuid,
+) -> Result<starkbot_core::ToolContext> {
+    let row = sqlx::query("SELECT repo,workspace_id,branch FROM sessions WHERE id=$1")
+        .bind(session_id).fetch_one(&mut **tx).await?;
+    let workspace_id: Option<Uuid> = row.try_get("workspace_id")?;
+    Ok(starkbot_core::ToolContext {
+        session_id,
+        run_id,
+        repo: row.try_get("repo")?,
+        workspace_id,
+        branch: row.try_get("branch")?,
+        checkouts: session_checkouts(tx, session_id, workspace_id).await?,
+    })
+}
+/// Checkouts of `session_id` recorded in its bound workspace, oldest first.
+pub async fn session_checkouts(
+    tx: &mut Transaction<'_, Postgres>,
+    session_id: Uuid,
+    workspace_id: Option<Uuid>,
+) -> Result<Vec<starkbot_core::Checkout>> {
+    let Some(workspace_id) = workspace_id else { return Ok(Vec::new()) };
+    sqlx::query("SELECT repo,dir,branch FROM session_checkouts WHERE session_id=$1 AND workspace_id=$2 ORDER BY created_at,dir")
+        .bind(session_id).bind(workspace_id).fetch_all(&mut **tx).await?
+        .iter()
+        .map(|row| Ok(starkbot_core::Checkout { repo: row.try_get("repo")?, dir: row.try_get("dir")?, branch: row.try_get("branch")? }))
+        .collect()
+}
+
 pub async fn approval_binding(
     tx: &mut Transaction<'_, Postgres>,
     run_id: Uuid,
     context: &starkbot_core::ToolContext,
+    call: &starkbot_core::ToolCall,
 ) -> Result<Value> {
     let row=sqlx::query("SELECT project_id,user_id,membership_id,membership_version,credential_id,credential_kind,integration_id,integration_version,provider_integration_id,provider_integration_version FROM runs WHERE id=$1")
         .bind(run_id).fetch_one(&mut **tx).await?;
-    Ok(
+    let mut binding =
         json!({"project_id":row.try_get::<Uuid,_>("project_id")?,"session_id":context.session_id,
         "repo":context.repo,"workspace_id":context.workspace_id,"branch":context.branch,
         "source_dir":if context.repo.is_empty() {Some("app")} else {None},
@@ -615,8 +649,14 @@ pub async fn approval_binding(
         "credential_kind":row.try_get::<Option<String>,_>("credential_kind")?,"integration_id":row.try_get::<Option<Uuid>,_>("integration_id")?,
         "integration_version":row.try_get::<Option<i64>,_>("integration_version")?,
         "provider_integration_id":row.try_get::<Option<Uuid>,_>("provider_integration_id")?,
-        "provider_integration_version":row.try_get::<Option<i64>,_>("provider_integration_version")?}),
-    )
+        "provider_integration_version":row.try_get::<Option<i64>,_>("provider_integration_version")?});
+    // The exact repository/checkout the action targets. Absent for tools without
+    // one, so their approval digests are unchanged.
+    let target = starkbot_buildr::approval_target(call, context);
+    if !target.is_null() {
+        binding["target"] = target;
+    }
+    Ok(binding)
 }
 pub fn public_value(value: &Value) -> Value {
     match value {

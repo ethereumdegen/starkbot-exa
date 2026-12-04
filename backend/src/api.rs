@@ -779,20 +779,13 @@ pub async fn resolve(
             .fetch_one(&mut *tx)
             .await?;
     let session = store::session(&session_row)?;
-    let binding = store::approval_binding(
-        &mut tx,
-        run_id,
-        &ToolContext {
-            session_id: session.id,
-            run_id,
-            repo: session.repo.clone(),
-            workspace_id: session.workspace_id,
-            branch: session.branch.clone(),
-        },
-    )
-    .await
-    .map_err(|_| ApiError::unavailable("could not inspect approval authority"))?;
     let call: ToolCall = serde_json::from_value(approval.try_get("tool_call")?)?;
+    let context = store::tool_context(&mut tx, session.id, run_id)
+        .await
+        .map_err(|_| ApiError::unavailable("could not inspect approval authority"))?;
+    let binding = store::approval_binding(&mut tx, run_id, &context, &call)
+        .await
+        .map_err(|_| ApiError::unavailable("could not inspect approval authority"))?;
     let digest = store::digest(&json!({"call":call,"binding":binding}))
         .map_err(|_| ApiError::bad("invalid approval digest"))?;
     if digest != approval.try_get::<String, _>("digest")? {
@@ -887,12 +880,21 @@ pub async fn resolve(
     state.wake.notify_one();
     Ok(Json(store::run(&row)?))
 }
-#[utoipa::path(get,path="/api/v2/projects/{project_id}/sessions/{id}/diff",params(("project_id"=Uuid,Path),("id"=Uuid,Path)),responses((status=200,description="Read-only Buildr git diff ToolResult")),security(("bearer"=[])))]
+#[derive(Default, Deserialize, utoipa::IntoParams)]
+pub struct DiffQuery {
+    /// Session checkout (`owner/name` or its dir); defaults like the agent's tools.
+    pub repo: Option<String>,
+}
+#[utoipa::path(get,path="/api/v2/projects/{project_id}/sessions/{id}/diff",params(("project_id"=Uuid,Path),("id"=Uuid,Path),DiffQuery),responses((status=200,description="Read-only Buildr git diff ToolResult")),security(("bearer"=[])))]
 pub async fn diff(
     State(state): State<AppState>,
     principal: Principal,
     Path(ProjectResource { id, .. }): Path<ProjectResource>,
+    Query(query): Query<DiffQuery>,
 ) -> ApiResult<Json<Value>> {
+    if query.repo.as_deref().is_some_and(|repo| repo.is_empty() || repo.len() > 201) {
+        return Err(ApiError::bad("repo must be owner/name or a checkout directory"));
+    }
     let session = owned_session(&state, &principal, id).await?;
     let state = crate::integrations::state_for_remote_session(&state, &session).await?;
     let workspace = session
@@ -912,18 +914,23 @@ pub async fn diff(
                 store::redact_text(&e.to_string(), &state.config),
             )
         })?;
-    let context = ToolContext {
-        session_id: session.id,
-        run_id: Uuid::nil(),
-        repo: session.repo,
-        workspace_id: Some(workspace),
-        branch: session.branch,
+    let context = {
+        let mut tx = principal.transaction(&state).await?;
+        store::tool_context(&mut tx, session.id, Uuid::nil())
+            .await
+            .map_err(|_| ApiError::unavailable("could not inspect session checkouts"))?
     };
+    if context.workspace_id != Some(workspace) {
+        return Err(ApiError::conflict("session workspace binding changed"));
+    }
+    if let Err(error) = starkbot_buildr::resolve_checkout(query.repo.as_deref(), &context) {
+        return Err(ApiError::new(StatusCode::CONFLICT, "unknown_checkout", error.to_string()));
+    }
     let value = state
         .executor
         .as_ref()
         .ok_or_else(|| ApiError::unavailable("Buildr not configured"))?
-        .diff(&context)
+        .diff(&context, query.repo.as_deref())
         .await
         .map_err(|e| {
             ApiError::new(
@@ -936,6 +943,19 @@ pub async fn diff(
         &serde_json::to_value(value)?,
         &state.config,
     )))
+}
+#[utoipa::path(get,path="/api/v2/projects/{project_id}/sessions/{id}/checkouts",params(("project_id"=Uuid,Path),("id"=Uuid,Path)),responses((status=200,body=[Checkout],description="Repositories this session cloned into its bound workspace (empty when none or unbound)")),security(("bearer"=[])))]
+pub async fn checkouts(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path(ProjectResource { id, .. }): Path<ProjectResource>,
+) -> ApiResult<Json<Vec<Checkout>>> {
+    let session = owned_session(&state, &principal, id).await?;
+    let mut tx = principal.transaction(&state).await?;
+    let checkouts = store::session_checkouts(&mut tx, session.id, session.workspace_id)
+        .await
+        .map_err(|_| ApiError::unavailable("could not read session checkouts"))?;
+    Ok(Json(checkouts))
 }
 #[utoipa::path(get,path="/health/live",responses((status=200,description="Process is live")))]
 pub async fn live() -> Json<Value> {
@@ -1029,7 +1049,11 @@ pub async fn release_workspace(
             "workspace has unresolved remote effects; reconcile known jobs before release",
         ));
     }
-    sqlx::query("INSERT INTO audit_log(project_id,user_id,action,resource_id,data) VALUES($1,$2,'workspace_released',$3,$4)").bind(principal.project_id).bind(principal.user_id).bind(id).bind(json!({"workspace_id":session.workspace_id,"repo":session.repo})).execute(&mut *tx).await?;
+    // A released workspace is never rebound, so its checkouts stop being authority;
+    // the audit entry keeps what was cloned there.
+    let released: Vec<Value> = sqlx::query_scalar("DELETE FROM session_checkouts WHERE session_id=$1 AND workspace_id=$2 RETURNING jsonb_build_object('repo',repo,'dir',dir,'branch',branch)")
+        .bind(id).bind(session.workspace_id).fetch_all(&mut *tx).await?;
+    sqlx::query("INSERT INTO audit_log(project_id,user_id,action,resource_id,data) VALUES($1,$2,'workspace_released',$3,$4)").bind(principal.project_id).bind(principal.user_id).bind(id).bind(json!({"workspace_id":session.workspace_id,"repo":session.repo,"checkouts":released})).execute(&mut *tx).await?;
     let row = sqlx::query("UPDATE sessions SET workspace_id=NULL WHERE id=$1 RETURNING *")
         .bind(id)
         .fetch_one(&mut *tx)
@@ -1660,6 +1684,7 @@ pub fn router() -> axum::Router<AppState> {
         .route("/sessions/{id}/inputs", get(inputs).post(queue_input))
         .route("/sessions/{id}/inputs/{input_id}", delete(delete_input))
         .route("/sessions/{id}/diff", get(diff))
+        .route("/sessions/{id}/checkouts", get(checkouts))
         .route("/sessions/{id}/todo", get(todo).put(update_todo))
         .route("/sessions/{id}/plans", get(plans))
         .route("/sessions/{id}/release-workspace", post(release_workspace))

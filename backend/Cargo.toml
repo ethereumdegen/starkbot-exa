@@ -37,6 +37,7 @@ jsonwebtoken.workspace = true
 redis.workspace = true
 
 [dev-dependencies]
+starkbot-buildr = { workspace = true, features = ["testing"] }
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 
 [lints]

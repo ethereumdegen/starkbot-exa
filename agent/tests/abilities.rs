@@ -107,6 +107,14 @@ impl Runtime for Fake {
     }
     async fn tool(&self, call: &ToolCall, _cancel: &CancellationToken) -> Result<ToolAction> {
         self.tools.lock().unwrap().push(call.clone());
+        if call.name == "repo_clone" {
+            // Mirrors the executor: the checkout dir is the repository name.
+            let repo = call.arguments["repo"].as_str().unwrap();
+            let dir = repo.rsplit('/').next().unwrap();
+            return Ok(ToolAction::Completed(ToolResult::success(
+                json!({"workspace_id":self.workspace,"repo":repo,"dir":dir}),
+            )));
+        }
         Ok(ToolAction::Completed(ToolResult::success(
             json!({"ok":true}),
         )))
@@ -364,4 +372,128 @@ async fn invoke_skill_synthesizes_exactly_one_load() {
     .await
     .unwrap();
     assert!(runtime.tools.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn checkout_bootstrap_runs_once_per_checkout_and_survives_compaction() {
+    let workspace = Uuid::new_v4();
+    // An earlier compaction already loaded the workspace context and acme/api's checkout.
+    let summary = user(
+        "Continuation summary",
+        Some(json!({"compacted":true,"repo_context":workspace,
+            "checkout_contexts":[{"workspace_id":workspace,"dir":"api"}]})),
+    );
+    let both = |a: Vec<Value>, b: Vec<Value>| a.into_iter().chain(b).collect::<Vec<_>>();
+    let provider = fake_provider(vec![
+        both(
+            call("clone_1", "repo_clone", json!({"repo":"ethereumdegen/reclipr"})),
+            call("early_read", "read", json!({"repo":"reclipr","path":"README.md"})),
+        ),
+        both(
+            call("clone_2", "repo_clone", json!({"repo":"ethereumdegen/reclipr"})),
+            call("clone_3", "repo_clone", json!({"repo":"acme/api"})),
+        ),
+        text("done"),
+    ])
+    .await;
+    let runtime = Fake::new(vec![summary, user("inspect reclipr", None)], Some(workspace));
+    let outcome = run(
+        &config(&provider.url),
+        &runtime,
+        &tools(&["read", "skill", "repo_clone"]),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome.status, RunStatus::Succeeded);
+    let calls: Vec<(String, Value)> = runtime
+        .tools
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|c| (c.name.clone(), c.arguments.clone()))
+        .collect();
+    assert_eq!(
+        calls,
+        vec![
+            ("repo_clone".into(), json!({"repo":"ethereumdegen/reclipr"})),
+            (
+                "read".into(),
+                json!({"repo":"reclipr","path":"AGENTS.md","offset":1,"limit":200})
+            ),
+            ("skill".into(), json!({"op":"list","repo":"reclipr"})),
+            ("repo_clone".into(), json!({"repo":"ethereumdegen/reclipr"})),
+            ("repo_clone".into(), json!({"repo":"acme/api"})),
+        ],
+        "one bootstrap for the new checkout; none for re-clones or the compacted one"
+    );
+    let transcript = runtime.transcript();
+    let blocked = transcript
+        .iter()
+        .find(|m| m.tool_call_id.as_deref() == Some("early_read"))
+        .unwrap();
+    assert!(blocked.is_error && blocked.text.contains("cloned during the current tool batch"));
+    let markers: Vec<_> = transcript
+        .iter()
+        .filter_map(|m| m.provider_data.as_ref())
+        .filter(|v| v.get("checkout_context").is_some())
+        .collect();
+    assert_eq!(markers.len(), 1);
+    assert_eq!(markers[0]["checkout_context"], json!({"workspace_id":workspace,"dir":"reclipr"}));
+    assert_eq!(provider.requests.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn two_clones_in_one_batch_each_get_agents_md_and_skills_exactly_once() {
+    let workspace = Uuid::new_v4();
+    let loaded = user("Earlier", Some(json!({"compacted":true,"repo_context":workspace})));
+    let provider = fake_provider(vec![
+        call("clone_a", "repo_clone", json!({"repo":"ethereumdegen/reclipr"}))
+            .into_iter()
+            .chain(call("clone_b", "repo_clone", json!({"repo":"acme/api"})))
+            .collect(),
+        text("done"),
+    ])
+    .await;
+    let runtime = Fake::new(vec![loaded, user("clone both", None)], Some(workspace));
+    let outcome = run(
+        &config(&provider.url),
+        &runtime,
+        &tools(&["read", "skill", "repo_clone"]),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome.status, RunStatus::Succeeded);
+    let calls: Vec<(String, Value)> = runtime
+        .tools
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|c| (c.name.clone(), c.arguments.clone()))
+        .collect();
+    let bootstrap = |dir: &str| {
+        vec![
+            (
+                "read".to_owned(),
+                json!({"repo":dir,"path":"AGENTS.md","offset":1,"limit":200}),
+            ),
+            ("skill".to_owned(), json!({"op":"list","repo":dir})),
+        ]
+    };
+    let mut expected = vec![
+        ("repo_clone".to_owned(), json!({"repo":"ethereumdegen/reclipr"})),
+        ("repo_clone".to_owned(), json!({"repo":"acme/api"})),
+    ];
+    expected.extend(bootstrap("reclipr"));
+    expected.extend(bootstrap("api"));
+    assert_eq!(calls, expected);
+    assert!(
+        runtime
+            .transcript()
+            .iter()
+            .filter(|m| m.role == "tool")
+            .all(|m| !m.is_error),
+        "no bootstrap call may be refused"
+    );
 }

@@ -162,7 +162,15 @@ def verify(root, a):
     expected = a.get('branch')
     if expected is not None and actual != expected:
         refuse('binding_mismatch', 'actual git branch does not match the session branch')
-    return {'root': os.getcwd(), 'repo': repo, 'branch': actual}
+    return {'root': os.getcwd(), 'repo': repo, 'branch': actual, 'head': head_commit()}
+
+def head_commit():
+    # Commit metadata is untrusted repository text; bounded and never executed.
+    head = git('-c', 'log.showSignature=false', 'log', '-1', '--no-decorate', '--format=%H%x00%s%x00%an <%ae>%x00%aI')
+    fields = head.stdout.rstrip('\n').split('\0')
+    if head.returncode or len(fields) != 4:
+        return None
+    return {'sha': fields[0], 'subject': fields[1][:1000], 'author': fields[2][:300], 'date': fields[3]}
 
 def candidate_snapshot(root):
     # A temporary Git directory supplies real hierarchical ignore semantics without

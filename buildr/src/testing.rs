@@ -1,0 +1,284 @@
+//! Loopback Buildr simulator for tests (`cfg(test)` or the `testing` feature; never
+//! in production builds). It serves the Buildr routes the adapter uses over plain
+//! HTTP, backed by real local git checkouts, and runs the *real* remote helper for
+//! helper commands. Only the helper's `/workspace/<dir>` cwd identity is mapped to
+//! the local scratch directory, exactly like the unit-test helper loader.
+use base64::{Engine, engine::general_purpose::STANDARD};
+use serde_json::{Value, json};
+use std::{
+    path::{Path, PathBuf},
+    process::Command,
+    sync::{Arc, Mutex},
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+};
+use uuid::Uuid;
+
+/// Mutable simulator state; tests inspect and steer it between calls.
+pub struct SimState {
+    pub owner: Uuid,
+    pub status: String,
+    /// Buildr's default-checkout mirror (`workspaces.repo_full_name`).
+    pub repo_full_name: Option<String>,
+    /// `GET /workspaces/{id}/repos` records.
+    pub repos: Vec<Value>,
+    /// `GET /github/repos` response body.
+    pub github: Value,
+    /// Every request as `(method, path, body)`.
+    pub requests: Vec<(String, String, Value)>,
+    /// Make the next clones fail with this git output (exit 128), creating nothing.
+    pub clone_failure: Option<String>,
+    /// Perform the next clone, then drop the connection without a response.
+    pub drop_clone: bool,
+    /// `(dir, branch)` of every push.
+    pub pushed: Vec<(String, String)>,
+}
+
+pub struct FakeBuildr {
+    pub url: String,
+    pub workspace: Uuid,
+    pub state: Arc<Mutex<SimState>>,
+    root: PathBuf,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl FakeBuildr {
+    /// A ready workspace owned by the API key's account, holding only the empty `app` dir.
+    pub async fn start() -> Self {
+        let root = std::env::temp_dir().join(format!("starkbot-fake-buildr-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("app")).unwrap();
+        // git reports canonical toplevel paths (macOS /var → /private/var).
+        let root = std::fs::canonicalize(root).unwrap();
+        let workspace = Uuid::new_v4();
+        let state = Arc::new(Mutex::new(SimState {
+            owner: Uuid::new_v4(),
+            status: "ready".into(),
+            repo_full_name: None,
+            repos: Vec::new(),
+            github: json!({"installation_id":null,"installations":[],"repos":[]}),
+            requests: Vec::new(),
+            clone_failure: None,
+            drop_clone: false,
+            pushed: Vec::new(),
+        }));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (shared, base) = (state.clone(), root.clone());
+        let server = tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let (state, root) = (shared.clone(), base.clone());
+                tokio::spawn(async move { serve(socket, workspace, state, root).await });
+            }
+        });
+        Self { url, workspace, state, root, server }
+    }
+    /// Local path of a workspace directory.
+    pub fn dir(&self, dir: &str) -> PathBuf {
+        self.root.join(dir)
+    }
+    /// Run local git in a checkout (test assertions only).
+    pub fn git(&self, dir: &str, args: &[&str]) -> String {
+        let output = git(&self.dir(dir), args);
+        assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+    /// Local branch names in a checkout.
+    pub fn branches(&self, dir: &str) -> Vec<String> {
+        self.git(dir, &["branch", "--format=%(refname:short)"])
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+    /// Requests whose path ends with `suffix`.
+    pub fn requests_to(&self, method: &str, suffix: &str) -> Vec<Value> {
+        self.state
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .filter(|(m, p, _)| m == method && p.ends_with(suffix))
+            .map(|(_, _, body)| body.clone())
+            .collect()
+    }
+    /// Create a checkout as if cloned outside this session (e.g. an unrecorded clone).
+    pub fn seed_checkout(&self, repo: &str, dir: &str) {
+        create_upstream(&self.dir(dir), repo);
+        let mut state = self.state.lock().unwrap();
+        state.repos.push(json!({"workspace_id":self.workspace,"dir":dir,"repo_full_name":repo}));
+        state.repo_full_name.get_or_insert_with(|| repo.to_owned());
+    }
+}
+impl Drop for FakeBuildr {
+    fn drop(&mut self) {
+        self.server.abort();
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn git(dir: &Path, args: &[&str]) -> std::process::Output {
+    Command::new("/usr/bin/git")
+        .args(["-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"])
+        .args(args)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_AUTHOR_NAME", "Upstream Author")
+        .env("GIT_AUTHOR_EMAIL", "author@example.invalid")
+        .env("GIT_COMMITTER_NAME", "Upstream Author")
+        .env("GIT_COMMITTER_EMAIL", "author@example.invalid")
+        .current_dir(dir)
+        .output()
+        .unwrap()
+}
+
+/// A fresh clone of a fixture upstream: two commits, AGENTS.md, a GitHub origin.
+fn create_upstream(dir: &Path, repo: &str) {
+    std::fs::create_dir_all(dir).unwrap();
+    let run = |args: &[&str]| assert!(git(dir, args).status.success(), "git {args:?}");
+    run(&["init", "--initial-branch=main"]);
+    std::fs::write(dir.join("README.md"), format!("# {repo}\n")).unwrap();
+    std::fs::write(dir.join("AGENTS.md"), "# Agent rules\nRun the tests before committing.\n").unwrap();
+    run(&["add", "-A"]);
+    run(&["commit", "-m", "Initial commit"]);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("src/clips.rs"), "pub fn trim_clip() {}\n").unwrap();
+    run(&["add", "-A"]);
+    run(&["commit", "-m", "Add clip trimming"]);
+    run(&["remote", "add", "origin", &format!("https://github.com/{repo}.git")]);
+}
+
+async fn read_request(socket: &mut TcpStream) -> Option<(String, String, Value)> {
+    let mut bytes = Vec::new();
+    loop {
+        let mut chunk = [0u8; 8192];
+        let count = socket.read(&mut chunk).await.ok()?;
+        if count == 0 {
+            return None;
+        }
+        bytes.extend_from_slice(&chunk[..count]);
+        if let Some(end) = bytes.windows(4).position(|part| part == b"\r\n\r\n") {
+            let headers = String::from_utf8_lossy(&bytes[..end]).into_owned();
+            let length = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().unwrap())
+                })
+                .unwrap_or(0);
+            if bytes.len() >= end + 4 + length {
+                let mut line = headers.lines().next()?.split(' ');
+                let method = line.next()?.to_owned();
+                let path = line.next()?.to_owned();
+                let body = serde_json::from_slice(&bytes[end + 4..end + 4 + length]).unwrap_or(Value::Null);
+                return Some((method, path, body));
+            }
+        }
+    }
+}
+
+async fn serve(mut socket: TcpStream, workspace: Uuid, state: Arc<Mutex<SimState>>, root: PathBuf) {
+    let Some((method, path, body)) = read_request(&mut socket).await else { return };
+    state.lock().unwrap().requests.push((method.clone(), path.clone(), body.clone()));
+    let base = format!("/api/v1/workspaces/{workspace}");
+    let response = match (method.as_str(), path.as_str()) {
+        ("GET", "/api/v1/whoami") => Some(json!({"sub":state.lock().unwrap().owner})),
+        ("GET", "/api/v1/github/repos") => Some(state.lock().unwrap().github.clone()),
+        ("GET", p) if p == base => {
+            let s = state.lock().unwrap();
+            Some(json!({"id":workspace,"user_id":s.owner,"status":s.status,"repo_full_name":s.repo_full_name}))
+        }
+        ("GET", p) if p == format!("{base}/repos") => Some(Value::Array(state.lock().unwrap().repos.clone())),
+        ("POST", p) if p == format!("{base}/clone") => {
+            let repo = body["repo_full_name"].as_str().unwrap().to_owned();
+            let dir = body["dir"].as_str().unwrap().to_owned();
+            let (failure, drop) = {
+                let mut s = state.lock().unwrap();
+                (s.clone_failure.clone(), std::mem::take(&mut s.drop_clone))
+            };
+            if let Some(output) = failure {
+                Some(json!({"op":"clone","output":output,"exit_code":128,"ok":false,"repo":dir}))
+            } else {
+                create_upstream(&root.join(&dir), &repo);
+                {
+                    let mut s = state.lock().unwrap();
+                    s.repos.push(json!({"workspace_id":workspace,"dir":dir,"repo_full_name":repo}));
+                    s.repo_full_name.get_or_insert_with(|| repo.clone());
+                }
+                if drop {
+                    return; // The clone happened; the response is lost.
+                }
+                Some(json!({"op":"clone","output":format!("Cloned {repo} into {dir}"),"exit_code":0,"ok":true,"repo":dir}))
+            }
+        }
+        ("POST", p) if p == format!("{base}/exec") => {
+            let dir = body["repo"].as_str().unwrap();
+            Some(exec(&root, dir, body["cmd"].as_str().unwrap()))
+        }
+        ("POST", p) if p == format!("{base}/git") => {
+            let dir = body["repo"].as_str().unwrap();
+            let local = root.join(dir);
+            let output = match body["op"].as_str().unwrap() {
+                "commit" => {
+                    let added = git(&local, &["add", "-A"]);
+                    assert!(added.status.success());
+                    git(&local, &["commit", "-m", body["message"].as_str().unwrap()])
+                }
+                "push" => {
+                    let branch = body["branch"].as_str().unwrap_or("HEAD").to_owned();
+                    state.lock().unwrap().pushed.push((dir.to_owned(), branch.clone()));
+                    git(&local, &["rev-parse", "--verify", &format!("refs/heads/{branch}")])
+                }
+                op => git(&local, &[op]),
+            };
+            let text = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            let code = output.status.code().unwrap_or(1);
+            Some(json!({"op":body["op"],"output":text,"exit_code":code,"ok":code == 0,"repo":dir}))
+        }
+        _ => None,
+    };
+    let (status, body) = match response {
+        Some(value) => ("200 OK", value.to_string()),
+        None => ("404 Not Found", json!({"error":"not found"}).to_string()),
+    };
+    let _ = socket
+        .write_all(format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes())
+        .await;
+}
+
+/// Helper commands run the real helper with only its cwd identity mapped; any
+/// other command runs in `/bin/sh` inside the local checkout directory.
+fn exec(root: &Path, dir: &str, cmd: &str) -> Value {
+    let local = root.join(dir);
+    let output = if cmd.starts_with("/usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/python3 -I -S -c ") {
+        let data = cmd.rsplit_once(" '").unwrap().1.trim_end_matches('\'');
+        let query: Value = serde_json::from_slice(&STANDARD.decode(data).unwrap()).unwrap();
+        assert_eq!(query["root"], format!("/workspace/{dir}"), "helper root must match the exec dir");
+        let fake = format!("/workspace/{dir}");
+        let real = local.to_string_lossy();
+        let loader = format!(
+            "import base64\nns={{'__name__':'helper_sim'}}\nexec(base64.b64decode('{}'),ns)\nns['os'].getcwd=lambda:'{fake}'\norig=ns['git']\ndef mapped(*a,**k):\n r=orig(*a,**k)\n if isinstance(r.stdout,str): r.stdout=r.stdout.replace('{real}','{fake}')\n return r\nns['git']=mapped\nns['main']()",
+            STANDARD.encode(include_str!("helper.py"))
+        );
+        Command::new("/usr/bin/python3")
+            .args(["-I", "-S", "-c", &loader, data])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .current_dir(&local)
+            .output()
+            .unwrap()
+    } else {
+        Command::new("/bin/sh")
+            .args(["-c", cmd])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .current_dir(&local)
+            .output()
+            .unwrap()
+    };
+    let text = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    json!({"output":text,"exit_code":output.status.code().unwrap_or(1)})
+}

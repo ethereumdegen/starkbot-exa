@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use starkbot_core::{Permission, ToolCall, ToolContext, ToolDefinition, ToolResult};
+use starkbot_core::{Checkout, Permission, ToolCall, ToolContext, ToolDefinition, ToolResult};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -25,6 +25,15 @@ pub trait RemoteEvents: Send + Sync {
     async fn bind_repository(&self, _publication: &Value) -> Result<()> {
         bail!("durable repository adoption is not supported by this runtime")
     }
+    /// Record a verified fresh `repo_clone` as this session's checkout authority,
+    /// inside the run's fenced transaction.
+    async fn record_checkout(&self, _workspace_id: Uuid, _checkout: &Checkout) -> Result<()> {
+        bail!("durable checkout recording is not supported by this runtime")
+    }
+    /// Record the session branch lazily created in a checkout by its first commit.
+    async fn record_checkout_branch(&self, _workspace_id: Uuid, _checkout: &Checkout) -> Result<()> {
+        bail!("durable checkout recording is not supported by this runtime")
+    }
 }
 
 #[derive(Clone)]
@@ -39,6 +48,16 @@ struct Empty {}
 #[serde(deny_unknown_fields)]
 struct Create {
     name: Option<String>,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct GithubRepos {
+    query: Option<String>,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RepoClone {
+    repo: String,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -60,6 +79,7 @@ struct Read {
     offset: usize,
     #[serde(default = "two_hundred")]
     limit: usize,
+    repo: Option<String>,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -68,6 +88,7 @@ struct Glob {
     pattern: String,
     #[serde(default = "two_hundred")]
     limit: usize,
+    repo: Option<String>,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -79,6 +100,7 @@ struct Grep {
     literal: bool,
     #[serde(default = "one_hundred")]
     limit: usize,
+    repo: Option<String>,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -87,6 +109,7 @@ struct Write {
     content: String,
     #[serde(default = "missing")]
     expected_sha256: String,
+    repo: Option<String>,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -95,17 +118,20 @@ struct Edit {
     expected_sha256: String,
     old: String,
     new: String,
+    repo: Option<String>,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Command {
     cmd: String,
+    repo: Option<String>,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct BuildCommand {
     cmd: String,
     timeout_secs: Option<u64>,
+    repo: Option<String>,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -113,6 +139,9 @@ struct Git {
     op: String,
     message: Option<String>,
     branch: Option<String>,
+    limit: Option<usize>,
+    rev: Option<String>,
+    repo: Option<String>,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -122,6 +151,7 @@ struct Serve {
     port: u16,
     #[serde(default = "ready_timeout")]
     ready_timeout_secs: u64,
+    repo: Option<String>,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -233,6 +263,117 @@ fn command(value: &str) -> Result<()> {
     }
     Ok(())
 }
+fn segment(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 100
+        && !matches!(value, "." | "..")
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+}
+/// GitHub `owner/name`, matching the `session_checkouts.repo` constraint.
+pub fn valid_repo(value: &str) -> bool {
+    value
+        .split_once('/')
+        .is_some_and(|(owner, name)| segment(owner) && segment(name))
+}
+/// Optional `repo` selector of repository-scoped tools: `owner/name` or a checkout dir.
+fn repo_selector(value: Option<&str>) -> Result<()> {
+    if value.is_some_and(|value| !valid_repo(value) && !segment(value)) {
+        bail!("repo must be owner/name or a checkout directory");
+    }
+    Ok(())
+}
+/// Tools that act inside one checkout and accept the optional `repo` selector.
+const REPO_SCOPED: [&str; 10] = [
+    "read", "glob", "grep", "write", "edit", "bash", "build", "test", "serve", "git",
+];
+/// Resolve where a repository-scoped tool runs. `Some` is a recorded session
+/// checkout; `None` is the legacy session repository (or the empty project's
+/// `app` directory). Repositories this session never cloned are refused.
+pub fn resolve_checkout<'a>(
+    requested: Option<&str>,
+    context: &'a ToolContext,
+) -> Result<Option<&'a Checkout>> {
+    let listed = || {
+        if context.checkouts.is_empty() {
+            "none".to_owned()
+        } else {
+            context
+                .checkouts
+                .iter()
+                .map(|c| format!("{} (dir {})", c.repo, c.dir))
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+    };
+    match requested {
+        Some(requested) => {
+            if let Some(checkout) = context
+                .checkouts
+                .iter()
+                .find(|c| c.repo.eq_ignore_ascii_case(requested) || c.dir == requested)
+            {
+                return Ok(Some(checkout));
+            }
+            if (!context.repo.is_empty() && context.repo.eq_ignore_ascii_case(requested))
+                || (context.repo.is_empty() && requested == "app")
+            {
+                return Ok(None);
+            }
+            bail!(
+                "{requested} is not a repository checkout of this session; resolve it with github_repos and clone it with repo_clone first (session checkouts: {})",
+                listed()
+            )
+        }
+        // Repository projects keep their bound repository as the default target.
+        None if !context.repo.is_empty() => Ok(None),
+        None => match context.checkouts.as_slice() {
+            [] => Ok(None),
+            [only] => Ok(Some(only)),
+            _ => bail!(
+                "several repositories are cloned in this session; pass repo (one of: {}; or app for the empty project directory)",
+                listed()
+            ),
+        },
+    }
+}
+/// Resolved repository target recorded in the exact-action approval binding.
+pub fn approval_target(call: &ToolCall, context: &ToolContext) -> Value {
+    if call.name == "repo_clone" {
+        return json!({"repo":call.arguments["repo"]});
+    }
+    if !REPO_SCOPED.contains(&call.name.as_str()) {
+        return Value::Null;
+    }
+    let requested = call.arguments.get("repo").and_then(Value::as_str);
+    match resolve_checkout(requested, context) {
+        Ok(Some(checkout)) => {
+            json!({"repo":checkout.repo,"dir":checkout.dir,"branch":checkout.branch})
+        }
+        Ok(None) if context.repo.is_empty() => json!({"repo":null,"dir":"app"}),
+        Ok(None) => json!({"repo":context.repo,"dir":null}),
+        Err(_) => json!({"unresolved":requested}),
+    }
+}
+/// Directory for a fresh clone: the sanitized repository name (as Buildr would
+/// choose), suffixed `-2`…`-9` when the workspace or this session already uses it.
+fn checkout_dir(repo: &str, entries: &[Value], checkouts: &[Checkout]) -> Result<String> {
+    let name = repo.rsplit('/').next().unwrap_or("");
+    let name = name.strip_suffix(".git").unwrap_or(name);
+    let cleaned: String = name.chars().take(60).collect();
+    let cleaned = cleaned.trim_matches(['-', '.']);
+    let base = if cleaned.is_empty() { "repo" } else { cleaned };
+    let taken = |dir: &str| {
+        matches!(dir, "app" | "." | "..")
+            || entries.iter().any(|entry| entry["dir"] == dir)
+            || checkouts.iter().any(|checkout| checkout.dir == dir)
+    };
+    std::iter::once(base.to_owned())
+        .chain((2..=9).map(|n| format!("{base}-{n}")))
+        .find(|dir| !taken(dir))
+        .context("no free checkout directory for this repository name (tried -2 through -9)")
+}
 fn path(value: &str, allow_dot: bool) -> Result<()> {
     bounded(value, 4096, "path")?;
     if allow_dot && value == "." {
@@ -338,10 +479,11 @@ impl ToolExecutor {
         Self { client }
     }
     /// Read-only owner diff, disabling configured command-execution hooks.
-    pub async fn diff(&self, context: &ToolContext) -> Result<ToolResult> {
+    /// `repo` selects a session checkout exactly like the model tools.
+    pub async fn diff(&self, context: &ToolContext, repo: Option<&str>) -> Result<ToolResult> {
         let id = context.workspace_id.context("no workspace bound")?;
-        let dir = self.repo_dir(id, context).await?;
-        if context.repo.is_empty() {
+        let (dir, checkout) = self.target_dir(id, context, repo).await?;
+        if checkout.is_none() && context.repo.is_empty() {
             return Ok(ToolResult::success(json!({
                 "repo":null,"diff":null,
                 "message":"This empty project has no git repository; no git diff is available."
@@ -352,7 +494,7 @@ impl ToolExecutor {
             .request(
                 "POST",
                 &format!("/api/v1/workspaces/{id}/exec"),
-                Some(&json!({"cmd":safe_git_read("diff"),"repo":dir})),
+                Some(&json!({"cmd":safe_git_read("diff", None, None),"repo":dir})),
             )
             .await?;
         let exit = value["exit_code"]
@@ -367,16 +509,16 @@ impl ToolExecutor {
     }
     /// Internal (non-model) repository skill index over `.starkbot/skills`, `.agents/skills`,
     /// `.claude/skills`. Outer error: transport/binding failure; inner: helper refusal text.
-    pub async fn repo_skills(&self, context: &ToolContext) -> Result<std::result::Result<Value, String>> {
-        self.internal_helper(context, "skills", json!({})).await
+    pub async fn repo_skills(&self, context: &ToolContext, repo: Option<&str>) -> Result<std::result::Result<Value, String>> {
+        self.internal_helper(context, repo, "skills", json!({})).await
     }
     /// Read `SKILL.md` (frontmatter stripped) or a contained file under one repository skill dir.
-    pub async fn repo_skill_file(&self, context: &ToolContext, dir: &str, path: Option<&str>) -> Result<std::result::Result<Value, String>> {
-        self.internal_helper(context, "skill_read", json!({"dir":dir,"path":path})).await
+    pub async fn repo_skill_file(&self, context: &ToolContext, repo: Option<&str>, dir: &str, path: Option<&str>) -> Result<std::result::Result<Value, String>> {
+        self.internal_helper(context, repo, "skill_read", json!({"dir":dir,"path":path})).await
     }
-    async fn internal_helper(&self, context: &ToolContext, op: &str, args: Value) -> Result<std::result::Result<Value, String>> {
+    async fn internal_helper(&self, context: &ToolContext, repo: Option<&str>, op: &str, args: Value) -> Result<std::result::Result<Value, String>> {
         let id = context.workspace_id.context("no workspace bound")?;
-        let dir = self.repo_dir(id, context).await?;
+        let (dir, _) = self.target_dir(id, context, repo).await?;
         let cmd = helper_command(&dir, op, &args)?;
         let response = self.client
             .request("POST", &format!("/api/v1/workspaces/{id}/exec"), Some(&json!({"cmd":cmd,"repo":dir})))
@@ -390,13 +532,43 @@ impl ToolExecutor {
             Err(result["error"].as_str().unwrap_or("workspace helper failed").to_owned())
         })
     }
+    /// Verified directory of the resolved target: a recorded checkout (origin and,
+    /// once created, session branch checked) or the legacy project directory.
+    async fn target_dir<'a>(
+        &self,
+        id: Uuid,
+        context: &'a ToolContext,
+        repo: Option<&str>,
+    ) -> Result<(String, Option<&'a Checkout>)> {
+        Ok(match resolve_checkout(repo, context)? {
+            Some(checkout) => {
+                self.client.checkout_binding(id, checkout).await?;
+                (checkout.dir.clone(), Some(checkout))
+            }
+            None => (self.repo_dir(id, context).await?, None),
+        })
+    }
     /// Validate the complete arguments *before* obtaining a policy decision.
     /// Shell is intentionally broad: code can use the workspace's network and secrets.
     pub fn permission(call: &ToolCall) -> Result<Permission> {
         Ok(match call.name.as_str() {
-            "github_installations" | "publication_snapshot" => {
+            "github_installations" | "publication_snapshot" | "repo_list" => {
                 let _: Empty = parse(call)?;
                 Permission::Read
+            }
+            "github_repos" => {
+                let a: GithubRepos = parse(call)?;
+                if let Some(query) = &a.query {
+                    bounded(query, 200, "query")?;
+                }
+                Permission::Read
+            }
+            "repo_clone" => {
+                let a: RepoClone = parse(call)?;
+                if !valid_repo(&a.repo) {
+                    bail!("repo must be a GitHub owner/name such as octocat/hello-world");
+                }
+                Permission::Write
             }
             "publish_repository" => {
                 let a: PublishRepository = parse(call)?;
@@ -436,6 +608,7 @@ impl ToolExecutor {
             }
             "read" => {
                 let a: Read = parse(call)?;
+                repo_selector(a.repo.as_deref())?;
                 path(&a.path, true)?;
                 if a.offset == 0 || a.offset > 10_000_000 || a.limit == 0 || a.limit > 1000 {
                     bail!("read offset/limit out of range");
@@ -444,6 +617,7 @@ impl ToolExecutor {
             }
             "glob" => {
                 let a: Glob = parse(call)?;
+                repo_selector(a.repo.as_deref())?;
                 path(&a.pattern, false)?;
                 if a.limit == 0 || a.limit > 1000 {
                     bail!("glob limit out of range");
@@ -452,6 +626,7 @@ impl ToolExecutor {
             }
             "grep" => {
                 let a: Grep = parse(call)?;
+                repo_selector(a.repo.as_deref())?;
                 path(&a.path, true)?;
                 bounded(&a.pattern, 1000, "pattern")?;
                 if a.pattern.is_empty() || !a.literal || a.limit == 0 || a.limit > 200 {
@@ -461,6 +636,7 @@ impl ToolExecutor {
             }
             "write" => {
                 let a: Write = parse(call)?;
+                repo_selector(a.repo.as_deref())?;
                 path(&a.path, false)?;
                 hash(&a.expected_sha256, true)?;
                 bounded(&a.content, MAX_CONTENT, "content")?;
@@ -468,6 +644,7 @@ impl ToolExecutor {
             }
             "edit" => {
                 let a: Edit = parse(call)?;
+                repo_selector(a.repo.as_deref())?;
                 path(&a.path, false)?;
                 hash(&a.expected_sha256, false)?;
                 bounded(&a.old, MAX_CONTENT, "old")?;
@@ -479,11 +656,13 @@ impl ToolExecutor {
             }
             "bash" => {
                 let a: Command = parse(call)?;
+                repo_selector(a.repo.as_deref())?;
                 command(&a.cmd)?;
                 Permission::Shell
             }
             "build" | "test" => {
                 let a: BuildCommand = parse(call)?;
+                repo_selector(a.repo.as_deref())?;
                 command(&a.cmd)?;
                 if a.timeout_secs
                     .is_some_and(|seconds| seconds == 0 || seconds > 86400)
@@ -494,6 +673,7 @@ impl ToolExecutor {
             }
             "git" => {
                 let a: Git = parse(call)?;
+                repo_selector(a.repo.as_deref())?;
                 if let Some(m) = &a.message {
                     bounded(m, 4000, "message")?;
                 }
@@ -503,10 +683,27 @@ impl ToolExecutor {
                         bail!("unsafe git branch");
                     }
                 }
+                if a.limit.is_some() && a.op != "log" {
+                    bail!("limit applies only to git log");
+                }
+                if a.rev.is_some() && a.op != "show" {
+                    bail!("rev applies only to git show");
+                }
                 match a.op.as_str() {
-                    "status" | "diff" => {
+                    "status" | "diff" | "log" | "show" => {
                         if a.message.is_some() || a.branch.is_some() {
                             bail!("read-only git operation does not accept message/branch");
+                        }
+                        if a.limit.is_some_and(|limit| limit == 0 || limit > 50) {
+                            bail!("git log limit must be 1..50");
+                        }
+                        if a.rev.as_deref().is_some_and(|rev| {
+                            rev.is_empty()
+                                || rev.len() > 200
+                                || rev.starts_with('-')
+                                || !rev.bytes().all(|b| b.is_ascii_alphanumeric() || b"._/~^@-".contains(&b))
+                        }) {
+                            bail!("rev must be a commit, branch, tag or relative revision such as HEAD~1");
                         }
                         Permission::Read
                     }
@@ -523,6 +720,7 @@ impl ToolExecutor {
             }
             "serve" => {
                 let a: Serve = parse(call)?;
+                repo_selector(a.repo.as_deref())?;
                 command(&a.cmd)?;
                 if a.port == 0 || a.ready_timeout_secs == 0 || a.ready_timeout_secs > 90 {
                     bail!("serve port/timeout out of range");
@@ -686,6 +884,19 @@ impl ToolExecutor {
             let installations = self.client.request("GET", "/api/v1/github/installations", None).await?;
             return self.finish(call, context.workspace_id, ToolResult::success(installations), sink).await;
         }
+        if call.name == "github_repos" {
+            let a: GithubRepos = parse(call)?;
+            let listing = self.client.request("GET", "/api/v1/github/repos", None).await?;
+            let result = github_repos(&listing, a.query.as_deref())?;
+            return self.finish(call, context.workspace_id, ToolResult::success(result), sink).await;
+        }
+        if call.name == "repo_list" {
+            let result = json!({
+                "workspace_id":context.workspace_id,"checkouts":context.checkouts,
+                "project_repo":if context.repo.is_empty() { None } else { Some(&context.repo) },
+            });
+            return self.finish(call, context.workspace_id, ToolResult::success(result), sink).await;
+        }
         if call.name == "buildr_limits" {
             let limits = self.client.execution_limits().await?;
             return self
@@ -805,12 +1016,8 @@ impl ToolExecutor {
                     })), sink).await;
                 }
                 let workspace = self.client.owned_workspace(id).await?;
-                BuildrClient::check_reservation_intent(&workspace, &context.repo)?;
-                let repos = self
-                    .client
-                    .request("GET", &format!("{base}/repos"), None)
-                    .await?;
-                let entries = repos.as_array().context("invalid Buildr repos response")?;
+                let entries = self.client.workspace_repos(id).await?;
+                BuildrClient::check_reservation_intent(&workspace, &context.repo, &entries)?;
                 if entries.iter().any(|r| {
                     r["repo_full_name"]
                         .as_str()
@@ -869,9 +1076,99 @@ impl ToolExecutor {
                 )))?;
                 cloned
             }
+            "repo_clone" => {
+                let a: RepoClone = parse(call)?;
+                if !context.repo.is_empty() {
+                    return self.finish(call, Some(id), ToolResult::error(format!(
+                        "This session is bound to repository project {}; use workspace_clone for it. repo_clone serves sessions without a project repository.",
+                        context.repo
+                    )), sink).await;
+                }
+                if let Some(checkout) = context
+                    .checkouts
+                    .iter()
+                    .find(|c| c.repo.eq_ignore_ascii_case(&a.repo))
+                {
+                    let inspected = self.client.checkout_binding(id, checkout).await?;
+                    return self.finish(call, Some(id), ToolResult::success(json!({
+                        "already_cloned":true,"workspace_id":id,"repo":checkout.repo,"dir":checkout.dir,
+                        "branch":checkout.branch,"head":inspected["head"],
+                        "message":"Checkout origin verified; preserved the existing checkout and all uncommitted changes."
+                    })), sink).await;
+                }
+                let workspace = self.client.owned_workspace(id).await?;
+                if workspace["status"] != "ready" {
+                    bail!(
+                        "workspace is not ready (status: {}); call workspace_status or workspace_wake first",
+                        workspace["status"].as_str().unwrap_or("unknown")
+                    );
+                }
+                let entries = self.client.workspace_repos(id).await?;
+                if entries.iter().any(|entry| {
+                    entry["repo_full_name"]
+                        .as_str()
+                        .is_some_and(|name| name.eq_ignore_ascii_case(&a.repo))
+                }) {
+                    // Possibly an earlier clone whose outcome was never recorded.
+                    bail!(
+                        "{} is present in this workspace but was never recorded by a successful repo_clone of this session; an earlier clone may be unresolved. Inspect it externally; it will not be cloned again.",
+                        a.repo
+                    );
+                }
+                if entries.len() >= 10 {
+                    bail!("this workspace already holds 10 repositories, Buildr's maximum");
+                }
+                let dir = checkout_dir(&a.repo, &entries, &context.checkouts)?;
+                self.dispatching(call, Some(id), cancel, sink).await?;
+                let cloned = self
+                    .client
+                    .request(
+                        "POST",
+                        &format!("{base}/clone"),
+                        Some(&json!({"repo_full_name":a.repo,"dir":dir,"replace":false})),
+                    )
+                    .await?;
+                if cloned["exit_code"] != 0 {
+                    let result = ToolResult {
+                        content: bounded_value(cloned),
+                        is_error: true,
+                        remote_job_id: None,
+                        disposition: None,
+                    };
+                    return self.finish(call, Some(id), result, sink).await;
+                }
+                // The clone, its origin verification and the authority record are one
+                // journaled effect. Any interruption stays fenced; never reclone.
+                let checkout = Checkout { repo: a.repo.clone(), dir: dir.clone(), branch: None };
+                let recorded = async {
+                    let inspected = self.client.checkout_binding(id, &checkout).await?;
+                    sink.record_checkout(id, &checkout).await?;
+                    Ok::<Value, anyhow::Error>(inspected)
+                }
+                .await
+                .map_err(|error| IndeterminateError(format!(
+                    "workspace {id} cloned {} into {dir}, but the checkout was not verified and durably recorded: {error}; inspect this checkout, do not clone again",
+                    a.repo
+                )))?;
+                return self.finish(call, Some(id), ToolResult::success(json!({
+                    "workspace_id":id,"repo":checkout.repo,"dir":checkout.dir,"head":recorded["head"],
+                    "message":"Cloned and verified. Pass repo to file, shell and git tools. Read-only work needs no branch; the first commit creates the session branch."
+                })), sink).await;
+            }
             "read" | "glob" | "grep" | "write" | "edit" | "publication_snapshot" => {
-                let dir = self.repo_dir(id, context).await?;
-                let cmd = helper_command(&dir, &call.name, &call.arguments)?;
+                // Publication always inspects the empty project's own directory.
+                let dir = if call.name == "publication_snapshot" {
+                    self.repo_dir(id, context).await?
+                } else {
+                    self.target_dir(id, context, call.arguments.get("repo").and_then(Value::as_str))
+                        .await?
+                        .0
+                };
+                let mut arguments = call.arguments.clone();
+                if let Some(object) = arguments.as_object_mut() {
+                    object.remove("repo");
+                }
+                let cmd = helper_command(&dir, &call.name, &arguments)?;
                 if mutating {
                     self.dispatching(call, Some(id), cancel, sink).await?;
                 }
@@ -912,7 +1209,7 @@ impl ToolExecutor {
             }
             "bash" => {
                 let a: Command = parse(call)?;
-                let dir = self.repo_dir(id, context).await?;
+                let (dir, _) = self.target_dir(id, context, a.repo.as_deref()).await?;
                 self.dispatching(call, Some(id), cancel, sink).await?;
                 self.client
                     .request(
@@ -924,7 +1221,7 @@ impl ToolExecutor {
             }
             "build" | "test" => {
                 let a: BuildCommand = parse(call)?;
-                let dir = self.repo_dir(id, context).await?;
+                let (dir, _) = self.target_dir(id, context, a.repo.as_deref()).await?;
                 self.dispatching(call, Some(id), cancel, sink).await?;
                 let mut request = json!({"cmd":a.cmd,"repo":dir,"wait_secs":0});
                 if let Some(seconds) = a.timeout_secs {
@@ -947,21 +1244,22 @@ impl ToolExecutor {
             }
             "git" => {
                 let a: Git = parse(call)?;
-                let dir = self.repo_dir(id, context).await?;
-                if context.repo.is_empty() {
+                let (dir, checkout) = self.target_dir(id, context, a.repo.as_deref()).await?;
+                if checkout.is_none() && context.repo.is_empty() {
                     return self
                         .finish(
                             call,
                             Some(id),
                             ToolResult::error(
-                                "This empty project has no git repository; use file tools instead.",
+                                "This empty project has no git repository; use file tools instead, or pass repo for a cloned checkout.",
                             ),
                             sink,
                         )
                         .await;
                 }
-                if matches!(a.op.as_str(), "status" | "diff") {
-                    let cmd = safe_git_read(&a.op);
+                if matches!(a.op.as_str(), "status" | "diff" | "log" | "show") {
+                    // Read operations never create or switch branches.
+                    let cmd = safe_git_read(&a.op, a.limit, a.rev.as_deref());
                     self.client
                         .request(
                             "POST",
@@ -970,19 +1268,51 @@ impl ToolExecutor {
                         )
                         .await?
                 } else {
+                    let branch = match checkout {
+                        Some(_) => Some(format!("starkbot/{}", context.session_id)),
+                        None => context.branch.clone(),
+                    };
                     if a.branch
                         .as_deref()
-                        .is_some_and(|branch| Some(branch) != context.branch.as_deref())
+                        .is_some_and(|requested| Some(requested) != branch.as_deref())
                     {
                         bail!("git operation must use the dedicated session branch");
                     }
-                    self.dispatching(call, Some(id), cancel, sink).await?;
-                    self.client.request("POST", &format!("{base}/git"), Some(&json!({"op":a.op,"message":a.message,"branch":context.branch,"repo":dir}))).await?
+                    let mut created = false;
+                    if let Some(checkout) = checkout.filter(|c| c.branch.is_none()) {
+                        if a.op != "commit" {
+                            bail!(
+                                "git {} needs this checkout's session branch, which its first commit creates; commit first",
+                                a.op
+                            );
+                        }
+                        // Lazily create the session branch: the first commit is the
+                        // first write to history. Already journaled as dispatching.
+                        let branch = branch.clone().context("session branch missing")?;
+                        self.client
+                            .inspect_project(id, &dir, &checkout.repo, Some(&branch), true)
+                            .await?;
+                        let recorded = Checkout { branch: Some(branch.clone()), ..checkout.clone() };
+                        sink.record_checkout_branch(id, &recorded).await.map_err(|error| {
+                            IndeterminateError(format!(
+                                "session branch {branch} was created in {dir} but not durably recorded: {error}; inspect the checkout, do not repeat this commit"
+                            ))
+                        })?;
+                        created = true;
+                    } else {
+                        self.dispatching(call, Some(id), cancel, sink).await?;
+                    }
+                    let mut value = self.client.request("POST", &format!("{base}/git"), Some(&json!({"op":a.op,"message":a.message,"branch":branch,"repo":dir}))).await?;
+                    if let (Some(_), Some(object)) = (checkout, value.as_object_mut()) {
+                        object.insert("branch".into(), json!(branch));
+                        object.insert("branch_created".into(), json!(created));
+                    }
+                    value
                 }
             }
             "serve" => {
                 let a: Serve = parse(call)?;
-                let dir = self.repo_dir(id, context).await?;
+                let (dir, _) = self.target_dir(id, context, a.repo.as_deref()).await?;
                 self.dispatching(call, Some(id), cancel, sink).await?;
                 self.client.request("POST", &format!("{base}/serve"), Some(&json!({"cmd":a.cmd,"port":a.port,"ready_timeout_secs":a.ready_timeout_secs,"repo":dir}))).await?
             }
@@ -1316,9 +1646,19 @@ impl ToolExecutor {
         let string = json!({"type":"string"});
         let hash = json!({"type":"string","description":"Full lowercase SHA256 returned by read; 'missing' only when creating a new file."});
         let path = json!({"type":"string","description":"Checkout-relative path; no absolute paths, parent traversal, symlinks, or .git."});
+        let repo = json!({"type":"string","description":"Checkout to act in: owner/name or its dir from repo_clone/repo_list. Optional when the session has exactly one checkout or a project repository."});
         vec![
             definition("github_installations",
                 "Discover connected GitHub installation destinations and grants. Read-only; no workspace required. Choose the user's exact installation; repository_creation:write must be granted and accepted, not assumed.",
+                json!({}), &[]),
+            definition("github_repos",
+                "List GitHub repositories reachable through the user's connected installations (full_name, private, installation_id, account_login, default_branch), optionally filtered by a case-insensitive substring of full_name. Read-only; no workspace required. Use it to resolve a name like \"my reclipr\" to owner/name; per-installation errors are reported, not hidden.",
+                json!({"query":string}), &[]),
+            definition("repo_clone",
+                "Clone an existing GitHub repository (owner/name) into this session's bound, ready workspace as a new checkout, verify its origin, and report its directory and HEAD commit. Requires Write approval. Re-cloning a repository this session already cloned only verifies and returns it, preserving changes. Never repeat after an indeterminate outcome. Repository projects use workspace_clone instead.",
+                json!({"repo":{"type":"string","description":"GitHub owner/name, e.g. from github_repos."}}), &["repo"]),
+            definition("repo_list",
+                "List this session's checkouts (repo, dir, branch) in the bound workspace. Read-only.",
                 json!({}), &[]),
             definition("publication_snapshot",
                 "Inspect an empty project's exact candidate publication manifest (filenames, modes, SHA256 and snapshot digest) using Git ignore rules, without initializing Git. Review .gitignore first. Refresh after any source change; never fabricate the returned digest.",
@@ -1338,7 +1678,7 @@ impl ToolExecutor {
             ),
             definition(
                 "workspace_create",
-                "Provision a dedicated remote Buildr workspace for this session's bound project. Empty projects get a real empty directory, not a fake repository. Costs compute; binds it durably. Poll workspace_status until ready, then workspace_clone.",
+                "Provision a dedicated remote Buildr workspace for this session's bound project. Empty projects get a real empty directory, not a fake repository. Costs compute; binds it durably. Poll workspace_status until ready, then repo_clone an existing repository (or workspace_clone for a repository project).",
                 json!({"name":string}),
                 &[],
             ),
@@ -1362,68 +1702,69 @@ impl ToolExecutor {
             ),
             definition(
                 "workspace_clone",
-                "Prepare the bound project: clone a real repository into a fresh directory and create its dedicated session branch, or verify the empty project's real directory without cloning. Existing checkouts must match the actual origin and session branch; never replaces or resets them.",
+                "Prepare a repository project: clone its bound repository into a fresh directory and create its dedicated session branch, or verify an empty project's real directory without cloning. Existing checkouts must match the actual origin and session branch; never replaces or resets them. To work on any other existing repository use github_repos and repo_clone.",
                 json!({}),
                 &[],
             ),
             definition(
                 "read",
                 "Read UTF-8 remote file lines with full-content SHA256 for guarded edits; path '.' lists root. Files over 8 MiB are refused. Output is bounded.",
-                json!({"path":path,"offset":{"type":"integer","minimum":1},"limit":{"type":"integer","minimum":1,"maximum":1000}}),
+                json!({"path":path,"offset":{"type":"integer","minimum":1},"limit":{"type":"integer","minimum":1,"maximum":1000},"repo":repo}),
                 &["path"],
             ),
             definition(
                 "glob",
                 "Find remote checkout files using a glob. Does not follow symlinks; skips .git/node_modules/target/.next. Scan capped at 20000 files.",
-                json!({"pattern":string,"limit":{"type":"integer","minimum":1,"maximum":1000}}),
+                json!({"pattern":string,"limit":{"type":"integer","minimum":1,"maximum":1000},"repo":repo}),
                 &[],
             ),
             definition(
                 "grep",
                 "Search literal text remotely; returns bounded matching lines, never downloads a repository. UTF-8 files only; excludes generated directories. Scan capped at 32 MiB/20000 files.",
-                json!({"pattern":string,"path":path,"literal":{"type":"boolean","enum":[true]},"limit":{"type":"integer","minimum":1,"maximum":200}}),
+                json!({"pattern":string,"path":path,"literal":{"type":"boolean","enum":[true]},"limit":{"type":"integer","minimum":1,"maximum":200},"repo":repo}),
                 &["pattern"],
             ),
             definition(
                 "write",
                 "Atomically create or replace a UTF-8 file. Existing file requires expected_sha256 from read; absent hash means only create if missing. Parents must already exist. Cooperating edits lock and compare content hash.",
-                json!({"path":path,"content":string,"expected_sha256":hash}),
+                json!({"path":path,"content":string,"expected_sha256":hash,"repo":repo}),
                 &["path", "content"],
             ),
             definition(
                 "edit",
                 "Guarded atomic unique literal replacement in a remote file. Requires full-content SHA256 from read; stale hash or zero/multiple old matches is an error.",
-                json!({"path":path,"expected_sha256":hash,"old":string,"new":string}),
+                json!({"path":path,"expected_sha256":hash,"old":string,"new":string,"repo":repo}),
                 &["path", "expected_sha256", "old", "new"],
             ),
             definition(
                 "bash",
                 "Run arbitrary shell only on the remote bound checkout. Requires Shell approval, which grants remote filesystem/network authority (not sandboxed). For long commands use build or test.",
-                json!({"cmd":string}),
+                json!({"cmd":string,"repo":repo}),
                 &["cmd"],
             ),
             definition(
                 "build",
                 "Run a remote build with durable deadline and restart-resilient tracking. Read buildr_limits first; optional timeout_secs must fit the account plan. Shell permission required. Cancellation stops observing, not the remote job.",
-                json!({"cmd":string,"timeout_secs":{"type":"integer","minimum":1,"maximum":86400}}),
+                json!({"cmd":string,"timeout_secs":{"type":"integer","minimum":1,"maximum":86400},"repo":repo}),
                 &["cmd"],
             ),
             definition(
                 "test",
                 "Run remote tests with a durable deadline and observed exit. Read buildr_limits first; optional timeout_secs must fit the account plan. Shell permission required. Cancellation does not kill the remote job.",
-                json!({"cmd":string,"timeout_secs":{"type":"integer","minimum":1,"maximum":86400}}),
+                json!({"cmd":string,"timeout_secs":{"type":"integer","minimum":1,"maximum":86400},"repo":repo}),
                 &["cmd"],
             ),
             definition(
                 "git",
-                "Typed remote git operation on the session repository. status/diff are read; commit/pull require Shell (hooks can execute); push requires Publish.",
-                json!({"op":{"type":"string","enum":["status","diff","commit","pull","push"]},"message":string,"branch":string}),
+                "Typed remote git operation on a checkout. status/diff/log/show are read-only and never create branches (log: recent commits, limit 1..50, default 10; show: one revision's metadata, --stat and patch, default HEAD, output bounded). commit/pull require Shell (hooks can execute); push requires Publish. In a cloned checkout the first commit creates the session branch starkbot/<session-id>; push only ever pushes that branch.",
+                json!({"op":{"type":"string","enum":["status","diff","log","show","commit","pull","push"]},"message":string,"branch":string,
+                    "limit":{"type":"integer","minimum":1,"maximum":50},"rev":{"type":"string","description":"Revision for show, e.g. HEAD, HEAD~1 or a SHA."},"repo":repo}),
                 &["op"],
             ),
             definition(
                 "serve",
                 "Start a remote app server with a private owner preview. Arbitrary cmd requires Shell. Never makes a public exposure; bind the app to 0.0.0.0.",
-                json!({"cmd":string,"port":{"type":"integer","minimum":1,"maximum":65535},"ready_timeout_secs":{"type":"integer","minimum":1,"maximum":90}}),
+                json!({"cmd":string,"port":{"type":"integer","minimum":1,"maximum":65535},"ready_timeout_secs":{"type":"integer","minimum":1,"maximum":90},"repo":repo}),
                 &["cmd"],
             ),
             definition(
@@ -1488,13 +1829,59 @@ impl ToolExecutor {
     }
 }
 
-fn safe_git_read(op: &str) -> String {
-    let operation = if op == "status" {
-        "status --porcelain=v1 --untracked-files=normal"
-    } else {
-        "diff --no-ext-diff --no-textconv HEAD"
+/// Read-only git with hooks, fsmonitor, external diff/textconv and signature
+/// programs disabled. `rev` is pre-validated to a strict revision charset.
+fn safe_git_read(op: &str, limit: Option<usize>, rev: Option<&str>) -> String {
+    let operation = match op {
+        "status" => "status --porcelain=v1 --untracked-files=normal".to_owned(),
+        "log" => format!(
+            "log -n {} --no-decorate --no-show-signature --format=%H%x09%aI%x09%an%x09%s",
+            limit.unwrap_or(10)
+        ),
+        "show" => format!(
+            "show --stat --patch --no-ext-diff --no-textconv --no-show-signature --format=fuller '{}' --",
+            rev.unwrap_or("HEAD")
+        ),
+        _ => "diff --no-ext-diff --no-textconv HEAD".to_owned(),
     };
     format!(
         "env -i PATH=/usr/bin:/bin GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_OPTIONAL_LOCKS=0 git -c core.fsmonitor=false -c core.hooksPath=/dev/null --no-pager {operation}"
     )
+}
+
+/// Model view of Buildr's repository listing: name filter, ≤200 entries, and
+/// per-installation errors (an unreachable installation is not "no repositories").
+fn github_repos(listing: &Value, query: Option<&str>) -> Result<Value> {
+    let all = listing["repos"]
+        .as_array()
+        .context("invalid Buildr GitHub repositories response")?;
+    let query = query.map(str::trim).filter(|q| !q.is_empty()).map(str::to_lowercase);
+    let matching: Vec<Value> = all
+        .iter()
+        .filter(|repo| {
+            repo["full_name"].as_str().is_some_and(|name| {
+                valid_repo(name)
+                    && query.as_deref().is_none_or(|q| name.to_lowercase().contains(q))
+            })
+        })
+        .map(|repo| {
+            json!({"full_name":repo["full_name"],"private":repo["private"],"installation_id":repo["installation_id"],
+                "account_login":repo["account_login"],"default_branch":repo["default_branch"]})
+        })
+        .collect();
+    let errors: Vec<Value> = listing["installations"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|installation| installation["error"].as_str().is_some_and(|e| !e.is_empty()))
+        .map(|installation| {
+            json!({"installation_id":installation["installation_id"],"account_login":installation["account_login"],
+                "error":installation["error"].as_str().map(|e| e.chars().take(500).collect::<String>())})
+        })
+        .collect();
+    let total = matching.len();
+    Ok(json!({
+        "repos":matching.into_iter().take(200).collect::<Vec<_>>(),"total_matches":total,
+        "truncated":total > 200,"errors":errors
+    }))
 }

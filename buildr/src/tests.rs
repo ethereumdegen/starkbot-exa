@@ -1,3 +1,5 @@
+#[path = "checkout_tests.rs"]
+mod checkout_tests;
 #[path = "publication_tests.rs"]
 mod publication_tests;
 use super::*;
@@ -301,6 +303,7 @@ fn context(id: Uuid) -> ToolContext {
         repo: "owner/repo".into(),
         workspace_id: Some(id),
         branch: None,
+        checkouts: vec![],
     }
 }
 #[tokio::test]
@@ -1123,25 +1126,39 @@ fn reservations_require_matching_intent_including_explicit_empty_project() {
     assert!(
         BuildrClient::check_reservation_intent(
             &json!({"repo_full_name":"OWNER/REPO"}),
-            "owner/repo"
+            "owner/repo",
+            &[]
         )
         .is_ok()
     );
-    assert!(BuildrClient::check_reservation_intent(&json!({"repo_full_name":null}), "").is_ok());
+    assert!(BuildrClient::check_reservation_intent(&json!({"repo_full_name":null}), "", &[]).is_ok());
     assert!(
-        BuildrClient::check_reservation_intent(&json!({"repo_full_name":"owner/repo"}), "")
+        BuildrClient::check_reservation_intent(&json!({"repo_full_name":"owner/repo"}), "", &[])
             .is_err()
     );
     assert!(
-        BuildrClient::check_reservation_intent(&json!({"repo_full_name":null}), "owner/repo")
+        BuildrClient::check_reservation_intent(&json!({"repo_full_name":null}), "owner/repo", &[])
             .is_err()
     );
     assert!(
         BuildrClient::check_reservation_intent(
             &json!({"repo_full_name":"another/repo"}),
-            "owner/repo"
+            "owner/repo",
+            &[]
         )
         .is_err()
+    );
+    // Buildr mirrors a session checkout as the workspace's default repository;
+    // that mirror is not a contradictory intent for an empty project.
+    let checkout = [json!({"dir":"reclipr","repo_full_name":"ethereumdegen/reclipr"})];
+    assert!(
+        BuildrClient::check_reservation_intent(&json!({"repo_full_name":"ethereumdegen/reclipr"}), "", &checkout)
+            .is_ok()
+    );
+    let project_dir = [json!({"dir":"app","repo_full_name":"owner/repo"})];
+    assert!(
+        BuildrClient::check_reservation_intent(&json!({"repo_full_name":"owner/repo"}), "", &project_dir)
+            .is_err()
     );
 }
 

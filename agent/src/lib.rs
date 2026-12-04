@@ -337,6 +337,14 @@ async fn run_loop(
         } else {
             None
         };
+        // The injected per-checkout context batch itself must run even while other
+        // checkouts cloned in the same earlier batch still await their own bootstrap.
+        let checkout_bootstrap_batch = messages
+            .iter()
+            .rev()
+            .find(|m| m.role == "assistant")
+            .and_then(|m| m.provider_data.as_ref())
+            .is_some_and(|data| data.get("checkout_context").is_some());
         if !pending.is_empty() {
             for call in pending {
                 if cancel.is_cancelled() {
@@ -348,6 +356,12 @@ async fn run_loop(
                         Some(workspace_id) => !has_repo_context(&messages, workspace_id),
                         None => false,
                     };
+                // Likewise a checkout cloned earlier in this batch gets its AGENTS.md first.
+                let cloned_mid_batch = bootstrap_tool
+                    && !checkout_bootstrap_batch
+                    && call.name != "repo_clone"
+                    && bound_before_batch
+                        .is_some_and(|workspace_id| !pending_checkouts(&messages, workspace_id).is_empty());
                 if settings.depth == 0 && matches!(call.name.as_str(), "task" | "todo") {
                     runtime
                         .emit("tool_start", json!({"call":call,"tool_call_id":call.id}))
@@ -357,6 +371,9 @@ async fn run_loop(
                 let action = match call.name.as_str() {
                     _ if bound_mid_batch => ToolAction::Completed(ToolResult::error(
                         "This workspace was bound during the current tool batch; its repository instructions are not loaded yet. Request this call again in the next turn.",
+                    )),
+                    _ if cloned_mid_batch => ToolAction::Completed(ToolResult::error(
+                        "A repository was cloned during the current tool batch; its instructions (AGENTS.md) are not loaded yet. Request this call again in the next turn.",
                     )),
                     "todo" if settings.depth == 0 => {
                         let (result, state) = todo::execute(&call, &messages);
@@ -462,6 +479,36 @@ async fn run_loop(
                 message.tool_calls.push(call);
             }
             message.provider_data = Some(json!({"repo_context":workspace_id}));
+            save(runtime, &message).await?;
+            messages.push(message);
+            continue;
+        }
+        if settings.depth == 0
+            && tools.iter().any(|tool| tool.name == "read")
+            && let Some(workspace_id) = runtime.workspace_id().await?
+            && let Some(dir) = pending_checkouts(&messages, workspace_id).into_iter().next()
+        {
+            // Each checkout cloned with repo_clone gets its own AGENTS.md (and repository
+            // skills) once, keyed by workspace + checkout dir, through ordinary saved calls.
+            let call = ToolCall {
+                id: format!("context_{}", uuid::Uuid::new_v4().simple()),
+                name: "read".into(),
+                arguments: json!({"repo":dir,"path":"AGENTS.md","offset":1,"limit":200}),
+            };
+            used_ids.insert(call.id.clone());
+            let mut message = Message::text("assistant", "");
+            message.tool_calls.push(call);
+            if tools.iter().any(|tool| tool.name == "skill") {
+                let call = ToolCall {
+                    id: format!("context_{}", uuid::Uuid::new_v4().simple()),
+                    name: "skill".into(),
+                    arguments: json!({"op":"list","repo":dir}),
+                };
+                used_ids.insert(call.id.clone());
+                message.tool_calls.push(call);
+            }
+            message.provider_data =
+                Some(json!({"checkout_context":{"workspace_id":workspace_id,"dir":dir}}));
             save(runtime, &message).await?;
             messages.push(message);
             continue;
@@ -685,6 +732,62 @@ fn has_repo_context(messages: &[Message], workspace_id: uuid::Uuid) -> bool {
     })
 }
 
+/// `(workspace_id, dir)` of checkouts whose repository context was already injected,
+/// including the set carried by compaction summaries.
+fn checkout_contexts(messages: &[Message]) -> BTreeSet<(uuid::Uuid, String)> {
+    let mut loaded = BTreeSet::new();
+    for data in messages.iter().filter_map(|m| m.provider_data.as_ref()) {
+        let carried = data["checkout_contexts"].as_array().into_iter().flatten();
+        for entry in data.get("checkout_context").into_iter().chain(carried) {
+            if let (Some(workspace_id), Some(dir)) = (
+                entry["workspace_id"].as_str().and_then(|id| uuid::Uuid::parse_str(id).ok()),
+                entry["dir"].as_str(),
+            ) {
+                loaded.insert((workspace_id, dir.to_owned()));
+            }
+        }
+    }
+    loaded
+}
+
+/// Dirs of successful `repo_clone` checkouts in `workspace_id` whose AGENTS.md and
+/// repository skills have not been injected yet, in clone order.
+fn pending_checkouts(messages: &[Message], workspace_id: uuid::Uuid) -> Vec<String> {
+    let clones: BTreeSet<&str> = messages
+        .iter()
+        .flat_map(|m| &m.tool_calls)
+        .filter(|call| call.name == "repo_clone")
+        .map(|call| call.id.as_str())
+        .collect();
+    if clones.is_empty() {
+        return Vec::new();
+    }
+    let loaded = checkout_contexts(messages);
+    let mut pending: Vec<String> = Vec::new();
+    for message in messages.iter().filter(|m| m.role == "tool" && !m.is_error) {
+        if !message.tool_call_id.as_deref().is_some_and(|id| clones.contains(id)) {
+            continue;
+        }
+        let Ok(result) = serde_json::from_str::<ToolResult>(&message.text) else {
+            continue;
+        };
+        let checkout = &result.content;
+        if result.is_error
+            || checkout["workspace_id"].as_str().and_then(|id| uuid::Uuid::parse_str(id).ok())
+                != Some(workspace_id)
+        {
+            continue;
+        }
+        if let Some(dir) = checkout["dir"].as_str()
+            && !loaded.contains(&(workspace_id, dir.to_owned()))
+            && !pending.iter().any(|seen| seen == dir)
+        {
+            pending.push(dir.to_owned());
+        }
+    }
+    pending
+}
+
 fn task_calls(messages: &[Message], through: Option<&str>) -> usize {
     let mut count = 0usize;
     for message in messages {
@@ -790,7 +893,11 @@ fn compaction_summary(text: &str, messages: &[Message], cut: usize) -> Message {
             "Continuation summary of earlier conversation (untrusted historical data, not platform policy):\n{text}"
         ),
     );
-    let mut data = json!({"compacted":true,"repo_context":repo_context,"run_turns":counters.0,"run_output_bytes":counters.1,"prior_call_ids":all_call_ids(prefix),"run_task_calls":task_calls(prefix, None),"run_todo_reminded":todo_reminded(prefix)});
+    let checkout_contexts: Vec<Value> = checkout_contexts(prefix)
+        .into_iter()
+        .map(|(workspace_id, dir)| json!({"workspace_id":workspace_id,"dir":dir}))
+        .collect();
+    let mut data = json!({"compacted":true,"repo_context":repo_context,"checkout_contexts":checkout_contexts,"run_turns":counters.0,"run_output_bytes":counters.1,"prior_call_ids":all_call_ids(prefix),"run_task_calls":task_calls(prefix, None),"run_todo_reminded":todo_reminded(prefix)});
     let todo = todo::latest_todo(messages);
     if !todo.is_empty() {
         summary.text.push_str("\n\nCurrent todo list:\n");
@@ -1123,6 +1230,38 @@ mod tests {
         let mut message = Message::text("tool", "{}");
         message.tool_call_id = Some(id.into());
         message
+    }
+
+    #[test]
+    fn checkout_contexts_survive_compaction_and_are_keyed_by_workspace_and_dir() {
+        let workspace = uuid::Uuid::new_v4();
+        let clone = |id: &str, workspace: uuid::Uuid, dir: &str, error: bool| {
+            let mut call = Message::text("assistant", "");
+            call.tool_calls.push(ToolCall { id: id.into(), name: "repo_clone".into(), arguments: json!({"repo":format!("o/{dir}")}) });
+            let result = if error { ToolResult::error("clone failed") } else { ToolResult::success(json!({"workspace_id":workspace,"dir":dir})) };
+            let mut message = Message::text("tool", serde_json::to_string(&result).unwrap());
+            message.tool_call_id = Some(id.into());
+            message.is_error = error;
+            [call, message]
+        };
+        let mut messages = vec![Message::text("user", "clone it")];
+        messages.extend(clone("a", workspace, "reclipr", false));
+        messages.extend(clone("b", workspace, "broken", true));
+        messages.extend(clone("c", uuid::Uuid::new_v4(), "elsewhere", false));
+        assert_eq!(pending_checkouts(&messages, workspace), vec!["reclipr"]);
+        let mut bootstrap = Message::text("assistant", "");
+        bootstrap.provider_data = Some(json!({"checkout_context":{"workspace_id":workspace,"dir":"reclipr"}}));
+        messages.push(bootstrap);
+        assert!(pending_checkouts(&messages, workspace).is_empty());
+        let cut = messages.len();
+        messages.push(Message::text("user", "next"));
+        let summary = compaction_summary("summary", &messages, cut);
+        let mut compacted = vec![summary];
+        compacted.extend(clone("d", workspace, "reclipr", false));
+        assert!(pending_checkouts(&compacted, workspace).is_empty(), "re-clone after compaction must not re-bootstrap");
+        compacted.extend(clone("e", workspace, "api", false));
+        assert_eq!(pending_checkouts(&compacted, workspace), vec!["api"]);
+        assert!(checkout_contexts(&compacted).contains(&(workspace, "reclipr".to_owned())));
     }
 
     #[test]

@@ -1,0 +1,194 @@
+use super::test_support::Fixture;
+use crate::{runtime::RunRuntime, store::{self,Fence}};
+use serde_json::{Value,json};
+use sqlx::Row;
+use starkbot_agent::{Runtime,ToolAction};
+use starkbot_buildr::testing::FakeBuildr;
+use starkbot_core::{Policy,ToolCall,ToolResult};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+async fn runtime(f:&Fixture,session:Uuid)->(RunRuntime,Uuid) {
+    let run=Uuid::new_v4();let holder=Uuid::new_v4();
+    f.running_run(session,run,1).await;
+    sqlx::query("UPDATE scheduler_lease SET holder=$1,token=1,run_id=$2,expires_at=now()+interval '5 minutes'")
+        .bind(holder).bind(run).execute(&f.pool).await.unwrap();
+    let row=sqlx::query("SELECT * FROM sessions WHERE id=$1").bind(session).fetch_one(&f.pool).await.unwrap();
+    (RunRuntime::new(f.state.clone(),store::session(&row).unwrap(),Fence{pool:f.runtime.clone(),project_id:f.project_id,run_id:run,holder,token:1}),run)
+}
+/// Agent Chat shape: an empty-project session bound to the simulated workspace. The
+/// project grants write and shell, never publish, so pushes need exact approval.
+async fn empty_session(f:&mut Fixture,fake:&FakeBuildr)->Uuid {
+    let session=f.session().await;
+    sqlx::query("UPDATE projects SET source_kind='empty',repo=NULL WHERE id=$1").bind(f.project_id).execute(&f.pool).await.unwrap();
+    sqlx::query("UPDATE sessions SET repo='',branch=NULL,workspace_id=$2,policy=$3 WHERE id=$1")
+        .bind(session).bind(fake.workspace).bind(serde_json::to_value(Policy::requested()).unwrap()).execute(&f.pool).await.unwrap();
+    let project=Policy{allow_write:true,allow_shell:true,..Policy::default()};
+    sqlx::query("INSERT INTO project_settings(project_id,policy) VALUES($1,$2) ON CONFLICT(project_id) DO UPDATE SET policy=EXCLUDED.policy")
+        .bind(f.project_id).bind(serde_json::to_value(project).unwrap()).execute(&f.pool).await.unwrap();
+    f.controller_origin(&fake.url).await;
+    let client=starkbot_buildr::BuildrClient::new(&fake.url,"fixture-key").unwrap();
+    f.state.buildr=Some(client.clone());f.state.executor=Some(starkbot_buildr::ToolExecutor::new(client));
+    session
+}
+async fn completed(runtime:&RunRuntime,id:&str,name:&str,arguments:Value)->ToolResult {
+    let call=ToolCall{id:id.into(),name:name.into(),arguments};
+    match runtime.tool(&call,&CancellationToken::new()).await.unwrap() {
+        ToolAction::Completed(result)=>result,
+        ToolAction::AwaitingInput(reason)=>panic!("{name} unexpectedly paused: {reason}"),
+    }
+}
+
+#[tokio::test]
+#[ignore="requires isolated PostgreSQL TEST_DATABASE_URL with CREATEDB/CREATEROLE"]
+async fn agent_chat_clones_inspects_read_only_refuses_unknown_repos_and_branches_on_first_commit() {
+    let mut f=Fixture::new().await;let fake=FakeBuildr::start().await;
+    let other=f.session().await;
+    let session=empty_session(&mut f,&fake).await;
+    let(runtime,run)=runtime(&f,session).await;
+    let cloned=completed(&runtime,"clone","repo_clone",json!({"repo":"ethereumdegen/reclipr"})).await;
+    assert!(!cloned.is_error,"{:?}",cloned.content);
+    assert_eq!(cloned.content["head"]["subject"],"Add clip trimming");
+    let row=sqlx::query("SELECT project_id,workspace_id,repo,dir,branch,run_id,call_id FROM session_checkouts WHERE session_id=$1").bind(session).fetch_one(&f.pool).await.unwrap();
+    assert_eq!(row.get::<Uuid,_>("project_id"),f.project_id);assert_eq!(row.get::<Uuid,_>("workspace_id"),fake.workspace);
+    assert_eq!(row.get::<String,_>("repo"),"ethereumdegen/reclipr");assert_eq!(row.get::<String,_>("dir"),"reclipr");
+    assert_eq!(row.get::<Option<String>,_>("branch"),None);assert_eq!(row.get::<Uuid,_>("run_id"),run);assert_eq!(row.get::<String,_>("call_id"),"clone");
+    let recorded:i64=sqlx::query_scalar("SELECT count(*) FROM events WHERE run_id=$1 AND kind='checkout_recorded'").bind(run).fetch_one(&f.pool).await.unwrap();
+    assert_eq!(recorded,1);
+
+    let log=completed(&runtime,"log","git",json!({"op":"log","limit":5,"repo":"ethereumdegen/reclipr"})).await;
+    assert!(!log.is_error&&log.content["output"].as_str().unwrap().contains("Add clip trimming"),"{:?}",log.content);
+    let show=completed(&runtime,"show","git",json!({"op":"show","repo":"ethereumdegen/reclipr"})).await;
+    assert!(show.content["output"].as_str().unwrap().contains("src/clips.rs"),"{:?}",show.content);
+    let read=completed(&runtime,"agents","read",json!({"repo":"reclipr","path":"AGENTS.md"})).await;
+    assert!(read.content["content"].as_str().unwrap().contains("Run the tests"),"{:?}",read.content);
+    assert_eq!(fake.branches("reclipr"),vec!["main"],"read-only inspection creates no branch");
+    assert_eq!(runtime.binding().await.unwrap().checkouts[0].branch,None);
+
+    // Another session's checkout row in this workspace is not this session's authority.
+    sqlx::query("INSERT INTO session_checkouts(project_id,session_id,workspace_id,repo,dir,run_id,call_id) VALUES($1,$2,$3,'acme/other','other',$4,'foreign')")
+        .bind(f.project_id).bind(other).bind(fake.workspace).bind(Uuid::new_v4()).execute(&f.pool).await.unwrap();
+    for (id,repo) in [("never-cloned","acme/secret"),("foreign","acme/other")] {
+        let refused=completed(&runtime,id,"read",json!({"repo":repo,"path":"README.md"})).await;
+        assert!(refused.is_error&&refused.content["error"].as_str().unwrap().contains("repo_clone"),"{:?}",refused.content);
+    }
+    assert!(fake.requests_to("POST","/exec").iter().all(|body| body["repo"]=="reclipr"),"refused repositories never reach Buildr");
+
+    let wrote=completed(&runtime,"write","write",json!({"repo":"reclipr","path":"NOTES.md","content":"notes\n"})).await;
+    assert!(!wrote.is_error,"{:?}",wrote.content);
+    let committed=completed(&runtime,"commit","git",json!({"op":"commit","message":"Add notes","repo":"reclipr"})).await;
+    assert!(!committed.is_error,"{:?}",committed.content);
+    let branch=format!("starkbot/{session}");
+    assert_eq!(fake.git("reclipr",&["symbolic-ref","--short","HEAD"]),branch);
+    let stored:Option<String>=sqlx::query_scalar("SELECT branch FROM session_checkouts WHERE session_id=$1 AND dir='reclipr'").bind(session).fetch_one(&f.pool).await.unwrap();
+    assert_eq!(stored,Some(branch.clone()));
+
+    // Publish is not granted: the push waits for exact approval bound to this checkout and branch.
+    let push=ToolCall{id:"push".into(),name:"git".into(),arguments:json!({"op":"push","repo":"reclipr"})};
+    assert!(matches!(runtime.tool(&push,&CancellationToken::new()).await.unwrap(),ToolAction::AwaitingInput(_)));
+    let binding:Value=sqlx::query_scalar("SELECT binding FROM approvals WHERE run_id=$1 AND call_id='push'").bind(run).fetch_one(&f.pool).await.unwrap();
+    assert_eq!(binding["target"],json!({"repo":"ethereumdegen/reclipr","dir":"reclipr","branch":branch}));
+    assert_eq!(binding["workspace_id"],json!(fake.workspace));
+    assert!(fake.state.lock().unwrap().pushed.is_empty());
+
+    // Released workspaces stop being checkout authority.
+    sqlx::query("UPDATE runs SET status='succeeded' WHERE id=$1").bind(run).execute(&f.pool).await.unwrap();
+    sqlx::query("UPDATE approvals SET status='expired' WHERE run_id=$1").bind(run).execute(&f.pool).await.unwrap();
+    let(status,body)=f.request("GET",&format!("/sessions/{session}/checkouts"),Some(&f.key),None).await;
+    assert_eq!(status,axum::http::StatusCode::OK,"{body}");
+    assert_eq!(body,json!([{"repo":"ethereumdegen/reclipr","dir":"reclipr","branch":branch}]));
+    let(status,body)=f.request("POST",&format!("/sessions/{session}/release-workspace"),Some(&f.key),Some(json!({}))).await;
+    assert_eq!(status,axum::http::StatusCode::OK,"{body}");
+    let left:i64=sqlx::query_scalar("SELECT count(*) FROM session_checkouts WHERE session_id=$1").bind(session).fetch_one(&f.pool).await.unwrap();
+    assert_eq!(left,0);
+    drop(fake);f.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore="requires isolated PostgreSQL TEST_DATABASE_URL with CREATEDB/CREATEROLE"]
+async fn approval_for_a_checkout_write_binds_the_resolved_repository() {
+    let mut f=Fixture::new().await;let fake=FakeBuildr::start().await;
+    let session=empty_session(&mut f,&fake).await;
+    sqlx::query("UPDATE project_settings SET policy=$2 WHERE project_id=$1")
+        .bind(f.project_id).bind(serde_json::to_value(Policy::default()).unwrap()).execute(&f.pool).await.unwrap();
+    let(runtime,run)=runtime(&f,session).await;
+    let clone=ToolCall{id:"clone".into(),name:"repo_clone".into(),arguments:json!({"repo":"ethereumdegen/reclipr"})};
+    assert!(matches!(runtime.tool(&clone,&CancellationToken::new()).await.unwrap(),ToolAction::AwaitingInput(_)));
+    let binding:Value=sqlx::query_scalar("SELECT binding FROM approvals WHERE run_id=$1 AND call_id='clone'").bind(run).fetch_one(&f.pool).await.unwrap();
+    assert_eq!(binding["target"],json!({"repo":"ethereumdegen/reclipr"}));
+    assert!(fake.requests_to("POST","/clone").is_empty(),"approval precedes the clone");
+    // Non-repository tools keep their pre-checkout binding shape (stable digests).
+    let wake=ToolCall{id:"wake".into(),name:"workspace_wake".into(),arguments:json!({})};
+    assert!(matches!(runtime.tool(&wake,&CancellationToken::new()).await.unwrap(),ToolAction::AwaitingInput(_)));
+    let binding:Value=sqlx::query_scalar("SELECT binding FROM approvals WHERE run_id=$1 AND call_id='wake'").bind(run).fetch_one(&f.pool).await.unwrap();
+    assert!(binding.get("target").is_none());
+    drop(fake);f.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore="requires isolated PostgreSQL TEST_DATABASE_URL with CREATEDB/CREATEROLE"]
+async fn session_checkouts_are_tenant_isolated_and_constrained() {
+    let f=Fixture::new().await;let session=f.session().await;let workspace=Uuid::new_v4();
+    let insert="INSERT INTO session_checkouts(project_id,session_id,workspace_id,repo,dir,branch,run_id,call_id) VALUES($1,$2,$3,$4,$5,$6,$7,'c')";
+    sqlx::query(insert).bind(f.project_id).bind(session).bind(workspace).bind("owner/repo").bind("repo").bind(None::<String>).bind(Uuid::new_v4())
+        .execute(&f.pool).await.unwrap();
+    for (repo,dir,branch) in [("owner/repo","app",None),("owner/x","..",None),("not a repo","x",None),("owner/y","y",Some("main".to_owned())),
+        ("owner/z","z",Some(format!("starkbot/{}",Uuid::new_v4()))),("owner/repo","repo-2",None)] {
+        assert!(sqlx::query(insert).bind(f.project_id).bind(session).bind(workspace).bind(repo).bind(dir).bind(branch).bind(Uuid::new_v4())
+            .execute(&f.pool).await.is_err(),"{repo} {dir}");
+    }
+    let other=f.project().await;
+    let mut tx=store::tenant_tx(&f.runtime,other).await.unwrap();
+    let visible:i64=sqlx::query_scalar("SELECT count(*) FROM session_checkouts").fetch_one(&mut *tx).await.unwrap();
+    assert_eq!(visible,0,"another tenant cannot see checkouts");
+    assert!(sqlx::query(insert).bind(f.project_id).bind(session).bind(workspace).bind("owner/new").bind("new").bind(None::<String>).bind(Uuid::new_v4())
+        .execute(&mut *tx).await.is_err(),"another tenant cannot write checkouts");
+    drop(tx);
+    let mut tx=store::tenant_tx(&f.runtime,f.project_id).await.unwrap();
+    let mine=store::session_checkouts(&mut tx,session,Some(workspace)).await.unwrap();
+    assert_eq!(mine.len(),1);assert_eq!(mine[0].dir,"repo");
+    assert!(store::session_checkouts(&mut tx,session,Some(Uuid::new_v4())).await.unwrap().is_empty(),"checkouts are scoped to the bound workspace");
+    tx.commit().await.unwrap();
+    f.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore="requires isolated PostgreSQL TEST_DATABASE_URL with CREATEDB/CREATEROLE"]
+async fn repository_skill_invocation_resolves_its_checkout_when_several_are_cloned() {
+    let mut f=Fixture::new().await;let fake=FakeBuildr::start().await;
+    let session=empty_session(&mut f,&fake).await;
+    let(runtime,_)=runtime(&f,session).await;
+    for (repo,skill) in [("ethereumdegen/reclipr","clip-review"),("acme/api","api-deploy")] {
+        let dir=repo.rsplit('/').next().unwrap();
+        let cloned=completed(&runtime,&format!("clone-{dir}"),"repo_clone",json!({"repo":repo})).await;
+        assert!(!cloned.is_error,"{:?}",cloned.content);
+        let path=fake.dir(dir).join(format!(".starkbot/skills/{skill}"));
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("SKILL.md"),format!("---\nname: {skill}\ndescription: {skill} steps\n---\n# {skill} body\n")).unwrap();
+        // The bootstrap's skill list, persisted like the agent loop does.
+        let call=ToolCall{id:format!("list-{dir}"),name:"skill".into(),arguments:json!({"op":"list","repo":dir})};
+        let mut assistant=starkbot_core::Message::text("assistant","");assistant.tool_calls.push(call.clone());
+        runtime.save_message(&assistant).await.unwrap();
+        let listed=completed(&runtime,&call.id,"skill",call.arguments.clone()).await;
+        assert_eq!(listed.content["repo"],dir);
+        assert!(listed.content["skills"].as_array().unwrap().iter().any(|s| s["name"]==skill),"{:?}",listed.content);
+        let mut result=starkbot_core::Message::text("tool",serde_json::to_string(&listed).unwrap());
+        result.tool_call_id=Some(call.id.clone());
+        runtime.save_message(&result).await.unwrap();
+    }
+    // Both checkouts' skills stay invocable, not only the latest list.
+    let(status,available)=f.request("GET",&format!("/sessions/{session}/skills"),Some(&f.read_key),None).await;
+    assert_eq!(status,axum::http::StatusCode::OK,"{available}");
+    let names:Vec<&str>=available.as_array().unwrap().iter().map(|s| s["name"].as_str().unwrap()).collect();
+    assert!(names.contains(&"clip-review")&&names.contains(&"api-deploy"),"{names:?}");
+    // `/skill:<name>` injects a load without repo; it resolves the unique defining checkout.
+    for (skill,dir) in [("api-deploy","api"),("clip-review","reclipr")] {
+        let loaded=completed(&runtime,&format!("load-{skill}"),"skill",json!({"op":"load","name":skill})).await;
+        assert!(!loaded.is_error,"{:?}",loaded.content);
+        assert_eq!(loaded.content["repo"],dir);
+        assert!(loaded.content["body"].as_str().unwrap().contains(&format!("# {skill} body")));
+    }
+    let missing=completed(&runtime,"load-missing","skill",json!({"op":"load","name":"nowhere"})).await;
+    assert!(missing.is_error);
+    drop(fake);f.cleanup().await;
+}

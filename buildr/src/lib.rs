@@ -4,7 +4,8 @@
 //! Detached cancellation stops observing, not the remote process (Buildr has no kill API).
 //!
 //! Filesystem tools require system `/usr/bin/python3` on the remote sprite and run
-//! from the uniquely matched session checkout `/workspace/<dir>`. Text reads cap files at 8 MiB and
+//! from the resolved session checkout `/workspace/<dir>` (a recorded `repo_clone`
+//! checkout, or the project's uniquely matched repository/empty `app` directory). Text reads cap files at 8 MiB and
 //! visible output at 24K characters. Writes cap input at 128 KiB and require an
 //! existing parent directory; use an approved remote shell to create directories.
 //! Existing files require a current SHA256. Atomic replacement and a stable flock
@@ -22,7 +23,9 @@
 //! a 150-second deadline, and a 1 MiB response cap. No external URL fetch tool is
 //! exposed; approved remote shell may use its own network authority explicitly.
 mod tools;
-pub use tools::{RemoteEvents, ToolExecutor};
+pub use tools::{RemoteEvents, ToolExecutor, approval_target, resolve_checkout, valid_repo};
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 
 use anyhow::{Context, Result, bail};
 use reqwest::{Client, Method, Url};
@@ -274,20 +277,30 @@ impl BuildrClient {
     /// Call strict workspace/branch verification before project file effects.
     pub async fn verify_workspace_reservation(&self, id: Uuid, repo: &str) -> Result<Value> {
         let workspace = self.owned_workspace(id).await?;
-        Self::check_reservation_intent(&workspace, repo)?;
         let repos = self
             .request("GET", &format!("/api/v1/workspaces/{id}/repos"), None)
             .await?;
         let entries = repos.as_array().context("invalid Buildr repos response")?;
+        Self::check_reservation_intent(&workspace, repo, entries)?;
         if !entries.is_empty() {
             // Existing records are not enough to bless a contradictory checkout.
             self.workspace_binding(id, repo, None).await?;
         }
         Ok(workspace)
     }
-    pub(crate) fn check_reservation_intent(workspace: &Value, repo: &str) -> Result<()> {
+    /// Buildr mirrors its default checkout into `workspace.repo_full_name`, so an
+    /// empty-project workspace that later received session checkouts (`repo_clone`)
+    /// may name one of those checkouts there; any other intent is a mismatch.
+    pub(crate) fn check_reservation_intent(workspace: &Value, repo: &str, entries: &[Value]) -> Result<()> {
         let intent = workspace["repo_full_name"].as_str().unwrap_or("");
-        if !intent.eq_ignore_ascii_case(repo) {
+        let mirrored = repo.is_empty()
+            && entries.iter().any(|entry| {
+                entry["dir"] != "app"
+                    && entry["repo_full_name"]
+                        .as_str()
+                        .is_some_and(|name| name.eq_ignore_ascii_case(intent))
+            });
+        if !intent.eq_ignore_ascii_case(repo) && !mirrored {
             bail!("workspace reservation does not match the bound project intent");
         }
         Ok(())
@@ -308,6 +321,15 @@ impl BuildrClient {
         }
         Ok(ws)
     }
+    pub(crate) async fn workspace_repos(&self, id: Uuid) -> Result<Vec<Value>> {
+        let repos = self
+            .request("GET", &format!("/api/v1/workspaces/{id}/repos"), None)
+            .await?;
+        match repos {
+            Value::Array(entries) => Ok(entries),
+            _ => bail!("invalid Buildr repos response"),
+        }
+    }
     pub(crate) async fn workspace_binding(
         &self,
         id: Uuid,
@@ -315,13 +337,12 @@ impl BuildrClient {
         branch: Option<&str>,
     ) -> Result<(Value, String)> {
         let ws = self.owned_workspace(id).await?;
-        let repos = self
-            .request("GET", &format!("/api/v1/workspaces/{id}/repos"), None)
-            .await?;
-        let entries = repos.as_array().context("invalid Buildr repos response")?;
+        let entries = self.workspace_repos(id).await?;
         let dir = if repo.is_empty() {
-            if !entries.is_empty()
-                || ws["repo_full_name"].as_str().is_some_and(|r| !r.is_empty())
+            // Session checkouts (repo_clone) live beside the empty project's own
+            // directory; the project directory itself must never be a repository.
+            if entries.iter().any(|entry| entry["dir"] == "app")
+                || Self::check_reservation_intent(&ws, repo, &entries).is_err()
                 || branch.is_some()
             {
                 bail!("empty project requires a workspace without a repository binding");
@@ -330,17 +351,43 @@ impl BuildrClient {
             // not a fabricated workspace_repos row or git origin.
             "app"
         } else {
-            if entries.len() != 1
-                || !entries[0]["repo_full_name"]
+            let mut matching = entries.iter().filter(|entry| {
+                entry["repo_full_name"]
                     .as_str()
                     .is_some_and(|name| name.eq_ignore_ascii_case(repo))
-            {
-                bail!("session repository must be uniquely cloned in a dedicated workspace");
+            });
+            match (matching.next(), matching.next()) {
+                (Some(entry), None) => entry["dir"].as_str().context("repo dir missing")?,
+                _ => bail!("session repository must be uniquely cloned in a dedicated workspace"),
             }
-            entries[0]["dir"].as_str().context("repo dir missing")?
         };
         self.inspect_project(id, dir, repo, branch, false).await?;
         Ok((ws, dir.to_owned()))
+    }
+    /// Verify a recorded session checkout against Buildr's records and the actual
+    /// git origin (and session branch once one exists). Returns the helper data,
+    /// including HEAD. Read-only: never creates a branch.
+    pub(crate) async fn checkout_binding(
+        &self,
+        id: Uuid,
+        checkout: &starkbot_core::Checkout,
+    ) -> Result<Value> {
+        self.owned_workspace(id).await?;
+        let entries = self.workspace_repos(id).await?;
+        if !entries.iter().any(|entry| {
+            entry["dir"] == checkout.dir.as_str()
+                && entry["repo_full_name"]
+                    .as_str()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(&checkout.repo))
+        }) {
+            bail!(
+                "checkout {} is no longer present in the workspace at {}",
+                checkout.repo,
+                checkout.dir
+            );
+        }
+        self.inspect_project(id, &checkout.dir, &checkout.repo, checkout.branch.as_deref(), false)
+            .await
     }
     pub(crate) async fn inspect_project(
         &self,

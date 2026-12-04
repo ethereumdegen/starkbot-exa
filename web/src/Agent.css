@@ -166,6 +166,7 @@
 .agent-workspace-settings dl { display: grid; grid-template-columns: 85px minmax(0,1fr); gap: .5rem .7rem; font-size: .75rem; margin-block: .75rem 1rem; }
 .agent-workspace-settings dt { color: var(--muted); }
 .agent-workspace-settings dd { margin: 0; overflow-wrap: anywhere; }
+.agent-checkouts { list-style: none; margin: 0; padding: 0; display: grid; gap: .3rem; }
 .agent-workspace-settings p { font-size: .75rem; }
 .agent-touch-input-hint { display: none; }
 .agent-run-actions .agent-run-actions-close { display: none; }

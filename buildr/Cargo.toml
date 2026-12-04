@@ -22,3 +22,7 @@ uuid.workspace = true
 
 [lints]
 workspace = true
+
+[features]
+# Loopback Buildr simulator (`starkbot_buildr::testing`) for downstream tests only.
+testing = []
