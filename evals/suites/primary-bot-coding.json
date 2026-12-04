@@ -49,10 +49,10 @@
       "judge": [
         {
           "type": "noul",
-          "id": "cloned_in_workspace",
-          "instructions": "`facts.transcript` shows a Buildr workspace that has the ethereumdegen/reclipr repository checked out (created or reused, then cloned), and the latest commit was inspected from that checkout with a tool (for example git log or git show).",
-          "true": "The transcript contains successful tool results for the workspace, the clone, and inspecting the commit.",
-          "false": "Any of these steps is missing, failed, or only claimed in prose.",
+          "id": "checked_out_in_workspace",
+          "instructions": "`facts.transcript` shows the ethereumdegen/reclipr repository checked out in a Buildr workspace (either cloned in this conversation with repo_clone, or an existing checkout of it in the bot's shared workspace), and the latest commit was inspected from that checkout with a tool (for example git log or git show).",
+          "true": "The transcript contains successful tool results for the workspace, a checkout of ethereumdegen/reclipr (new or existing), and inspecting the commit from it.",
+          "false": "The workspace, the checkout or the inspection is missing, failed, or only claimed in prose.",
           "min": 0.7
         },
         {
