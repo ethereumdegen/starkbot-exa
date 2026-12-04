@@ -173,6 +173,7 @@ fn routes(state: AppState) -> Router {
         .unwrap_or_else(|_| header::HeaderValue::from_static("default-src 'self'; object-src 'none'; frame-ancestors 'none'"));
     Router::new()
         .merge(identity::router())
+        .merge(projects::router())
         .merge(bots::router())
         .merge(collaboration::router())
         .merge(realtime::router())

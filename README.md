@@ -1,6 +1,6 @@
 # starkbot-exa
 
-A project-shared Rust coding agent and team workspace. Render hosts the small control plane; **buildr.space owns coding files, shell commands, builds, tests and previews**. No local coding/execution fallback runs on Render or the desktop.
+A project-shared Rust coding agent and team workspace. DigitalOcean App Platform hosts the small control plane; **buildr.space owns coding files, shell commands, builds, tests and previews**. No local coding/execution fallback runs on the host or the desktop.
 
 ## Project workspaces
 
@@ -49,14 +49,14 @@ Copy `.env.example` into a private environment file:
 | --- | --- |
 | `MIGRATION_DATABASE_URL` | Schema-owner/operator connection, never the web runtime login |
 | `DATABASE_URL` | Restricted runtime connection |
-| `PUBLIC_URL` | Exact external origin; otherwise Render origin, then local loopback |
+| `PUBLIC_URL` | Exact external origin; otherwise `RENDER_EXTERNAL_URL`, then local loopback |
 | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | Genuine OAuth web-client credentials |
-| `REDIS_URL` | Private Redis/Valkey for fanout and presence |
+| `REDIS_URL` | Optional private Redis/Valkey for fanout and presence; without it realtime falls back to Postgres catch-up and presence is unavailable |
 | `INTEGRATION_ENCRYPTION_KEY` | Base64-encoded **32 random bytes**, stable and privately backed up for project integrations |
 | `SECRET_STORE_ENCRYPTION_KEY` | Separate base64-encoded **32 random bytes** for user Secrets Store values |
 | `WEB_ASSETS_DIR` | Defaults to `web/dist`; packaged image uses `/opt/starkbot/web` |
 
-Generate both encryption keys with a secret manager or `openssl rand -base64 32`. Never commit them or provider credentials. Losing/changing either key makes its existing ciphertext undecryptable. A new Render Blueprint generates correctly encoded values.
+Generate both encryption keys with a secret manager or `openssl rand -base64 32`. Never commit them or provider credentials. Losing/changing either key makes its existing ciphertext undecryptable.
 
 Register **`PUBLIC_URL/auth/google/callback`** as Google's exact redirect URI. For the running local app, use **`http://localhost:8080/auth/google/callback`** with `PUBLIC_URL=http://localhost:8080`. `localhost` and `127.0.0.1` are different origins; use the configured one consistently. Configure Google consent/test users appropriately.
 
@@ -136,7 +136,7 @@ Reading history preserves the viewport; **Jump to latest** resumes following. Re
 
 ## CLI and desktop
 
-Create the project and issue a key in the browser first. Project keys cannot create another project or membership.
+Create the project and issue a key in the browser first: project **Settings → Keys & account**, or a bot's **API keys** page (`/bots/:botId/keys`), which also shows the bot ID and project API base. Keys are shown once, expire within 90 days and can be revoked there. Project keys cannot create another project or membership.
 
 ```sh
 cargo install --locked --path cli
@@ -190,11 +190,38 @@ Connect to the exact server origin with a project key. Credentials stay in Rust,
 
 ## Hosting
 
-The Docker image can serve the static frontend with the Rust backend. Render's `render.yaml` describes a paid 512 MiB web service, paid Postgres and private 256 MiB Key Value; applying it incurs charges. Auto-deploy is off. Google credentials and a restricted runtime database URL are manual. Keep private database/Redis networking and a stable `PUBLIC_URL` with its exact Google callback.
+Production runs on DigitalOcean App Platform. **Every push to `main` deploys** once CI passes: the `offline` job pushes the exact image it built and smoke-tested, then the `deploy` job points the app at it, waits for the rollout and checks `/health/ready`. Deploys never overlap. Pushes to other branches and pull requests only test.
 
-The 512 MiB / 0.5 CPU service is a **target**, not a demonstrated authenticated production-capacity guarantee. Builds run in the build pipeline, never on the live control plane. Representative authenticated builds, sustained multiplayer load and peak memory still need measurement.
+| Resource | Value |
+| --- | --- |
+| App | `starkbot-exa` (`04186366-6293-45eb-9572-477d6c9f357f`), region `nyc`, <https://starkbot-exa-eqas8.ondigitalocean.app>, no custom domain |
+| Service | `web`: one `apps-s-1vcpu-1gb` instance, port 8080, runs `/usr/local/bin/web`, health check `/health/live` |
+| Image | `registry.digitalocean.com/reclipr-efe0fb24/starkbot-exa:<10-character commit SHA>`, pushed by CI |
+| Migrations | `PRE_DEPLOY` job `migrate` runs `/usr/local/bin/migrate` from the same image with `MIGRATION_DATABASE_URL` (schema owner `doadmin`, scoped to the job) before the web service rolls over; a failed migration aborts the deploy |
+| Database | Managed Postgres 17 `starkbot-exa-db` (`66c4da3c-ea79-4d17-8f3d-3d5004c113de`, `db-s-1vcpu-1gb`, `nyc3`), database `starkbot_exa`. `DATABASE_URL` uses the restricted `starkbot_runtime` login; `doadmin` is the schema owner for migrations |
+| Redis | None. `REDIS_URL` is unset, so realtime uses Postgres catch-up only and presence/typing is unavailable |
+| Alerts | `DEPLOYMENT_FAILED`, `DOMAIN_FAILED` |
 
-Previously provisioned resources: [Blueprint](https://dashboard.render.com/blueprint/exs-dc0dohc9v7es739tohlg), [service](https://starkbot-exa-rosl.onrender.com), Postgres `dpg-dc0drju7bikc73f8ckg0-a`. Their older deployment is not this project-only implementation. **Production has not been reset or deployed by this change.** A fresh database is required; never point this baseline at existing production data expecting conversion. Reapproving a Blueprint does not update existing `sync: false` secrets; use the [service environment page](https://dashboard.render.com/web/srv-dc0ds267bikc73f8dscg/env). Do not create duplicate paid resources to work around missing credentials.
+DigitalOcean allows one container registry per account. Its name, `reclipr-efe0fb24`, comes from the first project that used it and cannot be renamed; only the `starkbot-exa` repository inside it belongs to this project. App environment variables (Google client, encryption keys, `DATABASE_URL`, provider/Buildr base URLs) live in the app spec; secrets are stored encrypted there. `PUBLIC_URL` is `${APP_URL}`, so the Google redirect URI is `https://starkbot-exa-eqas8.ondigitalocean.app/auth/google/callback`.
+
+CI needs the repository secret `DIGITALOCEAN_ACCESS_TOKEN` (registry push plus app read/update).
+
+Roll back or deploy a specific commit by hand with an image CI already pushed (`doctl registry repository list-tags starkbot-exa`):
+
+```sh
+APP=04186366-6293-45eb-9572-477d6c9f357f
+TAG=<10-character commit SHA>
+doctl apps spec get "$APP" --format json \
+  | jq --arg tag "$TAG" '((.services[]?, .jobs[]?) | select(.image.repository == "starkbot-exa") | .image.tag) |= $tag' > /tmp/starkbot-exa-spec.json
+doctl apps update "$APP" --spec /tmp/starkbot-exa-spec.json --wait
+curl -fsS https://starkbot-exa-eqas8.ondigitalocean.app/health/ready
+```
+
+Migrations are forward-only, so roll back only to an image whose schema expectations match the database.
+
+The 1 vCPU / 1 GiB instance is not a demonstrated authenticated production-capacity guarantee. Image builds run off the live control plane. Representative authenticated builds, sustained multiplayer load and peak memory still need measurement.
+
+`render.yaml` and the Render resources it created ([Blueprint](https://dashboard.render.com/blueprint/exs-dc0dohc9v7es739tohlg), [service](https://starkbot-exa-rosl.onrender.com), Postgres `dpg-dc0drju7bikc73f8ckg0-a`) are the earlier hosting setup, not production.
 
 ## Spice and acceptance
 
@@ -216,6 +243,36 @@ cargo run --locked -p starkbot-evals -- acceptance --live --allow-paid \
 
 Reports may contain private source/tool traces. No retry-until-one-pass or invented baseline. `--baseline` compares a real observed report. Paid CI evaluations require explicit dispatch; configure required reviewers/protections on the `live-evals` environment before adding secrets.
 
+### Bot agent suites (JSON + Jev)
+
+`check` and `suite` evaluate a bot's Agent Chat from a JSON file; `evals/suites/primary-bot.json` targets the production Primary bot. Each attempt opens a fresh session titled `eval · <suite> · <case> #n`, sends the prompt and any `follow_ups`, resolves approval requests per `approvals`, downloads the full trace and archives the session.
+
+```sh
+cargo run --locked -p starkbot-evals -- check evals/suites/primary-bot.json   # offline: validate, print max attempts/turns/Jev requests
+export STARKBOT_API_KEY=sbe_...      # key from the bot's API keys page
+export TYPESAFE_API_KEY=...          # Jev; required whenever a case has questions
+cargo run --locked -p starkbot-evals -- suite evals/suites/primary-bot.json --live \
+  --output /private/run-2 [--baseline /private/run-1/report.json] [--case direct-answer]...
+```
+
+| Field | Meaning |
+| --- | --- |
+| `target` | `url` (HTTPS origin), `bot_id`, `api_key_env` (default `STARKBOT_API_KEY`) |
+| `defaults` | `provider`, `model`, `timeout_seconds` (300), `consensus` `{runs, required}` (1/1), `permissions` `{provision, write, shell, publish, public_preview}` (all false), `approvals` `deny`\|`approve`\|`cancel` (`deny`), `archive_sessions` (true), `concurrency` (1) |
+| `jev` | `model`, `endpoint`, `api_key_env` (`TYPESAFE_API_KEY`), `max_transcript_chars` (12000), `questions` asked for every case |
+| `cases[]` | `id`, `prompt`, `follow_ups`, `tags`, per-case overrides of the defaults, `expect`, `judge`, `suite_questions` (true) |
+| `expect` | `no_error` (true), `text_contains`, `text_not_contains`, `tools`, `forbid_tools`, `no_tools`, `max_turns` |
+
+Jev questions are typed; the harness applies the pass rule to the answer:
+
+- `{"type":"noul","id","instructions","true"?,"false"?,"min"|"max"}`: yes-probability must be `>= min` or `<= max`.
+- `{"type":"choice","id","instructions","options":{name: description},"pass":[names],"min_probability"}` (0.5): probability mass on `pass` options must reach the minimum.
+- `{"type":"score","id","instructions","levels":[worst..best],"min"}`: the weighted level position, normalized to 0..1, must reach `min`.
+
+Instructions refer to the Jev state: `text` is the final answer; `facts.task` lists the user messages; `facts.transcript` holds assistant turns, tool calls and results (head and tail kept beyond `max_transcript_chars`); `facts.tools_called`, `facts.agent_error` and `facts.turns` complete it. All of a case's questions go in one Jev request per attempt. A case passes only when deterministic `expect` checks pass and then every question passes (Spice runs judges only after assertions pass). Unknown fields, duplicate ids, contradictory expectations and bad thresholds fail `check` before any live call.
+
+Output directory: `report.json` (Spice report, usable as `--baseline`), `traces/`, `config.json` (resolved cases, no secrets) and `results.json`, which is meant for automated improvement loops: per case `passed`, `score`, `failed_assertions`, and every attempt with `session_url`, run IDs and statuses, `final_text`, `tools_called`, `approvals`, token `usage`, and a `judgment` holding each question's `value`, `requirement`, `passed` and raw Jev `answer`; plus `agent_usage`, `jev_usage` and the `baseline` diff. The command exits nonzero when a case fails or, on a full run, when a baseline case regresses or disappears.
+
 ## Verification
 
 Observed for the project-only implementation:
@@ -228,7 +285,7 @@ Observed for the project-only implementation:
 - Model/dashboard Chrome smoke confirmed default OpenAI/GPT-6 Luna without keys, dropdown changes saved before first run, distinct password fields, administrator-only controls and real upstream rejection of an invalid OpenAI credential without storage. It did not authenticate a genuine provider key or submit inference.
 - Real empty-project publication acceptance used isolated local control planes with genuine model, Sprites and GitHub App credentials. Personal HTTP publication and browser-approved organization chat publication created private repositories with independently verified IDs, source bytes and remote SHAs. The same chat run edited and tested the published source; a later turn woke the same workspace, committed through ordinary Git tools and pushed after a separate exact-action approval. Both final worktrees were clean and `.git/config` contained no credentials.
 
-Browser identities above were explicit disposable fixtures, not genuine Google consent. Not established: deployed multi-account Google acceptance, sustained authenticated model/Buildr capacity, 35-attempt live Spice thresholds, packaged/signed desktop interaction or Starkbot production rollout. The lightweight publication workflow above is real external-provider proof, not those broader capacity/hosting claims. OMP source was a reference, not a wire-compatible RPC/desktop dependency; notices remain in `agent/LICENSE-THIRD-PARTY`.
+Browser identities above were explicit disposable fixtures, not genuine Google consent. Not established: deployed multi-account Google acceptance, sustained authenticated model/Buildr capacity, 35-attempt live Spice thresholds or packaged/signed desktop interaction. The lightweight publication workflow above is real external-provider proof, not those broader capacity/hosting claims. OMP source was a reference, not a wire-compatible RPC/desktop dependency; notices remain in `agent/LICENSE-THIRD-PARTY`.
 
 Reproduce using a dedicated disposable Postgres admin connection with CREATEDB/CREATEROLE and dedicated Redis:
 

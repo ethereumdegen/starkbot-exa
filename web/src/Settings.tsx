@@ -7,7 +7,7 @@ import { ErrorNotice, Loading, SecondarySidebar, useAction, useProjectScope, use
 import { InvitationManagement, SessionManagement } from './IdentitySettings';
 const membersSchema=z.array(memberSchema);
 const integrationsSchema=z.array(integrationSchema);
-const keysSchema=z.array(z.object({id:z.string(),name:z.string(),scope:z.string(),expires_at:z.string().nullish(),revoked_at:z.string().nullish()}));
+const keysSchema=z.array(z.object({id:z.string(),name:z.string(),scope:z.string(),created_at:z.string(),expires_at:z.string().nullish(),revoked_at:z.string().nullish()}));
 const usageSchema=z.object({period_start:z.string(),input_tokens:z.number(),output_tokens:z.number(),cache_read_tokens:z.number(),cache_write_tokens:z.number(),total_tokens:z.number(),monthly_token_limit:z.number().nullish(),limit_reached:z.boolean()});
 const settingsSchema=z.object({budget:z.object({monthly_token_limit:z.number().nullish()}),policy:policySchema});
 
@@ -38,17 +38,29 @@ function Members() {
   </>;
 }
 function Keys() {
+  return <><h1>Personal project API keys</h1><p>Keys are bound to your current membership and this project. They never grant broader authority than your role.</p><ApiKeys/><SessionManagement/></>;
+}
+export function ApiKeys() {
   const {base}=useProjectScope();const keys=useResource(native?null:`${base}/keys`,keysSchema);
   const [name,setName]=useState('');const [scope,setScope]=useState('control');const [days,setDays]=useState(30);const [secret,setSecret]=useState('');const action=useAction();
-  return <><h1>Personal project API keys</h1><p>Keys are bound to your current membership and this project. They never grant broader authority than your role.</p><ErrorNotice message={action.error||keys.error}/>
-    {native?<p className="notice">Create and manage credentials in browser project settings while signed in with Google. Native credentials cannot create more credentials.</p>:<>
-      <form className="settings-card" onSubmit={e=>{e.preventDefault();void action.run(async()=>{const value=await api(`${base}/keys`,'POST',{name,scope,expires_in_days:days},undefined,z.object({key:z.string()}));setSecret(value.key);setName('');await keys.refresh();});}}><h2>Create scoped key</h2><div className="form-row">
-        <label>Name<input required value={name} onChange={e=>setName(e.target.value)} maxLength={100}/></label><label>Scope<select value={scope} onChange={e=>setScope(e.target.value)}><option value="read">Read</option><option value="control">Control</option></select></label><label>Expires in days<input type="number" required min={1} max={90} value={days} onChange={e=>setDays(Number(e.target.value))}/></label>
-      </div><button className="primary" disabled={action.busy}>Create key</button></form>
-      {secret&&<section className="notice"><h2>Copy this key now</h2><p>It will never be shown again. Do not paste it into chats, agent prompts or task notes.</p><input aria-label="New API key revealed once" readOnly value={secret} onFocus={e=>e.target.select()}/><button onClick={()=>void action.run(()=>navigator.clipboard.writeText(secret))}>Copy key</button><button onClick={()=>setSecret('')}>I stored it securely</button></section>}
-      <div className="table-wrap"><table><thead><tr><th>Name</th><th>Scope</th><th>Expiry</th><th>Action</th></tr></thead><tbody>{keys.data?.map(key=><tr key={key.id}><td>{key.name}</td><td>{key.scope}</td><td>{date(key.expires_at)}</td><td>{key.revoked_at?'Revoked':<button className="danger" onClick={()=>{if(confirm('Revoke this key?'))void action.run(async()=>{await api(`${base}/keys/${key.id}`,'DELETE');await keys.refresh();});}}>Revoke</button>}</td></tr>)}</tbody></table></div>
-    </>}<SessionManagement/>
+  if(native)return <p className="notice">Create and manage credentials in the browser while signed in with Google. Native credentials cannot create more credentials.</p>;
+  return <><ErrorNotice message={action.error||keys.error}/>
+    <form className="settings-card" onSubmit={e=>{e.preventDefault();void action.run(async()=>{const value=await api(`${base}/keys`,'POST',{name,scope,expires_in_days:days},undefined,z.object({key:z.string()}));setSecret(value.key);setName('');await keys.refresh();});}}><h2>Create scoped key</h2><div className="form-row">
+      <label>Name<input required value={name} onChange={e=>setName(e.target.value)} maxLength={100}/></label><label>Scope<select value={scope} onChange={e=>setScope(e.target.value)}><option value="read">Read</option><option value="control">Control</option></select></label><label>Expires in days<input type="number" required min={1} max={90} value={days} onChange={e=>setDays(Number(e.target.value))}/></label>
+    </div><button className="primary" disabled={action.busy}>Create key</button></form>
+    {secret&&<section className="notice"><h2>Copy this key now</h2><p>It will never be shown again. Do not paste it into chats, agent prompts or task notes.</p><input aria-label="New API key revealed once" readOnly value={secret} onFocus={e=>e.target.select()}/><button onClick={()=>void action.run(()=>navigator.clipboard.writeText(secret))}>Copy key</button><button onClick={()=>setSecret('')}>I stored it securely</button></section>}
+    <Loading loading={keys.loading}/>
+    <div className="table-wrap"><table><thead><tr><th>Name</th><th>Scope</th><th>Created</th><th>Expiry</th><th>Action</th></tr></thead><tbody>{keys.data?.length===0&&<tr><td colSpan={5} className="muted">No keys yet.</td></tr>}{keys.data?.map(key=><tr key={key.id}><td>{key.name}</td><td>{key.scope}</td><td>{date(key.created_at)}</td><td>{date(key.expires_at)}</td><td>{key.revoked_at?'Revoked':<button className="danger" disabled={action.busy} onClick={()=>{if(confirm(`Revoke key "${key.name}"? Anything using it stops working immediately.`))void action.run(async()=>{await api(`${base}/keys/${key.id}`,'DELETE');await keys.refresh();});}}>Revoke</button>}</td></tr>)}</tbody></table></div>
   </>;
+}
+export function BotApiKeys() {
+  const {projectId,root}=useProjectScope();const origin=serverOrigin();const botId=root.split('/')[2];
+  const env=`STARKBOT_URL=${origin}\nSTARKBOT_API_KEY=sbe_…   # the key shown once above`;
+  return <main className="workspace project-picker settings-page"><header className="page-header"><div><div className="eyebrow">Bot API</div><h1>API keys</h1><p>Keys let scripts, the starkbot CLI and the eval harness use this bot's Agent Chat as you. They never grant more than your role, and they expire after at most 90 days.</p></div><Link to={`${root}/agent`}>Back to Agent Chat</Link></header>
+    <ApiKeys/>
+    <section className="settings-card"><h2>Use a key</h2><dl className="key-facts"><dt>Bot ID</dt><dd><code>{botId}</code></dd><dt>Project API base</dt><dd><code>{`${origin}/api/v2/projects/${projectId}`}</code></dd></dl>
+      <p className="muted">Send <code>Authorization: Bearer &lt;key&gt;</code>. For evals, set the suite's <code>target.bot_id</code> to the bot ID and export:</p><pre>{env}</pre></section>
+  </main>;
 }
 export function AdminDashboard() {
   const {admin,projectId,root}=useProjectScope();const botMode=root.startsWith('/bots/');

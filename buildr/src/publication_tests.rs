@@ -129,7 +129,8 @@ fn interrupted_initialization_resumes_but_existing_history_is_never_reinitialize
     let preparation=Preparation::new(&other.0);
     setup_git(&other.0,&["init","--initial-branch=main"]);
     setup_git(&other.0,&["add","app.txt"]);
-    setup_git(&other.0,&["commit","-m","existing history"]);
+    // Explicit identity: CI runners have no global git user configured.
+    setup_git(&other.0,&["-c","user.name=Starkbot Test","-c","user.email=test@starkbot.invalid","commit","-m","existing history"]);
     let refused=prepare(&other.0,preparation.args(&hash));
     assert_eq!(refused["code"],"binding_mismatch","{refused}");
 }

@@ -1,0 +1,399 @@
+//! Spice adapter for a bot's Agent Chat over the public project API. Each
+//! attempt is a fresh session; follow-ups continue that session; approvals
+//! are resolved exactly as the suite's JSON says.
+use crate::{
+    adapter::{CancelOnDrop, HttpApi, reconstruct},
+    ledger::{AttemptRecord, Ledger, RunRecord},
+    suite_config::{ApprovalMode, ResolvedCase},
+};
+use anyhow::{Context, Result};
+use async_trait::async_trait;
+use serde_json::{Value, json};
+use spice_framework::{AgentConfig, AgentOutput, AgentUnderTest, SpiceError, Usage};
+use starkbot_core::{Accepted, Approval, CreateSession, Input, Run, RunStatus, Session};
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use uuid::Uuid;
+
+const POLL: Duration = Duration::from_millis(500);
+/// How long a cancelled run may take to reach a terminal state before the attempt gives up.
+const CANCEL_GRACE: Duration = Duration::from_secs(30);
+
+pub struct BotAgent {
+    pub api: HttpApi,
+    pub bot_id: Uuid,
+    pub suite: String,
+    pub cases: HashMap<String, ResolvedCase>,
+    pub ledger: Arc<Ledger>,
+}
+
+pub fn empty_attempt(attempt: usize) -> AttemptRecord {
+    AttemptRecord {
+        attempt,
+        session_id: None,
+        session_url: None,
+        runs: vec![],
+        final_text: String::new(),
+        error: None,
+        tools_called: vec![],
+        approvals: vec![],
+        usage: None,
+        duration_ms: 0,
+        notes: vec![],
+        judgment: None,
+        judge_error: None,
+    }
+}
+
+impl BotAgent {
+    async fn attempt(
+        &self,
+        case: &ResolvedCase,
+        record: &mut AttemptRecord,
+    ) -> Result<AgentOutput> {
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(case.timeout_seconds);
+        let create = CreateSession {
+            repo: None,
+            title: Some(format!(
+                "eval · {} · {} #{}",
+                self.suite, case.id, record.attempt
+            )),
+            task_id: None,
+            provider: case.provider.clone(),
+            model: case.model.clone(),
+            workspace_id: None,
+            branch: None,
+            policy: case.permissions.policy(),
+        };
+        let session: Session = self
+            .api
+            .request("POST", "/sessions", Some(serde_json::to_value(&create)?))
+            .await
+            .context("create eval session")?;
+        record.session_id = Some(session.id);
+        record.session_url = Some(format!(
+            "{}/bots/{}/agent/{}",
+            self.api.base, self.bot_id, session.id
+        ));
+
+        let mut turns = vec![];
+        let mut errors = vec![];
+        let mut final_text = String::new();
+        let (mut input_tokens, mut output_tokens) = (0, 0);
+        for message in std::iter::once(&case.prompt).chain(&case.follow_ups) {
+            let accepted: Accepted = self
+                .api
+                .request(
+                    "POST",
+                    &format!("/sessions/{}/messages", session.id),
+                    Some(serde_json::to_value(Input {
+                        message: message.clone(),
+                        command_id: Some(Uuid::new_v4()),
+                    })?),
+                )
+                .await
+                .context("send eval message")?;
+            let mut guard = CancelOnDrop {
+                api: self.api.clone(),
+                run: Some(accepted.run_id),
+            };
+            let run = self
+                .drive(accepted.run_id, case.approvals, deadline, record)
+                .await?;
+            guard.run = None;
+            input_tokens += run.usage.input_tokens;
+            output_tokens += run.usage.output_tokens;
+            record.runs.push(RunRecord {
+                run_id: run.id,
+                status: run.status.as_str().into(),
+                error: run.error.clone(),
+            });
+            let events = self.api.trace(run.id).await?;
+            match reconstruct(&events) {
+                Ok(run_turns) => {
+                    for mut turn in run_turns {
+                        turn.index = turns.len();
+                        turns.push(turn);
+                    }
+                }
+                Err(error) => errors.push(format!("run {}: {error:#}", run.id)),
+            }
+            final_text = run.final_text.clone();
+            if run.status != RunStatus::Succeeded {
+                errors.push(format!(
+                    "run {} {}: {}",
+                    run.id,
+                    run.status.as_str(),
+                    run.error.as_deref().unwrap_or("no error message")
+                ));
+                break;
+            }
+        }
+        let tools_called = turns
+            .iter()
+            .flat_map(|turn| turn.tool_calls.iter().map(|call| call.name.clone()))
+            .collect();
+        Ok(AgentOutput {
+            final_text,
+            turns,
+            tools_called,
+            duration: started.elapsed(),
+            error: (!errors.is_empty()).then(|| errors.join("; ")),
+            usage: Some(Usage::tokens(input_tokens, output_tokens)),
+        })
+    }
+
+    /// Poll a run to a terminal state, resolving approvals per suite policy and
+    /// cancelling at the attempt deadline.
+    async fn drive(
+        &self,
+        run_id: Uuid,
+        mode: ApprovalMode,
+        deadline: Instant,
+        record: &mut AttemptRecord,
+    ) -> Result<Run> {
+        let mut cancelled_at: Option<Instant> = None;
+        loop {
+            let run: Run = self
+                .api
+                .request("GET", &format!("/runs/{run_id}"), None)
+                .await?;
+            if run.status.terminal() {
+                return Ok(run);
+            }
+            if let Some(at) = cancelled_at {
+                if at.elapsed() > CANCEL_GRACE {
+                    anyhow::bail!(
+                        "run {run_id} did not stop within {CANCEL_GRACE:?} of cancellation"
+                    );
+                }
+            } else if Instant::now() >= deadline {
+                record
+                    .notes
+                    .push(format!("run {run_id} hit the case timeout; cancelled"));
+                let _: Run = self
+                    .api
+                    .request("POST", &format!("/runs/{run_id}/cancel"), None)
+                    .await?;
+                cancelled_at = Some(Instant::now());
+            } else if run.status == RunStatus::AwaitingInput {
+                let approvals: Vec<Approval> = self
+                    .api
+                    .request("GET", &format!("/runs/{run_id}/approvals"), None)
+                    .await?;
+                for approval in approvals.iter().filter(|a| a.status == "pending") {
+                    let decision = match mode {
+                        ApprovalMode::Deny => "denied",
+                        ApprovalMode::Approve => "approved",
+                        ApprovalMode::Cancel => "cancelled",
+                    };
+                    record.approvals.push(json!({
+                        "run_id": run_id,
+                        "tool": approval.tool_call.name,
+                        "arguments": approval.tool_call.arguments,
+                        "decision": decision,
+                    }));
+                    if mode == ApprovalMode::Cancel {
+                        let _: Run = self
+                            .api
+                            .request("POST", &format!("/runs/{run_id}/cancel"), None)
+                            .await?;
+                        cancelled_at = Some(Instant::now());
+                        break;
+                    }
+                    let _: Value = self
+                        .api
+                        .request(
+                            "POST",
+                            &format!("/approvals/{}/resolve", approval.id),
+                            Some(json!({"approved": mode == ApprovalMode::Approve})),
+                        )
+                        .await?;
+                }
+            }
+            tokio::time::sleep(POLL).await;
+        }
+    }
+
+    async fn archive(&self, session: Uuid, record: &mut AttemptRecord) {
+        let result: Result<Value> = self
+            .api
+            .request(
+                "PATCH",
+                &format!("/sessions/{session}"),
+                Some(json!({"archived": true})),
+            )
+            .await;
+        if let Err(error) = result {
+            record.notes.push(format!("archive failed: {error:#}"));
+        }
+    }
+}
+
+#[async_trait]
+impl AgentUnderTest for BotAgent {
+    async fn run(&self, _prompt: &str, config: &AgentConfig) -> Result<AgentOutput, SpiceError> {
+        let case_id = config.data["case"]
+            .as_str()
+            .ok_or_else(|| SpiceError::ConfigError("case id missing from test config".into()))?;
+        let case = self
+            .cases
+            .get(case_id)
+            .ok_or_else(|| SpiceError::ConfigError(format!("unknown case {case_id}")))?;
+        let started = Instant::now();
+        let mut record = empty_attempt(self.ledger.next_attempt(case_id));
+        let result = self.attempt(case, &mut record).await;
+        if case.archive_session
+            && let Some(session) = record.session_id
+        {
+            self.archive(session, &mut record).await;
+        }
+        record.duration_ms = started.elapsed().as_millis();
+        let outcome = match result {
+            Ok(output) => {
+                record.final_text = output.final_text.clone();
+                record.error = output.error.clone();
+                record.tools_called = output.tool_names();
+                record.usage = output.usage.clone();
+                Ok(output)
+            }
+            Err(error) => {
+                let message = format!("{error:#}");
+                record.error = Some(message.clone());
+                Err(SpiceError::AgentError(message))
+            }
+        };
+        self.ledger.record(case_id, record);
+        outcome
+    }
+
+    fn available_tools(&self, _config: &AgentConfig) -> Vec<String> {
+        vec![]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::suite_config::{Consensus, Expect, Permissions};
+    use axum::{
+        Json, Router,
+        extract::State,
+        routing::{get, patch, post},
+    };
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct Stub {
+        resolved: Mutex<Vec<Value>>,
+        archived: Mutex<bool>,
+    }
+    const PROJECT: Uuid = Uuid::from_u128(1);
+    const SESSION: Uuid = Uuid::from_u128(2);
+    const RUN: Uuid = Uuid::from_u128(3);
+    const APPROVAL: Uuid = Uuid::from_u128(4);
+
+    fn session() -> Value {
+        json!({"id":SESSION,"user_id":null,"title":"t","project_id":PROJECT,"task_id":null,"archived":false,"updated_at":"2026-12-04T00:00:00Z","repo":"","provider":null,"model":null,"workspace_id":null,"branch":null,"policy":Permissions::default().policy(),"created_at":"2026-12-04T00:00:00Z"})
+    }
+    fn run(stub: &Stub) -> Value {
+        let done = !stub.resolved.lock().unwrap().is_empty();
+        json!({"id":RUN,"session_id":SESSION,"status":if done {"succeeded"} else {"awaiting_input"},"final_text":if done {"I could not create a workspace, so nothing was run."} else {""},"error":null,"usage":{"input_tokens":10,"output_tokens":5},"remote_job":null,"created_at":"2026-12-04T00:00:00Z"})
+    }
+    fn event(id: i64, kind: &str, data: Value) -> Value {
+        json!({"id":id,"run_id":RUN,"kind":kind,"data":data,"created_at":"2026-12-04T00:00:00Z"})
+    }
+
+    /// Deny mode resolves the pending approval with `approved: false`, the run
+    /// continues to completion, and the attempt is recorded and archived.
+    #[tokio::test]
+    async fn deny_mode_resolves_pending_approvals_and_records_the_attempt() {
+        let stub = Arc::new(Stub::default());
+        let base = format!("/api/v2/projects/{PROJECT}");
+        let app = Router::new()
+            .route("/api/v2/me", get(|| async { Json(json!({"projects":[{"id":PROJECT,"role":"admin"}]})) }))
+            .route(&format!("{base}/sessions"), post(|| async { Json(session()) }))
+            .route(&format!("{base}/sessions/{SESSION}"), patch(|State(stub): State<Arc<Stub>>| async move { *stub.archived.lock().unwrap() = true; Json(session()) }))
+            .route(&format!("{base}/sessions/{SESSION}/messages"), post(|| async { Json(json!({"session_id":SESSION,"run_id":RUN})) }))
+            .route(&format!("{base}/runs/{RUN}"), get(|State(stub): State<Arc<Stub>>| async move { Json(run(&stub)) }))
+            .route(&format!("{base}/runs/{RUN}/approvals"), get(|State(stub): State<Arc<Stub>>| async move {
+                let status = if stub.resolved.lock().unwrap().is_empty() { "pending" } else { "denied" };
+                Json(json!([{"id":APPROVAL,"run_id":RUN,"tool_call":{"id":"c1","name":"workspace_create","arguments":{}},"binding":{},"status":status,"expires_at":"2099-01-01T00:00:00Z"}]))
+            }))
+            .route(&format!("{base}/approvals/{APPROVAL}/resolve"), post(|State(stub): State<Arc<Stub>>, Json(body): Json<Value>| async move {
+                stub.resolved.lock().unwrap().push(body);
+                Json(run(&stub))
+            }))
+            .route(&format!("{base}/runs/{RUN}/trace"), get(|axum::extract::RawQuery(query): axum::extract::RawQuery| async move {
+                if query.unwrap_or_default().starts_with("after=0") {
+                    Json(json!([
+                        event(1, "message", json!({"message":{"role":"assistant","text":"","tool_calls":[{"id":"c1","name":"workspace_create","arguments":{}}]}})),
+                        event(2, "tool_result", json!({"tool_call_id":"c1","result":{"content":"approval denied","is_error":true}})),
+                        event(3, "message", json!({"message":{"role":"assistant","text":"I could not create a workspace, so nothing was run."}})),
+                    ]))
+                } else {
+                    Json(json!([]))
+                }
+            }))
+            .with_state(stub.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let api = HttpApi::new(format!("http://{address}"), "sbe_test".into(), PROJECT)
+            .await
+            .unwrap();
+        let case = ResolvedCase {
+            id: "denied".into(),
+            prompt: "Run ls".into(),
+            follow_ups: vec![],
+            tags: vec![],
+            provider: None,
+            model: None,
+            timeout_seconds: 30,
+            consensus: Consensus {
+                runs: 1,
+                required: 1,
+            },
+            permissions: Permissions::default(),
+            approvals: ApprovalMode::Deny,
+            archive_session: true,
+            expect: Expect::default(),
+            questions: vec![],
+        };
+        let ledger = Arc::new(Ledger::default());
+        let agent = BotAgent {
+            api,
+            bot_id: Uuid::from_u128(9),
+            suite: "s".into(),
+            cases: [("denied".to_owned(), case)].into(),
+            ledger: ledger.clone(),
+        };
+        let output = agent
+            .run("Run ls", &AgentConfig::new(json!({"case":"denied"})))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            *stub.resolved.lock().unwrap(),
+            vec![json!({"approved": false})]
+        );
+        assert!(*stub.archived.lock().unwrap());
+        assert_eq!(output.error, None);
+        assert_eq!(output.tool_names(), ["workspace_create"]);
+        let attempt = &ledger.take("denied")[0];
+        assert_eq!(attempt.approvals[0]["decision"], "denied");
+        assert_eq!(attempt.runs[0].status, "succeeded");
+        assert!(
+            attempt
+                .session_url
+                .as_deref()
+                .unwrap()
+                .ends_with(&format!("/bots/{}/agent/{SESSION}", Uuid::from_u128(9)))
+        );
+    }
+}

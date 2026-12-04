@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### JSON eval suites with Jev judges, bot API keys
+
+- Add `starkbot-evals check` and `starkbot-evals suite`: JSON-configured Spice suites against a bot's Agent Chat over its project API key. Cases set prompts, follow-up turns, consensus, permissions, approval handling and deterministic expectations; typed Jev (TypeSafe System One) questions (`noul`, `choice`, `score`) with per-question pass rules grade each attempt in one request. `results.json` records every attempt with its session link, trace summary and structured Jev answers for automated improvement loops. Ships `evals/suites/primary-bot.json`.
+- Add an **API keys** page to every bot (`/bots/:botId/keys`): create, reveal once, list and revoke keys for the bot's agent project, with the bot ID and API base needed by scripts and evals.
+- Restore the project router that the bot-first change dropped: project detail, members, invitations and API key endpoints returned 404, so key issuance, member management and invitations failed in the browser and for API clients.
+- Deploy from CI: pushes to `main` push the smoke-tested image to DigitalOcean and roll the app to it; a `PRE_DEPLOY` job runs forward migrations from the same image first. Local Docker is no longer needed to ship.
+- Give the publication test's `git commit` an explicit identity; CI runners have none, so `offline` had failed on every push since November 22.
+
+Verification: 24 evals tests, including a real HTTP round trip through the jev client and a stub control API that checks approval denial, archiving and attempt recording, plus 11 real-PostgreSQL project identity tests covering the restored key and invitation routes. Live against production with the Primary bot: the seven shipped cases passed, a negative-control suite failed on both its Jev question and its assertion, and a `--case` run with `--baseline` reported no false regression. Chromium against a local server and throwaway database created a bot, issued a key on its API keys page, used it, and revoked it (the key then received 401).
+
 ### Authorization, recovery and collaboration correctness fixes
 
 - Consume an email's entire outstanding invitation set when one is accepted, so a token issued before acceptance can no longer restore membership an administrator removed.

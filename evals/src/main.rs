@@ -1,5 +1,10 @@
 mod adapter;
+mod bot_agent;
 mod collaboration;
+mod jev_judge;
+mod ledger;
+mod suite;
+mod suite_config;
 use adapter::{Allocation, CASES, HttpAgent, HttpApi};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -66,6 +71,24 @@ enum Command {
         /// Remote execution deadline; defaults to the authenticated Buildr plan maximum.
         #[arg(long, env="STARKBOT_EVAL_BUILD_TIMEOUT_SECS", value_parser=clap::value_parser!(u64).range(1..=86400))]
         build_timeout_secs: Option<u64>,
+    },
+    /// Validate a JSON eval suite offline and print its maximum live cost.
+    Check { config: PathBuf },
+    /// Run a JSON eval suite against a bot's Agent Chat; Jev grades typed questions.
+    Suite {
+        config: PathBuf,
+        /// Authorizes real billed model turns (and Jev requests when the suite has questions).
+        #[arg(long)]
+        live: bool,
+        /// New private result directory. Parent directory must already exist.
+        #[arg(long)]
+        output: PathBuf,
+        /// report.json from an earlier run; regressions fail this run.
+        #[arg(long)]
+        baseline: Option<PathBuf>,
+        /// Run only these case ids (repeatable).
+        #[arg(long = "case")]
+        cases: Vec<String>,
     },
 }
 fn present(name: &str) -> bool {
@@ -597,6 +620,23 @@ async fn main() {
             timeout,
             build_timeout_secs,
         } => acceptance(live, allow_paid, output, timeout, build_timeout_secs).await,
+        Command::Check { config } => suite::check(&config),
+        Command::Suite {
+            config,
+            live,
+            output,
+            baseline,
+            cases,
+        } => {
+            suite::run(suite::SuiteArgs {
+                config,
+                output,
+                baseline,
+                live,
+                cases,
+            })
+            .await
+        }
     };
     if let Err(error) = result {
         eprintln!("{error:#}");

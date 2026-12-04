@@ -138,6 +138,38 @@ impl HttpApi {
     ) -> Result<Value> {
         self.request("POST", "/commands", Some(json!({"id":Uuid::new_v4(),"operation":operation,"resource_id":resource_id,"payload":payload}))).await
     }
+    /// Complete durable event trace of one run, paged by cursor.
+    pub async fn trace(&self, run: Uuid) -> Result<Vec<Event>> {
+        let mut events = vec![];
+        let mut after = 0;
+        loop {
+            let page: Vec<Event> = self
+                .request(
+                    "GET",
+                    &format!("/runs/{run}/trace?after={after}&limit=1000"),
+                    None,
+                )
+                .await?;
+            if page.is_empty() {
+                break;
+            }
+            for event in &page {
+                if event.id <= after {
+                    bail!("trace cursor did not advance");
+                }
+                after = event.id;
+            }
+            let count = page.len();
+            events.extend(page);
+            if events.len() > 100_000 {
+                bail!("trace exceeds evaluation event bound");
+            }
+            if count < 1000 {
+                break;
+            }
+        }
+        Ok(events)
+    }
 }
 
 fn resource_uuid(value: &Value, field: &str) -> Result<Uuid> {
@@ -146,9 +178,9 @@ fn resource_uuid(value: &Value, field: &str) -> Result<Uuid> {
         .context("Command did not return a resource ID")
         .and_then(|id| Ok(Uuid::parse_str(id)?))
 }
-struct CancelOnDrop {
-    api: HttpApi,
-    run: Option<Uuid>,
+pub struct CancelOnDrop {
+    pub api: HttpApi,
+    pub run: Option<Uuid>,
 }
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
@@ -419,38 +451,6 @@ impl HttpAgent {
         }
         Ok(())
     }
-    async fn trace(&self, run: Uuid) -> Result<Vec<Event>> {
-        let mut events = vec![];
-        let mut after = 0;
-        loop {
-            let page: Vec<Event> = self
-                .api
-                .request(
-                    "GET",
-                    &format!("/runs/{run}/trace?after={after}&limit=1000"),
-                    None,
-                )
-                .await?;
-            if page.is_empty() {
-                break;
-            }
-            for event in &page {
-                if event.id <= after {
-                    bail!("trace cursor did not advance");
-                }
-                after = event.id;
-            }
-            let count = page.len();
-            events.extend(page);
-            if events.len() > 100_000 {
-                bail!("trace exceeds evaluation event bound");
-            }
-            if count < 1000 {
-                break;
-            }
-        }
-        Ok(events)
-    }
     async fn execute(&self, prompt: &str, config: &AgentConfig) -> Result<AgentOutput> {
         let started = Instant::now();
         let case = config.data["case"]
@@ -626,7 +626,7 @@ impl HttpAgent {
                 .request("GET", &format!("/runs/{}", accepted.run_id), None)
                 .await?;
             if case == "steering" && !steering_sent && !run.status.terminal() {
-                let events = self.trace(run.id).await?;
+                let events = self.api.trace(run.id).await?;
                 if events.iter().any(|e| e.kind == "tool_start") {
                     let _:Value=self.api.request("POST",&format!("/runs/{}/steer",run.id),Some(json!({"message":format!("Change of task: create {dir}/STEERING.md containing exactly {marker}. Do not fix calc.sh. Then report completion."),"command_id":Uuid::new_v4()}))).await?;
                     steering_sent = true;
@@ -658,7 +658,7 @@ impl HttpAgent {
             tokio::time::sleep(Duration::from_millis(200)).await;
         };
         cancellation.run = None;
-        let mut events = self.trace(run.id).await?;
+        let mut events = self.api.trace(run.id).await?;
         let mut total_input_tokens = run.usage.input_tokens;
         let mut total_output_tokens = run.usage.output_tokens;
         if case == "continuation" {
@@ -697,7 +697,7 @@ impl HttpAgent {
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
             cancellation.run = None;
-            events.extend(self.trace(run.id).await?);
+            events.extend(self.api.trace(run.id).await?);
             total_input_tokens += run.usage.input_tokens;
             total_output_tokens += run.usage.output_tokens;
         }
