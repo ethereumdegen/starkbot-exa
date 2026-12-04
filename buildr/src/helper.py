@@ -285,6 +285,96 @@ def publication_prepare(root, a):
     finally:
         os.close(fd)
 
+SKILL_ROOTS = ('.starkbot/skills', '.agents/skills', '.claude/skills')
+MAX_SKILL_TEXT = 48000
+
+def skill_name_ok(name):
+    return isinstance(name, str) and 1 <= len(name) <= 64 and name[0] in 'abcdefghijklmnopqrstuvwxyz0123456789' \
+        and all(c in 'abcdefghijklmnopqrstuvwxyz0123456789-' for c in name)
+
+def frontmatter(content):
+    # Flat `key: value` YAML subset; quoted scalars are unquoted. Body follows the closing fence.
+    lines = content.split('\n')
+    if not lines or lines[0].rstrip('\r') != '---':
+        return {}, content
+    meta = {}
+    for index, line in enumerate(lines[1:], 1):
+        line = line.rstrip('\r')
+        if line == '---':
+            return meta, '\n'.join(lines[index + 1:]).lstrip('\n')
+        if not line.strip() or line.lstrip().startswith('#') or ':' not in line or line[0] in ' \t':
+            continue
+        key, value = line.split(':', 1)
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in '"\'':
+            value = value[1:-1]
+        meta[key.strip()] = value
+    return {}, content
+
+def truthy(value):
+    return isinstance(value, str) and value.strip().lower() in ('true', 'yes', '1')
+
+def skill_dir(path):
+    parts = components(path)
+    if len(parts) != 3 or '/'.join(parts[:2]) not in SKILL_ROOTS:
+        refuse('unsafe_path', 'skill directory must be one level under a repository skill root')
+    return parts
+
+def skills_index(root):
+    skills, errors, seen = [], [], set()
+    for base in SKILL_ROOTS:
+        try:
+            pfd, name = parent(root, base)
+            try:
+                fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=pfd)
+            finally:
+                os.close(pfd)
+        except OSError:
+            # Missing roots are skipped; symlinked roots (ELOOP) are never followed.
+            continue
+        try:
+            for entry in sorted(os.listdir(fd))[:500]:
+                if entry.startswith('.') or not stat.S_ISDIR(os.stat(entry, dir_fd=fd, follow_symlinks=False).st_mode):
+                    continue
+                path = base + '/' + entry
+                try:
+                    meta, _ = frontmatter(text(read_at(root, path + '/SKILL.md')[0]))
+                except FileNotFoundError:
+                    continue
+                except (Refusal, OSError) as e:
+                    errors.append({'path': path, 'error': e.message if isinstance(e, Refusal) else str(e)})
+                    continue
+                skill = meta.get('name') or entry
+                description = meta.get('description', '')
+                if not skill_name_ok(skill):
+                    errors.append({'path': path, 'error': 'name must match [a-z0-9][a-z0-9-]{0,63}'})
+                elif not description or len(description) > 1024:
+                    errors.append({'path': path, 'error': 'description is required and must be at most 1024 characters'})
+                elif skill not in seen:
+                    seen.add(skill)
+                    skills.append({'name': skill, 'description': description, 'path': path,
+                                   'hidden': truthy(meta.get('hide')) or truthy(meta.get('disable-model-invocation'))})
+                if len(skills) >= 200:
+                    return {'skills': skills, 'errors': errors[:20], 'truncated': True}
+        finally:
+            os.close(fd)
+    return {'skills': skills, 'errors': errors[:20], 'truncated': False}
+
+def skill_read(root, a):
+    directory = a['dir']
+    skill_dir(directory)
+    path = a.get('path') or 'SKILL.md'
+    components(path)
+    data, _ = read_at(root, directory + '/' + path)
+    content = text(data)
+    if path == 'SKILL.md':
+        _, content = frontmatter(content)
+    # Bound the escaped frame, not just characters: the helper output limit is 64 KB.
+    limit = min(len(content), MAX_SKILL_TEXT)
+    while len(json.dumps(content[:limit])) > 56000:
+        limit = limit * 3 // 4
+    return {'dir': directory, 'path': path, 'size': len(data), 'content': content[:limit], 'truncated': limit < len(content)}
+
 def run(q):
     expected = q['root']
     if os.getcwd() != expected or not expected.startswith('/workspace/') or len(expected.split('/')) != 3:
@@ -310,6 +400,10 @@ def run(q):
                     refuse('branch_failed', 'could not create the dedicated session branch')
                 result = verify(root, a)
             return result
+        if op == 'skills':
+            return skills_index(root)
+        if op == 'skill_read':
+            return skill_read(root, a)
         if op == 'read':
             path = a['path']
             components(path)

@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Todo list, plan mode and skills in Agent Chat
+
+- Replace the whole-list `todo` tool with one-op-per-call phases (`init`, `start`, `done`, `drop`, `block`, `unblock`, `rm`, `append`, `view`), blocked/abandoned states, atomic ops and a once-per-run reminder when the agent stops with open tasks. Agent Chat shows a progress strip and a side panel that members can edit between runs. The UI copy lives in server memory only (`GET/PUT /sessions/{id}/todo`) and is cleared on restart; old-format lists are not read.
+- Add plan mode (`sessions.mode`, header **Plan** toggle, `Alt+Shift+P`): read-only tools plus workspace provisioning, enforced again in the runtime. `propose_plan` goes through exact-action approval (`PlanApproval`, 7-day expiry) with a plan review card/panel; approval leaves plan mode and resumes with full tools, **Request changes** returns the note (`approvals.note`) to the agent. `GET /sessions/{id}/plans` lists proposals.
+- Add account-owned skills enabled per bot (`account_skills`, `bot_skills`; `/skills` and `/bots/:botId/skills`). Owners enable, bot admins can disable, active names are unique per bot. Repository skills (`.starkbot|.agents|.claude/skills/<name>/SKILL.md`) are indexed through internal Buildr helper ops. Active skills are listed in run instructions and loaded on demand by the `skill` tool (also for subagents); `/skill:<name>` in messages, queued inputs or steering loads one explicitly, with composer autocomplete.
+- Render tool calls with per-tool views paired with their results (todo, plan, skill, subagent with child activity, read/grep/glob/bash/edit/write) and keep raw JSON one click away. Split `Agent.tsx` into transcript, approvals, composer, settings and side-panel components; Boards and Agent Chat share `.side-panel` styles. Plans and skills render Markdown via `react-markdown` + `remark-gfm` without raw HTML.
+- Evals: cases may set `mode: "plan"`; ships `evals/suites/primary-bot-plan-mode.json`.
+
+Verification: 23 agent unit + 5 agent integration tests, 40 Buildr, and 66 of 67 real-PostgreSQL backend tests passed, including new plan-mode, todo and skills tests (the Redis realtime test fails identically before this change). `npm run build` passes. Chromium against a local server and throwaway database exercised the plan toggle, todo editing/409/restart wipe, plan request-changes and approve, every tool renderer, skills CRUD with a cross-owner 409, admin disable, `/skill:` autocomplete and stored invocation, and mobile dialogs; four UI bugs found there were fixed. No live model or Buildr compute was used, and the plan-mode eval suite has not run live.
+
 ### JSON eval suites with Jev judges, bot API keys
 
 - Add `starkbot-evals check` and `starkbot-evals suite`: JSON-configured Spice suites against a bot's Agent Chat over its project API key. Cases set prompts, follow-up turns, consensus, permissions, approval handling and deterministic expectations; typed Jev (TypeSafe System One) questions (`noul`, `choice`, `score`) with per-question pass rules grade each attempt in one request. `results.json` records every attempt with its session link, trace summary and structured Jev answers for automated improvement loops. Ships `evals/suites/primary-bot.json`.

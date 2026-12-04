@@ -10,7 +10,7 @@ use anyhow::{Context, Result};
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use spice_framework::{AgentConfig, AgentOutput, AgentUnderTest, SpiceError, Usage};
-use starkbot_core::{Accepted, Approval, CreateSession, Input, Run, RunStatus, Session};
+use starkbot_core::{Accepted, Approval, CreateSession, Input, Run, RunStatus, Session, SessionMode};
 use std::{
     collections::HashMap,
     sync::Arc,
@@ -79,6 +79,17 @@ impl BotAgent {
             "{}/bots/{}/agent/{}",
             self.api.base, self.bot_id, session.id
         ));
+        if case.mode != SessionMode::Default {
+            let _: Session = self
+                .api
+                .request(
+                    "PATCH",
+                    &format!("/sessions/{}", session.id),
+                    Some(json!({"mode": case.mode})),
+                )
+                .await
+                .context("set eval session mode")?;
+        }
 
         let mut turns = vec![];
         let mut errors = vec![];
@@ -101,7 +112,7 @@ impl BotAgent {
                 api: self.api.clone(),
                 run: Some(accepted.run_id),
             };
-            let run = self
+            let (run, plan) = self
                 .drive(accepted.run_id, case.approvals, deadline, record)
                 .await?;
             guard.run = None;
@@ -123,6 +134,15 @@ impl BotAgent {
                 Err(error) => errors.push(format!("run {}: {error:#}", run.id)),
             }
             final_text = run.final_text.clone();
+            if let Some(plan) = plan {
+                // A submitted plan is the plan-mode deliverable; the harness cancelled the run.
+                final_text = format!(
+                    "# {}\n\n{}",
+                    plan["title"].as_str().unwrap_or_default(),
+                    plan["body"].as_str().unwrap_or_default()
+                );
+                break;
+            }
             if run.status != RunStatus::Succeeded {
                 errors.push(format!(
                     "run {} {}: {}",
@@ -148,22 +168,24 @@ impl BotAgent {
     }
 
     /// Poll a run to a terminal state, resolving approvals per suite policy and
-    /// cancelling at the attempt deadline.
+    /// cancelling at the attempt deadline. A pending `propose_plan` is captured
+    /// (returned as the plan arguments) and its run cancelled instead.
     async fn drive(
         &self,
         run_id: Uuid,
         mode: ApprovalMode,
         deadline: Instant,
         record: &mut AttemptRecord,
-    ) -> Result<Run> {
+    ) -> Result<(Run, Option<Value>)> {
         let mut cancelled_at: Option<Instant> = None;
+        let mut plan = None;
         loop {
             let run: Run = self
                 .api
                 .request("GET", &format!("/runs/{run_id}"), None)
                 .await?;
             if run.status.terminal() {
-                return Ok(run);
+                return Ok((run, plan));
             }
             if let Some(at) = cancelled_at {
                 if at.elapsed() > CANCEL_GRACE {
@@ -186,6 +208,21 @@ impl BotAgent {
                     .request("GET", &format!("/runs/{run_id}/approvals"), None)
                     .await?;
                 for approval in approvals.iter().filter(|a| a.status == "pending") {
+                    if approval.tool_call.name == "propose_plan" {
+                        record.approvals.push(json!({
+                            "run_id": run_id,
+                            "tool": approval.tool_call.name,
+                            "arguments": approval.tool_call.arguments,
+                            "decision": "captured",
+                        }));
+                        plan = Some(approval.tool_call.arguments.clone());
+                        let _: Run = self
+                            .api
+                            .request("POST", &format!("/runs/{run_id}/cancel"), None)
+                            .await?;
+                        cancelled_at = Some(Instant::now());
+                        break;
+                    }
                     let decision = match mode {
                         ApprovalMode::Deny => "denied",
                         ApprovalMode::Approve => "approved",
@@ -298,7 +335,7 @@ mod tests {
     const APPROVAL: Uuid = Uuid::from_u128(4);
 
     fn session() -> Value {
-        json!({"id":SESSION,"user_id":null,"title":"t","project_id":PROJECT,"task_id":null,"archived":false,"updated_at":"2026-12-04T00:00:00Z","repo":"","provider":null,"model":null,"workspace_id":null,"branch":null,"policy":Permissions::default().policy(),"created_at":"2026-12-04T00:00:00Z"})
+        json!({"id":SESSION,"user_id":null,"title":"t","project_id":PROJECT,"task_id":null,"archived":false,"updated_at":"2026-12-04T00:00:00Z","repo":"","provider":null,"model":null,"workspace_id":null,"branch":null,"policy":Permissions::default().policy(),"mode":"default","created_at":"2026-12-04T00:00:00Z"})
     }
     fn run(stub: &Stub) -> Value {
         let done = !stub.resolved.lock().unwrap().is_empty();
@@ -361,6 +398,7 @@ mod tests {
             },
             permissions: Permissions::default(),
             approvals: ApprovalMode::Deny,
+            mode: SessionMode::Default,
             archive_session: true,
             expect: Expect::default(),
             questions: vec![],

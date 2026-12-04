@@ -49,6 +49,8 @@ pub enum Permission {
     Publish,
     RepositoryPublish,
     PublicPreview,
+    /// A proposed plan leaving plan mode. Never allowed by policy: always needs a human.
+    PlanApproval,
 }
 impl Policy {
     /// Requested defaults for a new session; organization policy is still enforced at execution.
@@ -70,6 +72,7 @@ impl Policy {
             Permission::Publish => self.allow_publish,
             Permission::RepositoryPublish => self.allow_shell && self.allow_write && self.allow_publish,
             Permission::PublicPreview => self.allow_public_preview,
+            Permission::PlanApproval => false,
         }
     }
 }
@@ -111,7 +114,72 @@ pub struct Session {
     pub workspace_id: Option<Uuid>,
     pub branch: Option<String>,
     pub policy: Policy,
+    pub mode: SessionMode,
     pub created_at: DateTime<Utc>,
+}
+/// Plan mode restricts a session's runs to read-only exploration plus `propose_plan`.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionMode {
+    #[default]
+    Default,
+    Plan,
+}
+impl SessionMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Plan => "plan",
+        }
+    }
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "default" => Some(Self::Default),
+            "plan" => Some(Self::Plan),
+            _ => None,
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TodoStatus {
+    Pending,
+    InProgress,
+    Completed,
+    Abandoned,
+    Blocked,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TodoTask {
+    pub content: String,
+    pub status: TodoStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocker: Option<String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TodoPhase {
+    pub name: String,
+    pub tasks: Vec<TodoTask>,
+}
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SkillSource {
+    Account,
+    Repository,
+}
+/// Prompt/autocomplete view of one skill; bodies load on demand.
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct SkillSummary {
+    pub name: String,
+    pub description: String,
+    pub source: SkillSource,
+    pub hidden: bool,
+    #[serde(default)]
+    pub owner_id: Option<Uuid>,
+    #[serde(default)]
+    pub owner_name: Option<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
@@ -258,6 +326,9 @@ pub struct Approval {
 #[serde(deny_unknown_fields)]
 pub struct ResolveApproval {
     pub approved: bool,
+    /// Reviewer feedback returned to the agent (≤4000 chars), e.g. requested plan changes.
+    #[serde(default)]
+    pub note: Option<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct ErrorBody {

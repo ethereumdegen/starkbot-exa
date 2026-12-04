@@ -85,6 +85,12 @@ The project-admin dashboard has separate OpenAI and Anthropic password forms plu
 
 Shared sessions retain attributed inputs, pending next-turn queues, steering, exact-action approvals, cancellation and live tool evidence. One active root run per session; queued input enters executable context only at authorized first claim. Rejected instructions remain audit, not later model context. A disconnected viewer does not cancel work.
 
+**Todo.** The agent-owned `todo` tool takes one op per call (`init`, `start`, `done`, `drop`, `block`, `unblock`, `rm`, `append`, `view`) over phases of tasks (`pending`, `in_progress`, `completed`, `abandoned`, `blocked` + blocker note). Ops are atomic; one task is active at a time. The agent's own copy is transcript-derived (`provider_data.todo` on results, carried through compaction); a once-per-run reminder fires if the agent stops with open tasks. The UI copy lives only in backend process memory (`AppState.todos`, `GET/PUT /sessions/{id}/todo` with a revision): a restart clears it by design, nothing is stored in SQL. User edits are refused during an active run and append a `<system-reminder>` message so the model sees them.
+
+**Plan mode.** `sessions.mode` is `default` or `plan`, changeable only between runs. Plan-mode runs get read-only tools plus workspace create/wake/clone, `todo`, `task`, `skill` and `propose_plan`; `RunRuntime::tool` independently refuses anything else. `propose_plan{title,body}` uses the exact-action approval path with `Permission::PlanApproval` (never policy-allowed) and a 7-day expiry. Approval switches the session to `default` (and titles an untitled session) in the resolving transaction; the resumed run gets the full tool set. Rejection carries the reviewer's note (`approvals.note`) back to the agent, which stays in plan mode. `GET /sessions/{id}/plans` lists proposals.
+
+**Skills.** Accounts own skills (`account_skills`; owner-only RLS) and enable them per bot (`bot_skills`). A skill is active on a bot while enabled and its owner remains an active non-viewer member; bot admins can disable others' skills but not enable or edit them. Active names are unique per bot (409 names the other owner). Repository skills under `.starkbot/skills`, `.agents/skills` and `.claude/skills` (`<name>/SKILL.md`) are indexed through internal Buildr helper ops and treated as untrusted repository data; account skills win name clashes (`repo/<name>`). Active, non-hidden account skills are listed in the run instructions; the backend-owned `skill{op:list|load}` tool loads bodies on demand (also for read-only subagents), and repository bootstrap lists repo skills once per workspace. `/skill:<name>` in a message, queued input or steering is validated, stripped and stored as `invoke_skill`; the loop then loads that skill before the next model call.
+
 ### Tasks
 
 Many boards per project. Canvas and Kanban are views of the same notes, not separate task databases. Single-text quick add preserves body/derived heading without forcing the editor open. The right-docked editor supports explicit draft save, metadata/checklists, assignments, comments, links and archiving.
@@ -142,9 +148,9 @@ Those browser identities were disposable fixtures, not genuine Google consent. R
 
 ## Source map
 
-- Backend: `backend/src/{auth,identity,projects,integrations,collaboration,realtime,api,store,runtime,scheduler}.rs`.
+- Backend: `backend/src/{auth,identity,projects,integrations,collaboration,realtime,api,store,runtime,scheduler,skills}.rs`.
 - Fresh schema/fixtures: `backend/migrations/0001_project_tenancy.sql`, `backend/src/{test_support,project_identity_tests,project_schema_tests}.rs` and current consumer tests.
-- Shared UI: `web/src/`, with navigation in `App.tsx`, shared project scope in `state.tsx`, and `Projects`, `Agent`, `Boards`, `Chat` and `Settings` pages plus chat subcomponents.
+- Shared UI: `web/src/`, with navigation in `App.tsx`, shared project scope in `state.tsx`, and `Projects`, `Agent*` (transcript/tool renderers, todo, plan review, composer, side panel), `Boards`, `Chat`, `Settings`, `Skills`/`BotSkills` pages plus chat subcomponents.
 - Clients: `cli/src`, `desktop/src`, `evals/src/{adapter,collaboration,main}.rs`.
 - Agent/compute: `agent/src`, `buildr/src`, `core/src/lib.rs`.
 - Operation: `README.md`, `.env.example`, `render.yaml`, `Dockerfile`, `.github/workflows/ci.yml`.

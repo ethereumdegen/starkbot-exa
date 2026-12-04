@@ -11,6 +11,8 @@ import { AdminDashboard, BotApiKeys, SettingsPage } from './Settings';
 import { ProjectPicker, ProjectWorkspace } from './Projects';
 import { BotPicker, BotProjects, BotUnavailable } from './Bots';
 import { SecretsPage } from './Secrets';
+import { SkillsPage } from './Skills';
+import { BotSkillsPage } from './BotSkills';
 export function App() { return <BrowserRouter><IdentityApp/></BrowserRouter>; }
 function IdentityApp() {
   const [me,setMe]=useState<Me|null>(null);const [loading,setLoading]=useState(true);const [error,setError]=useState('');
@@ -38,6 +40,7 @@ function IdentityApp() {
     <Route path="/bots" element={me?<Shell me={me} logout={logout}><BotPicker me={me} refresh={refresh}/></Shell>:login}/>
     <Route path="/bots/:botId/*" element={me?<BotRoute key={me.user.id} me={me} logout={logout} refresh={refresh}/>:login}/>
     <Route path="/secrets" element={me?<Shell me={me} logout={logout}><SecretsPage/></Shell>:login}/>
+    <Route path="/skills" element={me?<Shell me={me} logout={logout}><SkillsPage/></Shell>:login}/>
     <Route path="/projects" element={<Navigate to="/bots" replace/>}/>
     <Route path="/projects/:projectId/*" element={me?<ProjectRoute key={me.user.id} me={me} logout={logout} refresh={refresh}/>:login}/>
     <Route path="*" element={<Navigate to={me?'/bots':'/login'} replace/>}/>
@@ -84,6 +87,7 @@ function BotRoute({me,logout,refresh}:{me:Me;logout:()=>Promise<void>;refresh:()
     <Route path="agent/:sessionId?" element={<AgentPage/>}/>
     <Route path="connections" element={<AdminDashboard/>}/>
     <Route path="keys" element={<BotApiKeys/>}/>
+    <Route path="skills" element={<BotSkillsPage bot={valid} me={me}/>}/>
     <Route path="*" element={<main className="workspace project-picker"><h1>Page not found</h1><Link to={`${root}/agent`}>Open Agent Chat</Link></main>}/>
   </Routes></Shell></ProjectWorkspace></ProjectProvider>;
 }
@@ -96,7 +100,7 @@ function Shell({me,project,bot,rootPath,logout,children}:{me:Me;project?:z.infer
   useEffect(()=>{try{localStorage.setItem('starkbot-sidebar-collapsed',String(collapsed));}catch{}},[collapsed]);
   useEffect(()=>{document.documentElement.dataset.theme=theme;try{localStorage.setItem('starkbot-theme',theme);}catch{}},[theme]);
   const root=project?(rootPath||`/projects/${project.id}`):null;const home=bot?`/bots/${bot.id}`:'/bots';const title=bot?.name||project?.name||'Your bots';
-  const areas=bot?([['agent','Agent Chat','agent'],['projects','Projects','project'],['connections','Connections','settings'],['keys','API keys','settings']] as const):([['agent','Agent Chat','agent'],['tasks','Tasks','tasks'],['chat','Chat','chat']] as const);
+  const areas=bot?([['agent','Agent Chat','agent'],['projects','Projects','project'],['skills','Skills','skills'],['connections','Connections','settings'],['keys','API keys','settings']] as const):([['agent','Agent Chat','agent'],['tasks','Tasks','tasks'],['chat','Chat','chat']] as const);
   return <div className={`app-shell${collapsed?' primary-collapsed':''}${navigationOpen?' mobile-navigation-open':''}`}>
     <header className="mobile-shell-header" inert={mobile&&navigationOpen}>
       <button id="mobile-navigation-toggle" aria-label="Open navigation" aria-controls="primary-navigation" aria-expanded={navigationOpen} aria-haspopup="dialog" onClick={()=>setNavigationOpen(true)}><NavIcon name="menu"/><span>Menu</span></button>
@@ -111,6 +115,7 @@ function Shell({me,project,bot,rootPath,logout,children}:{me:Me;project?:z.infer
       {root&&!bot&&project?.role==='admin'&&<NavLink className="primary-pill" to={`${root}/admin`} title="Admin dashboard" aria-label="Admin dashboard"><NavIcon name="settings"/><span className="primary-label">Admin dashboard</span></NavLink>}
     </nav><div className="primary-bottom">{root&&!bot&&<NavLink className="primary-pill" to={`${root}/settings`} title="Project settings" aria-label="Project settings"><NavIcon name="settings"/><span className="primary-label">Settings</span></NavLink>}
       <Link className="primary-pill" to="/secrets" title="Secrets Store" aria-label="Secrets Store"><NavIcon name="settings"/><span className="primary-label">Secrets</span></Link>
+      <Link className="primary-pill" to="/skills" title="Skill library" aria-label="Skill library"><NavIcon name="skills"/><span className="primary-label">Skill library</span></Link>
       <span className="primary-account" title={`${me.user.display_name} (${me.user.email})`}>{me.user.display_name}</span>
       {project&&<ProjectConnection/>}
       <button className="primary-pill" aria-label={`Switch to ${theme==='dark'?'light':'dark'} theme`} title="Switch theme" onClick={()=>setTheme(theme==='dark'?'light':'dark')}><NavIcon name="theme"/><span className="primary-label">{theme==='dark'?'Light':'Dark'}</span></button>
@@ -123,6 +128,7 @@ const iconPaths={
   agent:'M4 4h16v12H9l-5 4Z M8 8h8 M8 12h5',
   tasks:'m3 6 2 2 3-4 M11 6h10 m-18 7 2 2 3-4 M11 13h10 M4 20h17',
   chat:'M3 3h16v12H8l-5 4Z M9 19h7l5 3V8',
+  skills:'M5 4h11a3 3 0 0 1 3 3v13H8a3 3 0 0 1-3-3Z M5 17a3 3 0 0 1 3-3h11 M9 8h6',
   settings:'M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8 M12 2v3 m0 14v3 M2 12h3 m14 0h3 M5 5l2 2 m10 10 2 2 M5 19l2-2 M17 7l2-2',
   theme:'M12 3a9 9 0 1 0 0 18V3Z M12 3a9 9 0 0 1 0 18',
   logout:'M10 4H4v16h6 M9 12h12 m-5-5 5 5-5 5',

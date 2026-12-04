@@ -29,7 +29,42 @@ pub fn session(row: &PgRow) -> Result<Session, sqlx::Error> {
         policy: serde_json::from_value(row.try_get("policy")?)
             .map_err(|e| sqlx::Error::Decode(Box::new(e)))?,
         created_at: row.try_get("created_at")?,
+        mode: starkbot_core::SessionMode::parse(row.try_get("mode")?)
+            .ok_or_else(|| sqlx::Error::Decode("invalid session mode".into()))?,
     })
+}
+/// Live todo list from process memory: `(revision, phases)`; `(0, [])` when none.
+pub fn todo(state: &crate::AppState, session: Uuid) -> (u64, Vec<starkbot_core::TodoPhase>) {
+    let todos = state.todos.lock().unwrap_or_else(|e| e.into_inner());
+    todos.get(&session).cloned().unwrap_or_default()
+}
+/// Replaces a session's live todo list and returns its new revision.
+pub fn set_todo(
+    state: &crate::AppState,
+    session: Uuid,
+    phases: Vec<starkbot_core::TodoPhase>,
+) -> u64 {
+    let mut todos = state.todos.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = todos.entry(session).or_default();
+    entry.0 += 1;
+    entry.1 = phases;
+    entry.0
+}
+/// Replaces the list only if its revision is still `expected`; returns the new revision.
+pub fn compare_set_todo(
+    state: &crate::AppState,
+    session: Uuid,
+    expected: u64,
+    phases: Vec<starkbot_core::TodoPhase>,
+) -> Option<u64> {
+    let mut todos = state.todos.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = todos.entry(session).or_default();
+    if entry.0 != expected {
+        return None;
+    }
+    entry.0 += 1;
+    entry.1 = phases;
+    Some(entry.0)
 }
 pub fn run(row: &PgRow) -> Result<Run, sqlx::Error> {
     let status: String = row.try_get("status")?;

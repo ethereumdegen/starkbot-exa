@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use sqlx::Row;
 use starkbot_agent::{Runtime, ToolAction};
 use starkbot_buildr::{IndeterminateError, RemoteError, RemoteEvents, ToolExecutor};
-use starkbot_core::{Message, Permission, Session, ToolCall, ToolContext, ToolResult};
+use starkbot_core::{Message, Permission, Session, SessionMode, ToolCall, ToolContext, ToolResult};
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -16,6 +16,40 @@ use std::{
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+/// Validated `propose_plan` arguments: `(title, body)`.
+pub(crate) fn plan_arguments(call: &ToolCall) -> Result<(String, String), String> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Plan {
+        title: String,
+        body: String,
+    }
+    let plan: Plan = serde_json::from_value(call.arguments.clone())
+        .map_err(|e| format!("invalid propose_plan arguments: {e}"))?;
+    let title = plan.title.trim();
+    if title.is_empty() || title.chars().count() > 120 || title.contains(['\n', '\r']) {
+        return Err("propose_plan title must be one line of 1..=120 characters".into());
+    }
+    if plan.body.trim().is_empty() || plan.body.len() > 65_536 {
+        return Err("propose_plan body must contain 1..=65536 bytes of Markdown".into());
+    }
+    Ok((title.to_owned(), plan.body))
+}
+/// Error result text for a denied or expired approval; the reviewer's note reaches the agent.
+pub(crate) fn denial_message(tool: &str, denied: bool, note: Option<&str>) -> String {
+    match (tool == "propose_plan", denied, note) {
+        (true, true, Some(note)) => {
+            format!("Plan rejected by user: {note}. Revise and call propose_plan again.")
+        }
+        (true, true, None) => "Plan rejected by user. Revise and call propose_plan again.".into(),
+        (true, false, _) => "Plan review expired before approval. Ask the user to review the plan again or call propose_plan again.".into(),
+        (false, true, Some(note)) => format!(
+            "Owner denied this exact action; action was not executed. Owner note: {note}. Do not repeat this action without new owner input."
+        ),
+        (false, true, None) => "Owner denied this exact action; action was not executed. Do not repeat this action without new owner input.".into(),
+        (false, false, _) => "Exact-action approval expired; action was not executed. Do not repeat this action without new owner input.".into(),
+    }
+}
 pub struct RunRuntime {
     pub state: AppState,
     pub session: Session,
@@ -223,6 +257,12 @@ impl Runtime for RunRuntime {
             &store::redact_text(&message.text, &self.state.config),
             196_608,
         );
+        let todo: Option<Vec<starkbot_core::TodoPhase>> = message
+            .provider_data
+            .as_ref()
+            .and_then(|data| data.get("todo"))
+            .map(|todo| serde_json::from_value(todo.clone()))
+            .transpose()?;
         let value = serde_json::to_value(message)?;
         if serde_json::to_vec(&value)?.len() > 524_288 {
             bail!("message exceeds storage bound");
@@ -239,6 +279,9 @@ impl Runtime for RunRuntime {
             .await?;
         }
         tx.commit().await?;
+        if let (Some(_), Some(phases)) = (inserted, todo) {
+            store::set_todo(&self.state, self.session.id, phases);
+        }
         Ok(())
     }
     async fn replace_context(&self, messages: Vec<Message>) -> Result<()> {
@@ -294,8 +337,12 @@ impl Runtime for RunRuntime {
             let text: String = row.try_get("message")?;
             let mut message = Message::text("user", &text);
             message.user_id = row.try_get("user_id")?;
-            message.provider_data =
-                Some(json!({"steering":true,"user_id":row.try_get::<Option<Uuid>,_>("user_id")?}));
+            let mut provider_data =
+                json!({"steering":true,"user_id":row.try_get::<Option<Uuid>,_>("user_id")?});
+            if let Some(name) = row.try_get::<Option<String>, _>("invoke_skill")? {
+                provider_data["invoke_skill"] = json!(name);
+            }
+            message.provider_data = Some(provider_data);
             let value = serde_json::to_value(&message)?;
             sqlx::query("UPDATE steering SET consumed=true,accepted=true WHERE id=$1")
                 .bind(row.try_get::<i64, _>("id")?)
@@ -344,17 +391,37 @@ impl Runtime for RunRuntime {
                 "Protected credential data in tool arguments was refused before approval or dispatch",
             )));
         }
-        let permission = match ToolExecutor::permission(call) {
-            Ok(p) => p,
-            Err(e) => return Ok(ToolAction::Completed(ToolResult::error(e.to_string()))),
+        let backend_tool = matches!(call.name.as_str(), "skill" | "propose_plan");
+        let permission = match call.name.as_str() {
+            "skill" => Permission::Read,
+            "propose_plan" if call.id.contains(":child:") => {
+                return Ok(ToolAction::Completed(ToolResult::error(
+                    "Child tasks cannot propose plans",
+                )));
+            }
+            "propose_plan" => match plan_arguments(call) {
+                Ok(_) => Permission::PlanApproval,
+                Err(e) => return Ok(ToolAction::Completed(ToolResult::error(e))),
+            },
+            _ => match ToolExecutor::permission(call) {
+                Ok(p) => p,
+                Err(e) => return Ok(ToolAction::Completed(ToolResult::error(e.to_string()))),
+            },
         };
+        if self.session.mode == SessionMode::Plan
+            && !crate::scheduler::plan_allows(&call.name, &permission)
+        {
+            return Ok(ToolAction::Completed(ToolResult::error(
+                "Plan mode is read-only: this action is unavailable until the user approves a plan. Continue exploring and submit the plan with propose_plan.",
+            )));
+        }
         let context = self.binding().await?;
         let digest = store::digest(&serde_json::to_value(call)?)?;
         let mut tx = self.fence.transaction().await?;
         let transition: Option<Value> = sqlx::query_scalar(
             "SELECT state FROM session_publications WHERE session_id=$1 AND state->>'stage'<>'succeeded'")
             .bind(self.session.id).fetch_optional(&mut *tx).await?;
-        if transition.is_some() && !matches!(call.name.as_str(),
+        if transition.is_some() && !backend_tool && !matches!(call.name.as_str(),
             "publish_repository" | "github_installations" | "workspace_status" | "workspace_wake" | "buildr_limits") {
             tx.commit().await?;
             return self.complete(call, ToolResult::error(
@@ -400,7 +467,7 @@ impl Runtime for RunRuntime {
                             | Some("publication")
                         )
                 });
-                if permission != Permission::Read && !recovering {
+                if permission != Permission::Read && !backend_tool && !recovering {
                     sqlx::query("UPDATE tool_invocations SET state='indeterminate' WHERE run_id=$1 AND call_id=$2").bind(self.fence.run_id).bind(&call.id).execute(&mut *tx).await?;
                     tx.commit().await?;
                     return self.pause(call,"A prior mutating request may have executed before interruption, but no recoverable job ID was saved. Inspect remotely; cancel this run rather than repeating it.",true).await;
@@ -412,7 +479,7 @@ impl Runtime for RunRuntime {
         if !recovering && !store::run_authorized(&mut tx, self.fence.run_id).await? {
             bail!("initiating authority or integration was revoked before tool dispatch");
         }
-        if self.state.executor.is_none() {
+        if self.state.executor.is_none() && !backend_tool {
             tx.commit().await?;
             return self.pause(call, "Remote coding tools require an active project Buildr connection. Connect Buildr in project settings, then start a new run; this run has no remote funding and no host command was executed.", false).await;
         }
@@ -459,12 +526,18 @@ impl Runtime for RunRuntime {
                             .await?;
                     }
                     tx.commit().await?;
-                    return self.complete(call,ToolResult::error("Action was denied or its exact-action approval expired. Do not repeat this action without new owner input.")).await;
+                    let note = row.try_get::<Option<String>, _>("note")?.filter(|_| status == "denied");
+                    return self.complete(call, ToolResult::error(denial_message(&call.name, status == "denied", note.as_deref()))).await;
                 }
                 if status != "approved" {
                     tx.commit().await?;
                     return Ok(ToolAction::AwaitingInput(
-                        "Awaiting exact-action approval".into(),
+                        if permission == Permission::PlanApproval {
+                            "Awaiting plan review"
+                        } else {
+                            "Awaiting exact-action approval"
+                        }
+                        .into(),
                     ));
                 }
                 sqlx::query("UPDATE approvals SET status='consumed' WHERE id=$1")
@@ -472,11 +545,21 @@ impl Runtime for RunRuntime {
                     .execute(&mut *tx)
                     .await?;
             } else {
+                if permission == Permission::PlanApproval && self.session.mode != SessionMode::Plan {
+                    tx.commit().await?;
+                    return self.complete(call, ToolResult::error("Plan mode is off; propose_plan is only available in plan mode. Continue with the approved plan.")).await;
+                }
                 let id = Uuid::new_v4();
-                sqlx::query("INSERT INTO approvals(id,run_id,call_id,tool_call,digest,binding,status,expires_at) VALUES($1,$2,$3,$4,$5,$6,'pending',clock_timestamp()+interval '30 minutes')").bind(id).bind(self.fence.run_id).bind(&call.id).bind(serde_json::to_value(call)?).bind(approval_digest).bind(binding).execute(&mut *tx).await?;
+                // Plan reviews take longer than exact-action approvals.
+                let expiry = if permission == Permission::PlanApproval { "7 days" } else { "30 minutes" };
+                sqlx::query("INSERT INTO approvals(id,run_id,call_id,tool_call,digest,binding,status,expires_at) VALUES($1,$2,$3,$4,$5,$6,'pending',clock_timestamp()+$7::interval)").bind(id).bind(self.fence.run_id).bind(&call.id).bind(serde_json::to_value(call)?).bind(approval_digest).bind(binding).bind(expiry).execute(&mut *tx).await?;
                 store::append_event(&mut tx,self.fence.run_id,"approval_requested",store::sanitize(&json!({"approval_id":id,"tool_call":call,"permission":format!("{permission:?}").to_lowercase()}),&self.state.config)).await?;
                 tx.commit().await?;
-                return Ok(ToolAction::AwaitingInput("Awaiting exact-action approval; shell permission includes arbitrary code and repository network access.".into()));
+                return Ok(ToolAction::AwaitingInput(if permission == Permission::PlanApproval {
+                    "Awaiting plan review: the user approves the plan or requests changes.".into()
+                } else {
+                    "Awaiting exact-action approval; shell permission includes arbitrary code and repository network access.".into()
+                }));
             }
         }
         if self.state.shutdown.is_cancelled() {
@@ -522,6 +605,17 @@ impl Runtime for RunRuntime {
             self.fence.check().await?;
         } else {
             self.fence.effect_check().await?;
+        }
+        match call.name.as_str() {
+            "skill" => {
+                let result = crate::skills::execute(self, call, cancel).await?;
+                return self.complete(call, result).await;
+            }
+            "propose_plan" => {
+                let (title, _) = plan_arguments(call).map_err(anyhow::Error::msg)?;
+                return self.complete(call, ToolResult::success(json!({"approved":true,"title":title,"instructions":"Plan approved. Plan mode is off; mutating tools are available. Re-init the todo list from the plan and execute it."}))).await;
+            }
+            _ => {}
         }
         let executor = self
             .state

@@ -1201,3 +1201,49 @@ fn helper_results_require_one_unambiguous_frame() {
         assert!(crate::tools::parse_helper_output(output).is_err());
     }
 }
+
+#[test]
+fn helper_indexes_repo_skills_and_contains_skill_reads() {
+    let root = Scratch::new();
+    let write = |path: &str, content: &str| {
+        let full = root.0.join(path);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(full, content).unwrap();
+    };
+    write(".starkbot/skills/deploy/SKILL.md", "---\nname: deploy\ndescription: \"Ship it\"\n---\n\n# Deploy\nsteps\n");
+    write(".starkbot/skills/deploy/notes/extra.md", "extra notes");
+    write(".agents/skills/deploy/SKILL.md", "---\ndescription: shadowed duplicate\n---\nother");
+    write(".agents/skills/secret-helper/SKILL.md", "---\ndescription: hidden one\nhide: true\n---\nbody");
+    write(".claude/skills/review/SKILL.md", "---\ndescription: Review code\ndisable-model-invocation: yes\n---\nreview body");
+    write(".claude/skills/Bad_Name/SKILL.md", "---\ndescription: invalid\n---\n");
+    write(".claude/skills/nodesc/SKILL.md", "no frontmatter");
+    std::fs::create_dir_all(root.0.join(".claude/skills/empty")).unwrap();
+    write("outside.txt", "secret");
+    std::os::unix::fs::symlink(root.0.join(".starkbot/skills/deploy"), root.0.join(".claude/skills/linked")).unwrap();
+
+    let index = helper(&root.0, "skills", json!({}));
+    assert_eq!(index["ok"], true, "{index}");
+    let skills = index["data"]["skills"].as_array().unwrap();
+    let names: Vec<_> = skills.iter().map(|s| s["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["deploy", "secret-helper", "review"]);
+    assert_eq!(skills[0]["path"], ".starkbot/skills/deploy");
+    assert_eq!(skills[0]["description"], "Ship it");
+    assert_eq!(skills[0]["hidden"], false);
+    assert_eq!(skills[1]["hidden"], true);
+    assert_eq!(skills[2]["hidden"], true);
+    assert_eq!(index["data"]["errors"].as_array().unwrap().len(), 2);
+
+    let body = helper(&root.0, "skill_read", json!({"dir":".starkbot/skills/deploy","path":null}));
+    assert_eq!(body["data"]["content"], "# Deploy\nsteps\n");
+    let extra = helper(&root.0, "skill_read", json!({"dir":".starkbot/skills/deploy","path":"notes/extra.md"}));
+    assert_eq!(extra["data"]["content"], "extra notes");
+    for (dir, path) in [
+        (".starkbot/skills/deploy", "../../../outside.txt"),
+        (".starkbot/skills/deploy", "/etc/passwd"),
+        (".starkbot/skills", "deploy/SKILL.md"),
+        ("src/skills/x", "SKILL.md"),
+        (".claude/skills/linked", "SKILL.md"),
+    ] {
+        assert_eq!(helper(&root.0, "skill_read", json!({"dir":dir,"path":path}))["ok"], false, "{dir} {path}");
+    }
+}

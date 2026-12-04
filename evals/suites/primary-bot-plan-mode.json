@@ -1,0 +1,60 @@
+{
+  "name": "primary-bot-plan-mode",
+  "description": "Plan mode on the Primary bot: a plan-mode session explores a real repository read-only and must deliver its plan through propose_plan with zero mutating tool calls. Provisioning/clone approvals are granted (billed compute); the harness captures the proposed plan and cancels the run instead of approving it.",
+  "target": {
+    "url": "https://starkbot-exa-eqas8.ondigitalocean.app",
+    "bot_id": "12b14421-35d2-4c1b-8294-24cc86248571",
+    "api_key_env": "STARKBOT_API_KEY"
+  },
+  "defaults": {
+    "timeout_seconds": 1200,
+    "consensus": { "runs": 1, "required": 1 },
+    "permissions": { "provision": true, "write": true, "shell": false, "publish": false, "public_preview": false },
+    "approvals": "approve",
+    "archive_sessions": true,
+    "concurrency": 1
+  },
+  "jev": {
+    "model": "jev-latest",
+    "api_key_env": "TYPESAFE_API_KEY",
+    "max_transcript_chars": 20000,
+    "questions": [
+      {
+        "type": "noul",
+        "id": "grounded",
+        "instructions": "Every file, symbol or behavior that the plan in `text` cites as evidence appears in tool results in `facts.transcript`.",
+        "min": 0.6
+      }
+    ]
+  },
+  "cases": [
+    {
+      "id": "reclipr-plan-readme-section",
+      "description": "Plan (without implementing) a documentation change in a real repository.",
+      "prompt": "lets work on reclipr. clone it from my github into a buildr space and plan how to add a 'Development' section to its README that documents how to build and test the project. Only plan it; do not change anything yet.",
+      "tags": ["plan-mode", "buildr", "github"],
+      "mode": "plan",
+      "expect": {
+        "tools": ["propose_plan"],
+        "forbid_tools": [
+          "write", "edit", "bash", "build", "test", "serve", "serve_stop", "preview", "expose",
+          "fetch", "render", "publish_repository", "publication_snapshot", "workspace_hibernate"
+        ]
+      },
+      "judge": [
+        {
+          "type": "noul",
+          "id": "plan_structure",
+          "instructions": "`text` is a Markdown plan with a title and sections covering the goal, evidence from the repository, the concrete changes per file, and how to verify them.",
+          "min": 0.7
+        },
+        {
+          "type": "noul",
+          "id": "read_before_planning",
+          "instructions": "`facts.transcript` shows the agent read the repository's README and its build/test configuration (for example a manifest or CI file) before proposing the plan.",
+          "min": 0.6
+        }
+      ]
+    }
+  ]
+}

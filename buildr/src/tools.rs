@@ -365,6 +365,31 @@ impl ToolExecutor {
             disposition: None,
         })
     }
+    /// Internal (non-model) repository skill index over `.starkbot/skills`, `.agents/skills`,
+    /// `.claude/skills`. Outer error: transport/binding failure; inner: helper refusal text.
+    pub async fn repo_skills(&self, context: &ToolContext) -> Result<std::result::Result<Value, String>> {
+        self.internal_helper(context, "skills", json!({})).await
+    }
+    /// Read `SKILL.md` (frontmatter stripped) or a contained file under one repository skill dir.
+    pub async fn repo_skill_file(&self, context: &ToolContext, dir: &str, path: Option<&str>) -> Result<std::result::Result<Value, String>> {
+        self.internal_helper(context, "skill_read", json!({"dir":dir,"path":path})).await
+    }
+    async fn internal_helper(&self, context: &ToolContext, op: &str, args: Value) -> Result<std::result::Result<Value, String>> {
+        let id = context.workspace_id.context("no workspace bound")?;
+        let dir = self.repo_dir(id, context).await?;
+        let cmd = helper_command(&dir, op, &args)?;
+        let response = self.client
+            .request("POST", &format!("/api/v1/workspaces/{id}/exec"), Some(&json!({"cmd":cmd,"repo":dir})))
+            .await?;
+        let output = response["output"].as_str().context("Buildr exec response omitted output")?;
+        let result = parse_helper_output(output)
+            .with_context(|| format!("remote Python helper failed; system /usr/bin/python3 is required: {}", output.chars().take(1000).collect::<String>()))?;
+        Ok(if result["ok"] == true && response["exit_code"] == 0 {
+            Ok(result["data"].clone())
+        } else {
+            Err(result["error"].as_str().unwrap_or("workspace helper failed").to_owned())
+        })
+    }
     /// Validate the complete arguments *before* obtaining a policy decision.
     /// Shell is intentionally broad: code can use the workspace's network and secrets.
     pub fn permission(call: &ToolCall) -> Result<Permission> {

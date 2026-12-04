@@ -155,9 +155,9 @@ function TaskSidebar({id,boardId,columns,close,refreshed,optimistic}:{id:string;
  },[id,mobile]);
  useEffect(()=>{if(currentDetail&&!draft){setDraft(currentDetail.note);setBaseVersion(currentDetail.note.version);setPlacementRevision(currentDetail.note.placement_version);}},[currentDetail,draft]);
  const update=(value:Partial<Note>)=>setDraft(current=>current?{...current,...value}:current);
- return <aside ref={sidebar} className="task-detail-sidebar" role={mobile?'dialog':undefined} aria-modal={mobile?true:undefined} aria-labelledby="task-heading" tabIndex={-1}>
-  <header className="task-detail-header"><div><span className="task-detail-eyebrow">On the board</span><h2 id="task-heading">Task details</h2></div><button onClick={close} aria-label="Close task details">×</button></header>
-  <div className="task-detail-content">
+ return <aside ref={sidebar} className="side-panel task-sidebar" role={mobile?'dialog':undefined} aria-modal={mobile?true:undefined} aria-labelledby="task-heading" tabIndex={-1}>
+  <header className="side-panel-header"><div><span className="side-panel-eyebrow">On the board</span><h2 id="task-heading">Task details</h2></div><button onClick={close} aria-label="Close task details">×</button></header>
+  <div className="side-panel-content">
   <ErrorNotice message={action.error||detail.error}/><Loading loading={detail.loading}/>
   {detail.data&&!currentDetail&&<ErrorNotice message="This task does not belong to the selected board. Open it from its own board."/>}
   {draft&&currentDetail&&<>

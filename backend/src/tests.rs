@@ -7,10 +7,14 @@ mod agent_tenant_tests;
 mod collaboration_tests;
 #[path = "project_identity_tests.rs"]
 mod project_identity_tests;
+#[path = "plan_mode_tests.rs"]
+mod plan_mode_tests;
 #[path = "project_schema_tests.rs"]
 mod project_schema_tests;
 #[path = "realtime_tests.rs"]
 mod realtime_tests;
+#[path = "skills_tests.rs"]
+mod skills_tests;
 #[path = "test_support.rs"]
 mod test_support;
 #[path = "publication_tests.rs"]

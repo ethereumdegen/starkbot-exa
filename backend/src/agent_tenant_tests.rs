@@ -80,7 +80,7 @@ async fn fresh_funded_sessions_chat_without_reads_and_request_provisioning_appro
                 context_bytes: 262_144,
             },
             &runtime,
-            &crate::scheduler::tools_for_run(true),
+            &crate::scheduler::tools_for_run(true, starkbot_core::SessionMode::Default),
             &CancellationToken::new(),
         )
         .await
@@ -1551,7 +1551,10 @@ async fn provider_only_runs_pin_exact_funding_and_revocation_cannot_select_repla
     let outcome = starkbot_agent::run(
         &config,
         &runtime,
-        &crate::scheduler::tools_for_run(runtime.state.executor.is_some()),
+        &crate::scheduler::tools_for_run(
+            runtime.state.executor.is_some(),
+            starkbot_core::SessionMode::Default,
+        ),
         &CancellationToken::new(),
     )
     .await

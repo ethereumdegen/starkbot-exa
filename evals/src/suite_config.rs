@@ -2,7 +2,7 @@
 //! live call so a typo fails fast instead of silently weakening a suite.
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use starkbot_core::Policy;
+use starkbot_core::{Policy, SessionMode};
 use std::{
     collections::{BTreeMap, HashSet},
     path::Path,
@@ -231,6 +231,10 @@ pub struct CaseConfig {
     pub permissions: Option<Permissions>,
     #[serde(default)]
     pub approvals: Option<ApprovalMode>,
+    /// Session mode set before the first message. In `plan` mode the attempt ends when the
+    /// agent submits `propose_plan`: the plan is captured as the final text and the run cancelled.
+    #[serde(default)]
+    pub mode: SessionMode,
     #[serde(default)]
     pub expect: Expect,
     #[serde(default)]
@@ -254,6 +258,7 @@ pub struct ResolvedCase {
     pub consensus: Consensus,
     pub permissions: Permissions,
     pub approvals: ApprovalMode,
+    pub mode: SessionMode,
     pub archive_session: bool,
     pub expect: Expect,
     pub questions: Vec<Question>,
@@ -486,6 +491,7 @@ impl SuiteConfig {
                 consensus: case.consensus.unwrap_or(d.consensus),
                 permissions: case.permissions.unwrap_or(d.permissions),
                 approvals: case.approvals.unwrap_or(d.approvals),
+                mode: case.mode,
                 archive_session: d.archive_sessions,
                 expect: case.expect.clone(),
                 questions: self.case_questions(case).cloned().collect(),

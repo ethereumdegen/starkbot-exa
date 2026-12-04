@@ -39,7 +39,7 @@ Buildr/provider connections are project-owned AES-256-GCM encrypted values bound
 
 ## Fresh setup
 
-The project-tenancy baseline is `backend/migrations/0001_project_tenancy.sql`. Later changes use forward migrations, including `0002_session_publications.sql` and `0003_bots_secrets.sql`; run the migration binary against existing project-tenancy databases without resetting data. Earlier pre-project schema conversion remains unsupported. A past explicitly authorized local reset does not authorize any further local or production reset.
+The project-tenancy baseline is `backend/migrations/0001_project_tenancy.sql`. Later changes use forward migrations, including `0002_session_publications.sql`, `0003_bots_secrets.sql`, `0004_session_todo_mode.sql` (plan mode, approval notes) and `0005_account_skills.sql`; run the migration binary against existing project-tenancy databases without resetting data. Earlier pre-project schema conversion remains unsupported. A past explicitly authorized local reset does not authorize any further local or production reset.
 
 Requirements: Rust **1.91.0**, Node **22.12+**, Postgres 17+, Redis/Valkey and a Google OAuth web client. Inference needs a genuine model connection; remote coding additionally needs a genuine Buildr write-scoped PAT/quota. Private GitHub repositories need the appropriate Buildr GitHub App access. Remote checkout requires `/usr/bin/python3` on Buildr.
 
@@ -110,6 +110,11 @@ Verified in Chromium against isolated real Postgres/Redis: 320px/390px phone lay
 - Ordinary members can select models but cannot connect/revoke credentials; native users receive browser guidance. Catalog `configured` flags mean an active saved connection, not guaranteed model entitlement or a fresh upstream health check.
 - Existing sessions/data are preserved by this update; no further reset is needed. Missing-key guidance links admins to setup and tells other members to ask an admin.
 
+## Todo list, plan mode and skills
+
+- **Todo list.** The agent tracks multi-step work with its `todo` tool: phases of tasks marked pending, in progress, completed, abandoned or blocked (with a reason). Agent Chat shows a progress strip above the composer (`3/7`, current task, blocked count); click it to open the side panel. Members can edit the list between runs. The list shown in the UI is kept in server memory only and is cleared when the server restarts.
+- **Plan mode.** Toggle **Plan** in the session header (or `Alt+Shift+P`) between runs. The agent then only explores (read-only tools, approval-gated workspace provisioning) and submits a plan with `propose_plan`. Review it in the plan card/panel: **Approve & execute** turns plan mode off and the agent implements the plan; **Request changes** sends your note back and the agent revises. Plan approvals expire after 7 days; past proposals are under the panel's **Plans** tab.
+- **Skills.** Write reusable instruction packs on **Skill library** (`/skills`) and switch each one on per bot; enabling shares the skill's text with that bot's members. A bot's **Skills** page (`/bots/:botId/skills`) lists what is active and who owns it; bot admins can disable any skill there. Repositories can also ship skills as `.starkbot/skills/<name>/SKILL.md` (or `.agents/skills`, `.claude/skills`) with `name`/`description` frontmatter; these load automatically once a workspace is bound and are treated as untrusted repository content. The agent loads a skill when a task matches its description; type `/skill:<name>` in the composer to make it load one explicitly.
 
 ## Publish an empty project from Agent Chat
 

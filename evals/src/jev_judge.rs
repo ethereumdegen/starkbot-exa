@@ -447,6 +447,7 @@ mod tests {
             },
             permissions: Permissions::default(),
             approvals: ApprovalMode::Deny,
+            mode: starkbot_core::SessionMode::Default,
             archive_session: true,
             expect: Expect::default(),
             questions,
@@ -501,7 +502,7 @@ mod tests {
                 tool_calls: vec![ToolCall {
                     id: "c1".into(),
                     name: "todo".into(),
-                    arguments: json!({"items":[]}),
+                    arguments: json!({"op":"view"}),
                 }],
                 tool_results: vec![json!({"tool_call_id":"c1","result":{"content":"ok"}})],
                 stop_reason: None,

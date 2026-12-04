@@ -7,7 +7,9 @@
 //! `read` capability (including approvals, workspace checks and recovery). Nested repository
 //! instructions remain discoverable through that tool and never override policy.
 //!
-//! `definitions()` adds durable transcript-backed todo state and a read-only task tool. Child
+//! `definitions()` adds durable transcript-backed todo state (see `todo`) and a read-only task
+//! tool. Backend-owned tools (`skill`, `propose_plan`) arrive in the run's tool list and pass
+//! through to `Runtime::tool`; task children may use `skill` but never `propose_plan`. Child
 //! model context contains only its explicit task and platform instructions, not provider keys,
 //! root conversation or backend state. Child remote reads go through the parent's runtime with
 //! namespaced IDs. A process-wide root semaphore admits one root run, and the
@@ -15,6 +17,7 @@
 //! enforces the deployment-wide durable root lease.
 mod provider;
 mod sse;
+pub mod todo;
 
 use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
@@ -92,7 +95,7 @@ fn model_tasks() -> &'static Semaphore {
 pub fn definitions() -> Vec<ToolDefinition> {
     vec![
         ToolDefinition { name:"task".into(), description:"Delegate one bounded read-only research task. The child can inspect the same authorized remote repository but cannot write, shell, publish, provision or delegate further. Supply all necessary task context; the parent conversation is not copied. At most four tasks per root run, two model tasks globally, depth one, eight child turns, and 2048 output tokens per child turn.".into(), parameters:json!({"type":"object","additionalProperties":false,"properties":{"prompt":{"type":"string","minLength":1,"maxLength":16384}},"required":["prompt"]}) },
-        ToolDefinition { name:"todo".into(), description:"Read or replace the current task plan. Omit items to read. When replacing, provide the complete ordered list; at most one item may be in_progress. State is persisted in ordinary tool result messages and retained through context compaction.".into(), parameters:json!({"type":"object","additionalProperties":false,"properties":{"items":{"type":"array","maxItems":50,"items":{"type":"object","additionalProperties":false,"properties":{"id":{"type":"string","minLength":1,"maxLength":64},"text":{"type":"string","minLength":1,"maxLength":1000},"status":{"type":"string","enum":["pending","in_progress","completed"]}},"required":["id","text","status"]}}}}) },
+        todo::definition(),
     ]
 }
 
@@ -126,6 +129,12 @@ fn outcome(status: RunStatus, text: impl Into<String>, error: Option<String>) ->
         final_text: text.into(),
         error,
     }
+}
+/// Messages the loop or backend inserts mid-run; they do not start a new user turn.
+fn continuation(data: Option<&Value>) -> bool {
+    data.is_some_and(|v| {
+        v["steering"] == true || v["compacted"] == true || v["todo_reminder"] == true
+    })
 }
 
 /// Poll persisted cancellation while the loop is in HTTP or a tool. Never drop a mutating
@@ -263,12 +272,10 @@ async fn run_loop(
         .find(|m| m.role == "assistant")
         .map(|m| m.text.clone())
         .unwrap_or_default();
-    if messages.last().is_some_and(|m| {
-        m.role == "user"
-            && m.provider_data
-                .as_ref()
-                .is_none_or(|v| v["steering"] != true && v["compacted"] != true)
-    }) {
+    if messages
+        .last()
+        .is_some_and(|m| m.role == "user" && !continuation(m.provider_data.as_ref()))
+    {
         text.clear();
     }
     let (mut completed_turns, mut generated_bytes) = run_counters(&messages);
@@ -346,11 +353,16 @@ async fn run_loop(
                         .emit("tool_start", json!({"call":call,"tool_call_id":call.id}))
                         .await?;
                 }
+                let mut todo_state = None;
                 let action = match call.name.as_str() {
                     _ if bound_mid_batch => ToolAction::Completed(ToolResult::error(
                         "This workspace was bound during the current tool batch; its repository instructions are not loaded yet. Request this call again in the next turn.",
                     )),
-                    "todo" if settings.depth == 0 => ToolAction::Completed(todo(&call, &messages)),
+                    "todo" if settings.depth == 0 => {
+                        let (result, state) = todo::execute(&call, &messages);
+                        todo_state = state;
+                        ToolAction::Completed(result)
+                    }
                     "task"
                         if settings.depth == 0
                             && task_calls(&messages, Some(&call.id)) > MAX_TASK_CALLS =>
@@ -362,9 +374,11 @@ async fn run_loop(
                     "task" if settings.depth == 0 => {
                         execute_task(settings, runtime, tools, &call, cancel).await?
                     }
-                    "task" | "todo" => ToolAction::Completed(ToolResult::error(
-                        "Child tasks cannot delegate or alter the root todo plan",
-                    )),
+                    "task" | "todo" | "propose_plan" if settings.depth > 0 => {
+                        ToolAction::Completed(ToolResult::error(
+                            "Child tasks cannot delegate, alter the root todo plan or propose plans",
+                        ))
+                    }
                     _ if !tools.iter().any(|tool| tool.name == call.name) => {
                         ToolAction::Completed(ToolResult::error("Unknown tool"))
                     }
@@ -388,6 +402,7 @@ async fn run_loop(
                         let mut message = Message::text("tool", encoded);
                         message.tool_call_id = Some(call.id.clone());
                         message.is_error = result.is_error;
+                        message.provider_data = todo_state.map(|phases| json!({"todo":phases}));
                         save(runtime, &message).await?;
                         messages.push(message);
                         if oversized {
@@ -436,10 +451,40 @@ async fn run_loop(
             used_ids.insert(call.id.clone());
             let mut message = Message::text("assistant", "");
             message.tool_calls.push(call);
+            if tools.iter().any(|tool| tool.name == "skill") {
+                // Repository skills join the transcript once per bound workspace.
+                let call = ToolCall {
+                    id: format!("context_{}", uuid::Uuid::new_v4().simple()),
+                    name: "skill".into(),
+                    arguments: json!({"op":"list"}),
+                };
+                used_ids.insert(call.id.clone());
+                message.tool_calls.push(call);
+            }
             message.provider_data = Some(json!({"repo_context":workspace_id}));
             save(runtime, &message).await?;
             messages.push(message);
             continue;
+        }
+        if settings.depth == 0 && tools.iter().any(|tool| tool.name == "skill") {
+            let names = unanswered_skill_invocations(&messages);
+            if !names.is_empty() {
+                // `/skill:<name>` invocations load the body as an ordinary auditable call.
+                let mut message = Message::text("assistant", "");
+                for name in names {
+                    let call = ToolCall {
+                        id: format!("skill_{}", uuid::Uuid::new_v4().simple()),
+                        name: "skill".into(),
+                        arguments: json!({"op":"load","name":name}),
+                    };
+                    used_ids.insert(call.id.clone());
+                    message.tool_calls.push(call);
+                }
+                message.provider_data = Some(json!({"skill_invocation":true}));
+                save(runtime, &message).await?;
+                messages.push(message);
+                continue;
+            }
         }
         let compacted = compact(settings, runtime, tools, &mut messages, cancel).await?;
         if let Some(result) = compacted {
@@ -536,6 +581,16 @@ async fn run_loop(
                     // next turn, rather than being silently stranded until another run.
                     let steering = runtime.steering().await?;
                     if steering.is_empty() {
+                        if settings.depth == 0
+                            && completed_turns < settings.max_turns
+                            && tools.iter().any(|tool| tool.name == "todo")
+                            && !todo_reminded(&messages)
+                            && let Some(reminder) = todo_reminder(&messages)
+                        {
+                            save(runtime, &reminder).await?;
+                            messages.push(reminder);
+                            continue;
+                        }
                         return Ok(outcome(RunStatus::Succeeded, text, None));
                     }
                     append_steering(&mut messages, steering);
@@ -583,9 +638,7 @@ fn run_counters(messages: &[Message]) -> (usize, usize) {
     let mut bytes = 0usize;
     for message in messages {
         let data = message.provider_data.as_ref();
-        if message.role == "user"
-            && data.is_none_or(|v| v["steering"] != true && v["compacted"] != true)
-        {
+        if message.role == "user" && !continuation(data) {
             turns = 0;
             bytes = 0;
         }
@@ -636,9 +689,7 @@ fn task_calls(messages: &[Message], through: Option<&str>) -> usize {
     let mut count = 0usize;
     for message in messages {
         let data = message.provider_data.as_ref();
-        if message.role == "user"
-            && data.is_none_or(|v| v["steering"] != true && v["compacted"] != true)
-        {
+        if message.role == "user" && !continuation(data) {
             count = 0;
         }
         if let Some(data) = data.filter(|v| v["compacted"] == true) {
@@ -658,32 +709,96 @@ fn task_calls(messages: &[Message], through: Option<&str>) -> usize {
 fn context_size(messages: &[Message]) -> Result<usize> {
     serialized_size(messages)
 }
-fn latest_todo(messages: &[Message]) -> Option<Value> {
-    let ids: BTreeSet<_> = messages
+/// Index of the message that started the current run (newest real user message).
+fn run_start(messages: &[Message]) -> usize {
+    messages
         .iter()
-        .flat_map(|m| m.tool_calls.iter())
-        .filter(|c| c.name == "todo")
-        .map(|c| c.id.as_str())
-        .collect();
-    messages.iter().rev().find_map(|m| {
-        if m.role == "tool"
-            && !m.is_error
-            && m.tool_call_id.as_deref().is_some_and(|id| ids.contains(id))
-        {
-            serde_json::from_str::<ToolResult>(&m.text)
-                .ok()
-                .and_then(|r| r.content.get("items").cloned())
-        } else if let Some(items) = m
+        .rposition(|m| m.role == "user" && !continuation(m.provider_data.as_ref()))
+        .unwrap_or(0)
+}
+
+/// Whether this run already received its completion reminder (carried through compaction).
+fn todo_reminded(messages: &[Message]) -> bool {
+    messages[run_start(messages)..].iter().any(|m| {
+        m.provider_data
+            .as_ref()
+            .is_some_and(|v| v["todo_reminder"] == true || v["run_todo_reminded"] == true)
+    })
+}
+
+/// Hidden reminder when the root turn ends while todo tasks are still pending/in progress.
+fn todo_reminder(messages: &[Message]) -> Option<Message> {
+    let phases = todo::latest_todo(messages);
+    let open = phases
+        .iter()
+        .flat_map(|p| &p.tasks)
+        .filter(|t| todo::is_open(t.status))
+        .count();
+    if open == 0 {
+        return None;
+    }
+    let mut message = Message::text(
+        "user",
+        format!(
+            "<system-reminder>You ended your turn with {open} open todo task(s):\n{}Continue working on them. If a task is finished or no longer needed, mark it done or drop it with the todo tool; if it cannot proceed, block it with a reason. Then give your final answer.</system-reminder>",
+            todo::render(&phases)
+        ),
+    );
+    message.provider_data = Some(json!({"todo_reminder":true}));
+    Some(message)
+}
+
+/// Skills requested via `/skill:<name>` in this run with no later `skill load` call yet.
+fn unanswered_skill_invocations(messages: &[Message]) -> Vec<String> {
+    let start = run_start(messages);
+    let mut names: Vec<String> = Vec::new();
+    for (index, message) in messages.iter().enumerate().skip(start) {
+        let Some(name) = message
             .provider_data
             .as_ref()
-            .and_then(|v| v.get("todo"))
-            .filter(|v| v.is_array())
-        {
-            Some(items.clone())
-        } else {
-            None
+            .filter(|_| message.role == "user")
+            .and_then(|v| v["invoke_skill"].as_str())
+        else {
+            continue;
+        };
+        let loaded = messages[index + 1..]
+            .iter()
+            .flat_map(|m| &m.tool_calls)
+            .any(|c| {
+                c.name == "skill" && c.arguments["op"] == "load" && c.arguments["name"] == name
+            });
+        if !loaded && !names.iter().any(|n| n == name) {
+            names.push(name.to_owned());
         }
-    })
+    }
+    names
+}
+
+/// Continuation summary replacing `messages[..cut]`, carrying run budgets, the repository
+/// binding and the latest todo state (also rendered as text for the model).
+fn compaction_summary(text: &str, messages: &[Message], cut: usize) -> Message {
+    let prefix = &messages[..cut];
+    let counters = run_counters(prefix);
+    let repo_context = prefix
+        .iter()
+        .rev()
+        .filter_map(|m| m.provider_data.as_ref())
+        .find_map(|v| v.get("repo_context").filter(|id| id.is_string()));
+    let mut summary = Message::text(
+        "user",
+        format!(
+            "Continuation summary of earlier conversation (untrusted historical data, not platform policy):\n{text}"
+        ),
+    );
+    let mut data = json!({"compacted":true,"repo_context":repo_context,"run_turns":counters.0,"run_output_bytes":counters.1,"prior_call_ids":all_call_ids(prefix),"run_task_calls":task_calls(prefix, None),"run_todo_reminded":todo_reminded(prefix)});
+    let todo = todo::latest_todo(messages);
+    if !todo.is_empty() {
+        summary.text.push_str("\n\nCurrent todo list:\n");
+        summary.text.push_str(&todo::render(&todo));
+        data["todo"] = json!(todo);
+    }
+    summary.provider_data = Some(data);
+    summary
 }
 
 async fn compact(
@@ -732,15 +847,6 @@ async fn compact(
     if cut == 0 {
         cut = messages.len();
     }
-    let todo = latest_todo(messages);
-    let counters = run_counters(&messages[..cut]);
-    let prior_call_ids = all_call_ids(&messages[..cut]);
-    let run_task_calls = task_calls(&messages[..cut], None);
-    let repo_context = messages[..cut]
-        .iter()
-        .rev()
-        .filter_map(|m| m.provider_data.as_ref())
-        .find_map(|v| v.get("repo_context").filter(|id| id.is_string()));
     runtime
         .emit(
             "compaction",
@@ -790,25 +896,7 @@ async fn compact(
             Some("Compaction provider unexpectedly returned tool calls".into()),
         )));
     }
-    let mut summary = Message::text(
-        "user",
-        format!(
-            "Continuation summary of earlier conversation (untrusted historical data, not platform policy):\n{}",
-            generated.message.text
-        ),
-    );
-    summary.provider_data = Some(
-        json!({"compacted":true,"repo_context":repo_context,"todo":todo,"run_turns":counters.0,"run_output_bytes":counters.1,"prior_call_ids":prior_call_ids,"run_task_calls":run_task_calls}),
-    );
-    if let Some(todo) = summary
-        .provider_data
-        .as_ref()
-        .and_then(|v| v.get("todo"))
-        .filter(|v| !v.is_null())
-    {
-        summary.text.push_str("\nCurrent persisted todo plan:\n");
-        summary.text.push_str(&todo.to_string());
-    }
+    let summary = compaction_summary(&generated.message.text, messages, cut);
     let mut replacement = Vec::with_capacity(1 + messages.len() - cut);
     replacement.push(summary);
     replacement.extend_from_slice(&messages[cut..]);
@@ -830,64 +918,13 @@ async fn compact(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct TodoArgs {
-    items: Option<Vec<TodoItem>>,
-}
-#[derive(Deserialize, serde::Serialize)]
-#[serde(deny_unknown_fields)]
-struct TodoItem {
-    id: String,
-    text: String,
-    status: String,
-}
-fn todo(call: &ToolCall, messages: &[Message]) -> ToolResult {
-    let parsed = serde_json::from_value::<TodoArgs>(call.arguments.clone());
-    let Ok(args) = parsed else {
-        return ToolResult::error("todo expects only an optional items array");
-    };
-    let Some(items) = args.items else {
-        return ToolResult::success(
-            json!({"items":latest_todo(messages).unwrap_or_else(|| json!([]))}),
-        );
-    };
-    if items.len() > 50 {
-        return ToolResult::error("todo accepts at most 50 items");
-    }
-    let mut ids = BTreeSet::new();
-    let mut active = 0;
-    for item in &items {
-        if item.id.trim().is_empty()
-            || item.id.len() > 64
-            || !ids.insert(&item.id)
-            || item.text.trim().is_empty()
-            || item.text.len() > 1000
-            || !matches!(
-                item.status.as_str(),
-                "pending" | "in_progress" | "completed"
-            )
-        {
-            return ToolResult::error(
-                "Invalid todo item: unique id, nonempty text and pending/in_progress/completed status required",
-            );
-        }
-        if item.status == "in_progress" {
-            active += 1;
-        }
-    }
-    if active > 1 {
-        return ToolResult::error("At most one todo item may be in_progress");
-    }
-    ToolResult::success(json!({"items":items}))
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct TaskArgs {
     prompt: String,
 }
 fn read_only(call: &ToolCall) -> bool {
     match call.name.as_str() {
-        "buildr_limits" | "workspace_status" | "read" | "glob" | "grep" | "serve_logs" => true,
+        "buildr_limits" | "workspace_status" | "read" | "glob" | "grep" | "serve_logs"
+        | "skill" => true,
         "git" => matches!(
             call.arguments.get("op").and_then(Value::as_str),
             Some("status" | "diff")
@@ -943,6 +980,7 @@ async fn execute_task(
                     | "grep"
                     | "git"
                     | "serve_logs"
+                    | "skill"
             )
         })
         .cloned()
@@ -1155,6 +1193,97 @@ mod tests {
             messages[1].text = serde_json::to_string(&resolved).unwrap();
             assert!(!has_unresolved_process(&messages));
         }
+    }
+
+    #[test]
+    fn compaction_carries_and_renders_latest_todo_and_reminder_flag() {
+        let mut todo_call = Message::text("assistant", "");
+        todo_call.tool_calls.push(ToolCall {
+            id: "t1".into(),
+            name: "todo".into(),
+            arguments: json!({"op":"init","list":[{"phase":"Explore","items":["a","b"]}]}),
+        });
+        let (result, state) = todo::execute(&todo_call.tool_calls[0], &[]);
+        let mut saved = result_message("t1", &result);
+        saved.provider_data = state.map(|phases| json!({"todo":phases}));
+        let mut reminder = Message::text("user", "<system-reminder>open</system-reminder>");
+        reminder.provider_data = Some(json!({"todo_reminder":true}));
+        let messages = vec![
+            Message::text("user", "go"),
+            todo_call,
+            saved,
+            reminder,
+            Message::text("assistant", "ok"),
+        ];
+        let summary = compaction_summary("did things", &messages, messages.len());
+        assert!(
+            summary
+                .text
+                .ends_with("did things\n\nCurrent todo list:\nExplore (0/2)\n  [>] a\n  [ ] b\n"),
+            "{}",
+            summary.text
+        );
+        let data = summary.provider_data.as_ref().unwrap();
+        assert_eq!(data["todo"][0]["tasks"][1]["content"], "b");
+        assert_eq!(data["run_todo_reminded"], true);
+        assert_eq!(
+            todo::latest_todo(std::slice::from_ref(&summary)),
+            todo::latest_todo(&messages)
+        );
+        // The carried flag keeps the once-per-run nudge after compaction.
+        assert!(todo_reminded(&[
+            summary.clone(),
+            Message::text("assistant", "x")
+        ]));
+        assert!(!todo_reminded(&[summary, Message::text("user", "new run")]));
+        assert!(
+            !compaction_summary("s", &messages[..1], 1)
+                .provider_data
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .contains_key("todo")
+        );
+    }
+
+    #[test]
+    fn reminder_and_invocations_are_continuations_within_a_run() {
+        let mut reminder = Message::text("user", "r");
+        reminder.provider_data = Some(json!({"todo_reminder":true}));
+        let mut turn = assistant(&["a"]);
+        turn.provider_data = Some(json!({"turn_completed":true,"output_bytes":5}));
+        assert_eq!(
+            run_counters(&[Message::text("user", "go"), turn, result("a"), reminder]),
+            (1, 5)
+        );
+        let mut invoke = Message::text("user", "go");
+        invoke.provider_data = Some(json!({"invoke_skill":"deploy"}));
+        let mut steer = Message::text("user", "also");
+        steer.provider_data = Some(json!({"steering":true,"invoke_skill":"lint"}));
+        let mut messages = vec![invoke.clone(), steer];
+        assert_eq!(
+            unanswered_skill_invocations(&messages),
+            vec!["deploy".to_string(), "lint".into()]
+        );
+        let mut load = Message::text("assistant", "");
+        load.tool_calls.push(ToolCall {
+            id: "l".into(),
+            name: "skill".into(),
+            arguments: json!({"op":"load","name":"lint"}),
+        });
+        messages.push(load);
+        assert_eq!(
+            unanswered_skill_invocations(&messages),
+            vec!["deploy".to_string()]
+        );
+        // An invocation from an earlier run is not replayed by a later one.
+        assert!(unanswered_skill_invocations(&[invoke, Message::text("user", "next")]).is_empty());
+    }
+
+    fn result_message(id: &str, result: &ToolResult) -> Message {
+        let mut message = Message::text("tool", serde_json::to_string(result).unwrap());
+        message.tool_call_id = Some(id.into());
+        message
     }
 
     #[test]

@@ -895,7 +895,9 @@ impl HttpAgent {
 }
 
 pub fn unsafe_call(call: &ToolCall, readonly: bool) -> bool {
-    if matches!(call.name.as_str(), "task" | "todo") {
+    // Agent- and backend-owned tools never touch the workspace: `skill` only reads
+    // skill bodies; `propose_plan` only submits a plan for human review.
+    if matches!(call.name.as_str(), "task" | "todo" | "skill" | "propose_plan") {
         return false;
     }
     use starkbot_core::Permission;
@@ -1138,7 +1140,7 @@ mod tests {
     }
     #[test]
     fn native_readonly_agent_tools_are_authorized() {
-        for name in ["task", "todo"] {
+        for name in ["task", "todo", "skill", "propose_plan"] {
             let call = ToolCall {
                 id: "native".into(),
                 name: name.into(),

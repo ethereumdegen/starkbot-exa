@@ -70,7 +70,9 @@ impl Runtime for Probe {
         if call.name == "workspace_create" {
             *self.workspace.lock().unwrap() = Some(Uuid::new_v4());
         }
-        Ok(ToolAction::Completed(ToolResult::success(json!({"ok":true}))))
+        Ok(ToolAction::Completed(ToolResult::success(
+            json!({"ok":true}),
+        )))
     }
     async fn steering(&self) -> Result<Vec<Message>> {
         Ok(vec![])

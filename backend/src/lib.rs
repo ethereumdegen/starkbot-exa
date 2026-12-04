@@ -12,6 +12,7 @@ pub mod projects;
 mod realtime;
 mod runtime;
 mod scheduler;
+mod skills;
 mod store;
 use axum::{
     Json, Router,
@@ -40,6 +41,9 @@ pub struct AppState {
     pub realtime: Arc<realtime::Hub>,
     pub scheduler_done: CancellationToken,
     pub wake: Arc<Notify>,
+    /// Live session todo lists (`session_id → (revision, phases)`). Process memory only:
+    /// a restart clears them; the agent's own state stays derived from the transcript.
+    pub todos: Arc<std::sync::Mutex<std::collections::HashMap<uuid::Uuid, (u64, Vec<starkbot_core::TodoPhase>)>>>,
 }
 impl AppState {
     pub fn pool(&self) -> auth::ApiResult<&PgPool> {
@@ -85,6 +89,7 @@ impl AppState {
             shutdown: CancellationToken::new(),
             scheduler_done: CancellationToken::new(),
             wake: Arc::new(Notify::new()),
+            todos: Arc::default(),
         }
     }
     pub async fn validate_runtime_database(&self) -> anyhow::Result<()> {
@@ -101,7 +106,7 @@ impl AppState {
     }
 }
 #[derive(OpenApi)]
-#[openapi(paths(api::create_session,api::sessions,api::session,api::update_session,api::session_runs,api::messages,api::send,api::inputs,api::queue_input,api::delete_input,api::read_state,api::read_session,api::mark_session_read,api::run,api::trace,api::events,api::steer,api::cancel,api::reconcile,api::approvals,api::resolve,api::diff,api::release_workspace,api::live,api::ready),components(schemas(starkbot_core::Session,starkbot_core::CreateSession,starkbot_core::Policy,starkbot_core::Input,starkbot_core::Accepted,starkbot_core::PendingInput,starkbot_core::SessionReadState,api::UpdateSession,api::MarkSessionRead,starkbot_core::Run,starkbot_core::RunStatus,starkbot_core::Usage,starkbot_core::Event,starkbot_core::Message,starkbot_core::ToolCall,starkbot_core::Approval,starkbot_core::ResolveApproval,starkbot_core::ErrorBody,starkbot_core::ErrorDetail)),modifiers(&Security))]
+#[openapi(paths(api::create_session,api::sessions,api::session,api::update_session,api::todo,api::update_todo,api::plans,api::session_runs,api::messages,api::send,api::inputs,api::queue_input,api::delete_input,api::read_state,api::read_session,api::mark_session_read,api::run,api::trace,api::events,api::steer,api::cancel,api::reconcile,api::approvals,api::resolve,api::diff,api::release_workspace,api::live,api::ready),components(schemas(starkbot_core::Session,starkbot_core::SessionMode,starkbot_core::CreateSession,starkbot_core::Policy,starkbot_core::Input,starkbot_core::Accepted,starkbot_core::PendingInput,starkbot_core::SessionReadState,api::UpdateSession,api::SessionTodo,api::UpdateTodo,api::SessionPlan,api::MarkSessionRead,starkbot_core::Run,starkbot_core::RunStatus,starkbot_core::Usage,starkbot_core::Event,starkbot_core::Message,starkbot_core::ToolCall,starkbot_core::Approval,starkbot_core::ResolveApproval,starkbot_core::ErrorBody,starkbot_core::ErrorDetail)),modifiers(&Security))]
 pub struct ApiDoc;
 struct Security;
 impl Modify for Security {
@@ -175,6 +180,7 @@ fn routes(state: AppState) -> Router {
         .merge(identity::router())
         .merge(projects::router())
         .merge(bots::router())
+        .merge(skills::router())
         .merge(collaboration::router())
         .merge(realtime::router())
         .nest("/api/v2/projects/{project_id}", api::router().merge(integrations::router()))

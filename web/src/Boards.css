@@ -24,37 +24,26 @@
 .board-workspace .sticky:has(.move-conflict) { overflow: visible; z-index: 6; }
 .board-workspace .sticky .move-conflict { position: absolute; top: 100%; left: 0; width: max(100%, 260px); }
 .task-column-control > span { font-size: .75rem; }
-.task-detail-sidebar { flex: 0 0 clamp(360px, 33vw, 460px); width: clamp(360px, 33vw, 460px); min-width: 0; min-height: 0; overflow-y: auto; overscroll-behavior: contain; border-left: 1px solid var(--line); background: var(--panel); color: var(--text); }
-.task-detail-sidebar:focus { outline: none; }
-.task-detail-header { position: sticky; top: 0; z-index: 2; display: flex; align-items: center; justify-content: space-between; gap: 1rem; padding: 1.1rem 1.3rem; border-bottom: 1px solid var(--line); background: var(--panel); }
-.task-detail-eyebrow { display: block; margin-bottom: .2rem; font-size: .68rem; color: var(--muted); }
-.task-detail-header h2 { margin: 0; font-size: 1.05rem; }
-.task-detail-header button { flex-shrink: 0; min-width: 38px; min-height: 38px; padding: 0; background: transparent; font-size: 1.3rem; }
-.task-detail-content { padding: 1rem 1.3rem 1.5rem; }
-.task-detail-content fieldset { padding: 0; margin: 0; border: 0; min-width: 0; }
-.task-detail-content label { font-size: .78rem; margin: 0 0 .9rem; }
-.task-detail-content textarea { min-height: 110px; }
-.task-detail-content button { font-size: .78rem; }
-.task-detail-content .form-row { flex-wrap: wrap; gap: .6rem; }
-.task-detail-content .form-row > label { flex: 1 1 130px; }
-.task-detail-content .checklist-item input[type=text],.task-detail-content .checklist-item input:not([type]) { flex: 1; min-width: 0; }
-.task-detail-content .checklist-item button { flex-shrink: 0; padding: .4rem; }
-.task-detail-content details { border-bottom: 1px solid var(--line); padding: .6rem 0; margin: .5rem 0; }
-.task-detail-content summary { font-size: .82rem; color: var(--text); padding: .35rem 0; }
-.task-detail-content details[open] > summary { margin-bottom: .7rem; }
-.task-detail-content .task-extra-fields { border-top: 1px solid var(--line); margin: 1rem 0; }
-.task-detail-content > section { border-top: 1px solid var(--line); padding-top: 1.25rem; margin-top: 1.25rem; }
-.task-detail-content .task-linked-context > a { display: block; margin: .6rem 0; overflow-wrap: anywhere; font-size: .8rem; }
-.task-detail-content > .danger { margin-top: 1rem; background: transparent; }
+.task-sidebar fieldset { padding: 0; margin: 0; border: 0; min-width: 0; }
+.task-sidebar label { font-size: .78rem; margin: 0 0 .9rem; }
+.task-sidebar textarea { min-height: 110px; }
+.task-sidebar .side-panel-content button { font-size: .78rem; }
+.task-sidebar .form-row { flex-wrap: wrap; gap: .6rem; }
+.task-sidebar .form-row > label { flex: 1 1 130px; }
+.task-sidebar .checklist-item input[type=text],.task-sidebar .checklist-item input:not([type]) { flex: 1; min-width: 0; }
+.task-sidebar .checklist-item button { flex-shrink: 0; padding: .4rem; }
+.task-sidebar details { border-bottom: 1px solid var(--line); padding: .6rem 0; margin: .5rem 0; }
+.task-sidebar summary { font-size: .82rem; color: var(--text); padding: .35rem 0; }
+.task-sidebar details[open] > summary { margin-bottom: .7rem; }
+.task-sidebar .task-extra-fields { border-top: 1px solid var(--line); margin: 1rem 0; }
+.task-sidebar .side-panel-content > section { border-top: 1px solid var(--line); padding-top: 1.25rem; margin-top: 1.25rem; }
+.task-sidebar .task-linked-context > a { display: block; margin: .6rem 0; overflow-wrap: anywhere; font-size: .8rem; }
+.task-sidebar .side-panel-content > .danger { margin-top: 1rem; background: transparent; }
 @media (max-width: 800px), (max-width:1000px) and (pointer:coarse) {
-  .task-detail-sidebar { position: fixed; inset: auto 0 auto; top: var(--app-viewport-top, 0px); z-index: 130; width: 100%; height: var(--app-viewport-height, 100dvh); max-height: var(--app-viewport-height, 100dvh); display: flex; flex-direction: column; overflow: hidden; border-left: 0; box-shadow: var(--shadow); }
-  .task-detail-header { position: static; flex-shrink: 0; padding: max(.75rem, env(safe-area-inset-top)) max(.75rem, env(safe-area-inset-right)) .75rem max(.75rem, env(safe-area-inset-left)); }
-  .task-detail-header button { min-width: 44px; min-height: 44px; }
-  .task-detail-content { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 1rem max(.75rem, env(safe-area-inset-right)) max(1.5rem, env(safe-area-inset-bottom)) max(.75rem, env(safe-area-inset-left)); scroll-padding-block: 1rem; }
-  .task-detail-content input,.task-detail-content textarea,.task-detail-content select { font-size: 16px; }
-  .task-detail-content button,.task-detail-content summary,.task-detail-content input:not([type=checkbox]),.task-detail-content select { min-height: 44px; }
-  .task-detail-content .checklist-item { flex-wrap: wrap; }
-  .task-detail-content .checklist-item input[type=checkbox] { width: 24px; height: 24px; flex-basis: 24px; margin: 10px; }
+  .task-sidebar input,.task-sidebar textarea,.task-sidebar select { font-size: 16px; }
+  .task-sidebar .side-panel-content button,.task-sidebar summary,.task-sidebar input:not([type=checkbox]),.task-sidebar select { min-height: 44px; }
+  .task-sidebar .checklist-item { flex-wrap: wrap; }
+  .task-sidebar .checklist-item input[type=checkbox] { width: 24px; height: 24px; flex-basis: 24px; margin: 10px; }
   .board-workspace { min-height: 0; overflow: hidden; }
   .board-workspace > .board-panel { min-height: 0; overflow: hidden; }
   .board-workspace .page-header { padding: .65rem .75rem; gap: .5rem; flex-shrink: 0; }
