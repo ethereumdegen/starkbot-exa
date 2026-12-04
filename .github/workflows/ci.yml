@@ -20,6 +20,20 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 jobs:
+  # Full-history secret scan (gitleaks, pinned release) on every push and PR.
+  # Allowlist: .gitleaks.toml (one test-only fixture commit).
+  secrets:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Scan every commit for secrets
+        env:
+          GITLEAKS_VERSION: 8.30.1
+        run: |
+          curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" | tar -xz gitleaks
+          ./gitleaks git --no-banner --redact --config .gitleaks.toml .
   offline:
     runs-on: ubuntu-latest
     services:
@@ -98,7 +112,7 @@ jobs:
           if-no-files-found: error
   deploy:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: offline
+    needs: [offline, secrets]
     runs-on: ubuntu-latest
     # DIGITALOCEAN_ACCESS_TOKEN is an environment secret of `production`, whose
     # deployment branch policy allows only `main`: workflows on other branches,

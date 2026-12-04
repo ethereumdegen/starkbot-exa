@@ -1,0 +1,10 @@
+[extend]
+useDefault = true
+
+# The only accepted finding: the test-only RSA fixture added to
+# backend/src/identity.rs in d0ded01 (TEST_ONLY_RSA_PRIVATE_KEY, used for
+# deterministic signature-verifier tests, never deployed). Allowlisted by that
+# commit alone, so any other private key anywhere still fails the scan.
+[allowlist]
+description = "test-only RSA verifier fixture"
+commits = ["d0ded018fb4267263051d6c8626c3f6ad076243d"]
