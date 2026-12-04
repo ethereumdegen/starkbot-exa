@@ -204,6 +204,19 @@ impl BotAgent {
                     .api
                     .request("GET", &format!("/runs/{run_id}/approvals"), None)
                     .await?;
+                // Parked for operator reconciliation, not for an approval: nothing the
+                // harness can grant will unblock it, so stop instead of idling to timeout.
+                if !approvals.iter().any(|a| a.status == "pending") {
+                    record.notes.push(format!(
+                        "run {run_id} parked without a pending approval: {}; cancelled",
+                        run.error.as_deref().unwrap_or("no reason given")
+                    ));
+                    let _: Run = self
+                        .api
+                        .request("POST", &format!("/runs/{run_id}/cancel"), None)
+                        .await?;
+                    cancelled_at = Some(Instant::now());
+                }
                 for approval in approvals.iter().filter(|a| a.status == "pending") {
                     if approval.tool_call.name == "propose_plan" {
                         record.approvals.push(json!({

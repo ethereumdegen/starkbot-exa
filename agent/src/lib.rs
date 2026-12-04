@@ -695,6 +695,10 @@ fn tool_requires_input(result: &ToolResult) -> bool {
             | "cancelled_before_dispatch"
             | "cancelled_not_dispatched",
         ) => false,
+        // A definite upstream refusal (plan limit, revoked credential, conflict)
+        // with no remote job started nothing: the model must relay it to the user
+        // instead of parking the run for reconciliation that has nothing to inspect.
+        Some("blocked_dependency") => result.remote_job_id.is_some(),
         Some(_) => true,
     }
 }
@@ -1494,6 +1498,25 @@ mod tests {
             disposition: Some("remote_not_started".into()),
         };
         assert!(!tool_requires_input(&no_start));
+    }
+
+    #[test]
+    fn definite_upstream_refusal_reaches_the_model_but_a_blocked_remote_job_still_parks() {
+        // Buildr's free-plan workspace limit: HTTP 403, nothing was created.
+        let refused = ToolResult {
+            content: json!({"error":"Buildr HTTP 403 (Some(\"workspace_limit\")): workspace limit reached"}),
+            is_error: true,
+            remote_job_id: None,
+            disposition: Some("blocked_dependency".into()),
+        };
+        assert!(!tool_requires_input(&refused));
+        assert!(!has_unresolved_process(&[result_message("c", &refused)]));
+        let blocked_job = ToolResult {
+            remote_job_id: Some("job_1".into()),
+            ..refused
+        };
+        assert!(tool_requires_input(&blocked_job));
+        assert!(has_unresolved_process(&[result_message("c", &blocked_job)]));
     }
 
     #[test]
