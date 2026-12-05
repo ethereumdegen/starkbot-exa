@@ -353,6 +353,17 @@ pub struct Checkout {
     /// Session holding the checkout's working-tree lease (mutating tools need it).
     #[serde(default)]
     pub lease_session_id: Option<Uuid>,
+    /// Another session's lease as the viewing session sees it: whether that holder is
+    /// active (blocks) or idle (reclaimable or adoptable). Absent when free or own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease: Option<LeaseHolder>,
+}
+/// The session holding a checkout's lease and its state: `active` (a run queued,
+/// running or awaiting input, or unresolved remote effects) or `idle`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, utoipa::ToSchema)]
+pub struct LeaseHolder {
+    pub session_id: Uuid,
+    pub holder: String,
 }
 impl Checkout {
     /// `owner/name` of its remote, or `dir` for the unpublished `app` checkout.

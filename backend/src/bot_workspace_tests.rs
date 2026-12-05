@@ -172,7 +172,8 @@ async fn bot_sessions_share_one_workspace_with_working_tree_leases_and_per_sessi
     assert_eq!(attached.content["attached"],true);
     assert_eq!(attached.content["checkouts"],json!([
         {"repo":null,"dir":"app","branch":null,"default_branch":null,"lease_session_id":null},
-        {"repo":"ethereumdegen/reclipr","dir":"reclipr","branch":null,"default_branch":"main","lease_session_id":a}]));
+        {"repo":"ethereumdegen/reclipr","dir":"reclipr","branch":null,"default_branch":"main","lease_session_id":a,
+         "lease":{"session_id":a,"holder":"idle"}}]));
     assert_eq!(fake.requests_to("POST","/api/v1/workspaces").len(),1,"attaching provisions nothing");
     assert_eq!(binding(&f,b).await,Some(workspace));
     // B reads A's checkout as it is, uncommitted work included, without taking the lease.

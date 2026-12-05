@@ -280,3 +280,48 @@ async fn an_idle_sessions_app_lease_keeps_its_rules() {
     assert_eq!(approvals,0);
     drop(fake);f.cleanup().await;
 }
+
+#[tokio::test]
+#[ignore="requires isolated PostgreSQL TEST_DATABASE_URL with CREATEDB/CREATEROLE"]
+async fn checkout_listings_show_whether_another_sessions_lease_holder_is_idle_or_active() {
+    let mut f=Fixture::new().await;let fake=FakeBuildr::start().await;
+    let (holder,newcomer)=(f.session().await,f.session().await);
+    let session=granted_session(&mut f,&fake).await;
+    let(own,own_run)=runtime(&f,session).await;
+    let cloned=result(act(&own,&call("clone","repo_clone",json!({"repo":"ethereumdegen/reclipr"}))).await);
+    assert!(!cloned.is_error,"{:?}",cloned.content);
+    let reclipr=|listing:&Value| listing["checkouts"].as_array().unwrap().iter().find(|c| c["dir"]=="reclipr").cloned().unwrap();
+    // An idle holder: its last run finished.
+    sqlx::query("UPDATE workspace_checkouts SET lease_session_id=$2 WHERE workspace_id=$1 AND dir='reclipr'")
+        .bind(fake.workspace).bind(holder).execute(&f.pool).await.unwrap();
+    let holder_run=Uuid::new_v4();f.running_run(holder,holder_run,1).await;
+    sqlx::query("UPDATE runs SET status='succeeded' WHERE id=$1").bind(holder_run).execute(&f.pool).await.unwrap();
+    let listed=result(act(&own,&call("list1","repo_list",json!({}))).await);
+    assert_eq!(reclipr(&listed.content)["lease"],json!({"session_id":holder,"holder":"idle"}));
+    assert_eq!(reclipr(&listed.content)["lease_session_id"],json!(holder),"existing fields are kept");
+    let message=listed.content["message"].as_str().unwrap();
+    assert!(message.contains("idle sessions (ethereumdegen/reclipr) do not block")&&!message.contains("active sessions"),"{message}");
+    // While the holder's run is running it is active.
+    sqlx::query("UPDATE runs SET status='running' WHERE id=$1").bind(holder_run).execute(&f.pool).await.unwrap();
+    let listed=result(act(&own,&call("list2","repo_list",json!({}))).await);
+    assert_eq!(reclipr(&listed.content)["lease"],json!({"session_id":holder,"holder":"active"}));
+    assert!(listed.content["message"].as_str().unwrap().contains("Only active holders block"));
+    // The current session's own lease, and free leases, carry no holder state or message.
+    sqlx::query("UPDATE workspace_checkouts SET lease_session_id=$2 WHERE workspace_id=$1 AND dir='reclipr'")
+        .bind(fake.workspace).bind(session).execute(&f.pool).await.unwrap();
+    let listed=result(act(&own,&call("list3","repo_list",json!({}))).await);
+    assert_eq!(reclipr(&listed.content)["lease_session_id"],json!(session));
+    assert!(listed.content["checkouts"].as_array().unwrap().iter().all(|c| c.get("lease").is_none()),"{:?}",listed.content);
+    assert!(listed.content.get("message").is_none());
+    // Another session attaching once every run finished sees the idle holder in the
+    // workspace_create result.
+    sqlx::query("UPDATE workspace_checkouts SET lease_session_id=$2 WHERE workspace_id=$1 AND dir='reclipr'")
+        .bind(fake.workspace).bind(holder).execute(&f.pool).await.unwrap();
+    sqlx::query("UPDATE runs SET status='succeeded' WHERE id=$1 OR id=$2").bind(holder_run).bind(own_run).execute(&f.pool).await.unwrap();
+    let(attacher,_)=runtime(&f,newcomer).await;
+    let attached=result(act(&attacher,&call("attach","workspace_create",json!({}))).await);
+    assert!(!attached.is_error,"{:?}",attached.content);
+    assert_eq!(reclipr(&attached.content)["lease"],json!({"session_id":holder,"holder":"idle"}));
+    assert!(attached.content["message"].as_str().unwrap().contains("asks the user's approval to take them over"));
+    drop(fake);f.cleanup().await;
+}

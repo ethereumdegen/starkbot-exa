@@ -298,7 +298,7 @@ impl RemoteEvents for Events {
 }
 /// The bot workspace's own unpublished `app` checkout (no remote).
 fn app() -> starkbot_core::Checkout {
-    starkbot_core::Checkout { repo: None, dir: "app".into(), branch: None, default_branch: None, lease_session_id: None }
+    starkbot_core::Checkout { repo: None, dir: "app".into(), branch: None, default_branch: None, lease_session_id: None, lease: None }
 }
 /// A session attached to its bot's workspace `id`, holding only the `app` checkout.
 fn context(id: Uuid) -> ToolContext {

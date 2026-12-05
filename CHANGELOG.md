@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Checkout listings say whether a lease holder is idle
+
+- `workspace_create` (attach), `repo_list` and `GET /sessions/{id}/checkouts` add `lease: {session_id, holder: "active"|"idle"}` for each checkout another session holds (idle: no queued, running or awaiting-input run and no unresolved remote effects). Existing fields are unchanged; free and own leases carry no `lease`. The attach and `repo_list` results add one line when relevant: idle holders never block (a clean tree is reclaimed on use; uncommitted changes are taken over by making the mutating call, which asks the user's approval, then reviewed and committed or discarded), only active holders do. In two live evals the agent had stopped, waiting for idle holders "to finish" or asking the user to release them.
+- The run prompt says the same and no longer suggests waiting for idle sessions. PR review guidance now also checks that new or changed doc comments, names and messages match what the code does.
+
 ### Idle session leases no longer block the workspace
 
 - A session is idle when it has no queued, running or awaiting-input run and no unresolved remote effects. Shell (`bash`/`build`/`test`/`serve`) that meets an idle session's lease on a clean git checkout releases it (fenced compare-and-set, idleness re-checked under the lock, `checkout_lease_reclaimed {repo, dir, previous}`) and runs; the holder's commits stay on its branch. Previously a finished session blocked shell for every other session until an explicit release-workspace.

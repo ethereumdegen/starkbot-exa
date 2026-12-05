@@ -1055,7 +1055,7 @@ pub async fn release_workspace(
             .bind(workspace).bind(id).fetch_all(&mut *tx).await?
             .iter()
             .map(|row| Ok(Checkout { repo: row.try_get("repo")?, dir: row.try_get("dir")?, branch: None,
-                default_branch: row.try_get("default_branch")?, lease_session_id: Some(id) }))
+                default_branch: row.try_get("default_branch")?, lease_session_id: Some(id), lease: None }))
             .collect::<Result<Vec<_>, sqlx::Error>>()?;
         (workspace, leased, binding.try_get::<chrono::DateTime<chrono::Utc>, _>("checked_at")?)
     };

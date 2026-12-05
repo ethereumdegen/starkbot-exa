@@ -466,6 +466,28 @@ pub fn targeted_checkout<'a>(call: &ToolCall, context: &'a ToolContext) -> Optio
     let requested = call.arguments.get("repo").and_then(Value::as_str);
     resolve_checkout(requested, context).ok()
 }
+/// One line about other sessions' leases in a checkout listing, only when relevant:
+/// idle holders never block (clean trees are reclaimed on use, uncommitted changes can
+/// be taken over with the user's approval); only active holders block.
+fn lease_guidance(checkouts: &[Checkout]) -> Option<String> {
+    let held = |state: &str| {
+        checkouts
+            .iter()
+            .filter(|c| c.lease.as_ref().is_some_and(|lease| lease.holder == state))
+            .map(Checkout::label)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let (idle, active) = (held("idle"), held("active"));
+    let mut lines = Vec::new();
+    if !idle.is_empty() {
+        lines.push(format!("Checkouts held by idle sessions ({idle}) do not block you: a clean tree's lease is reclaimed automatically on use; for uncommitted changes there, make the mutating call (write, edit or git commit), which asks the user's approval to take them over, then review them and commit them, or discard them if they are unrelated to your task."));
+    }
+    if !active.is_empty() {
+        lines.push(format!("Only active holders block: checkouts held by active sessions ({active}) refuse mutation there, and shell anywhere, until those sessions finish."));
+    }
+    (!lines.is_empty()).then(|| lines.join(" "))
+}
 /// The workspace this run uses. When none is bound the error says what to do: attaching
 /// to the bot's existing workspace needs no approval; provisioning a new one does.
 pub(crate) fn bound_workspace(context: &ToolContext) -> Result<Uuid> {
@@ -1242,10 +1264,13 @@ impl ToolExecutor {
             return self.finish(call, context.workspace_id, ToolResult::success(result), sink).await;
         }
         if call.name == "repo_list" {
-            let result = json!({
+            let mut result = json!({
                 "workspace_id":context.workspace_id,"session_id":context.session_id,
                 "checkouts":context.checkouts,
             });
+            if let Some(guidance) = lease_guidance(&context.checkouts) {
+                result["message"] = guidance.into();
+            }
             return self.finish(call, context.workspace_id, ToolResult::success(result), sink).await;
         }
         if call.name == "buildr_limits" {
@@ -1417,6 +1442,7 @@ impl ToolExecutor {
                     branch: None,
                     default_branch: None,
                     lease_session_id: None,
+                    lease: None,
                 };
                 let recorded = async {
                     let inspected = self.client.checkout_binding(id, &checkout, None).await?;
@@ -1816,7 +1842,7 @@ impl ToolExecutor {
         let result = json!({
             "attached":true,"workspace_id":id,"status":workspace["status"],
             "workspace":bounded_value(workspace),"checkouts":checkouts,
-            "message":format!("Attached to this bot's persistent workspace; no new compute was provisioned. Its checkouts are shared with the bot's other sessions: read them freely (pass repo); mutating a checkout takes its working-tree lease, refused while another session has uncommitted changes there. The app checkout is the workspace's own directory (no remote until publish_repository). {next}; repo_clone only repositories not listed here.")
+            "message":format!("Attached to this bot's persistent workspace; no new compute was provisioned. Its checkouts are shared with the bot's other sessions: read them freely (pass repo); mutating a checkout takes its working-tree lease (lease.holder shows whether another session holding one is active or idle). The app checkout is the workspace's own directory (no remote until publish_repository). {next}; repo_clone only repositories not listed here.{}", lease_guidance(&checkouts).map(|guidance| format!(" {guidance}")).unwrap_or_default())
         });
         self.finish(call, Some(id), ToolResult::success(result), sink).await
     }

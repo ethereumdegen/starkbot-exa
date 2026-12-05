@@ -640,7 +640,8 @@ pub async fn workspace_checkouts(
     workspace_id: Option<Uuid>,
 ) -> Result<Vec<starkbot_core::Checkout>> {
     let Some(workspace_id) = workspace_id else { return Ok(Vec::new()) };
-    sqlx::query("SELECT w.repo,w.dir,b.branch,w.default_branch,w.lease_session_id FROM workspace_checkouts w LEFT JOIN checkout_branches b ON b.workspace_id=w.workspace_id AND b.dir=w.dir AND b.session_id=$1 WHERE w.workspace_id=$2 ORDER BY w.created_at,w.dir")
+    // Another session's lease carries that holder's state, judged like `session_idle`.
+    sqlx::query("SELECT w.repo,w.dir,b.branch,w.default_branch,w.lease_session_id,CASE WHEN w.lease_session_id IS NULL OR w.lease_session_id=$1 THEN NULL WHEN EXISTS(SELECT 1 FROM runs r WHERE r.session_id=w.lease_session_id AND r.status IN ('queued','running','awaiting_input')) OR starkbot_session_unresolved(w.lease_session_id,NULL,NULL) THEN 'active' ELSE 'idle' END AS holder FROM workspace_checkouts w LEFT JOIN checkout_branches b ON b.workspace_id=w.workspace_id AND b.dir=w.dir AND b.session_id=$1 WHERE w.workspace_id=$2 ORDER BY w.created_at,w.dir")
         .bind(session_id).bind(workspace_id).fetch_all(&mut **tx).await?
         .iter()
         .map(|row| Ok(starkbot_core::Checkout {
@@ -649,6 +650,10 @@ pub async fn workspace_checkouts(
             branch: row.try_get("branch")?,
             default_branch: row.try_get("default_branch")?,
             lease_session_id: row.try_get("lease_session_id")?,
+            lease: match (row.try_get::<Option<Uuid>, _>("lease_session_id")?, row.try_get::<Option<String>, _>("holder")?) {
+                (Some(session_id), Some(holder)) => Some(starkbot_core::LeaseHolder { session_id, holder }),
+                _ => None,
+            },
         }))
         .collect()
 }

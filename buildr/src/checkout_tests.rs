@@ -81,6 +81,7 @@ fn checkout(repo: &str, dir: &str, branch: Option<String>) -> Checkout {
         branch,
         default_branch: Some("main".into()),
         lease_session_id: None,
+        lease: None,
     }
 }
 fn leased(checkout: Checkout, holder: Uuid) -> Checkout {

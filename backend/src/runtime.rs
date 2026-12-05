@@ -1088,7 +1088,7 @@ impl RemoteEvents for ToolSink<'_> {
         }
         // Verify the real published checkout (Buildr's record, actual origin and the
         // owned branch), not a client-created identity or URL.
-        let published = Checkout { repo: Some(repo.to_owned()), dir: dir.to_owned(), branch: None, default_branch: None, lease_session_id: None };
+        let published = Checkout { repo: Some(repo.to_owned()), dir: dir.to_owned(), branch: None, default_branch: None, lease_session_id: None, lease: None };
         self.runtime.state.buildr.as_ref().ok_or_else(|| anyhow::anyhow!("Buildr missing"))?
             .checkout_binding(workspace_id, &published, Some(&branch)).await?;
         let mut tx = self.runtime.fence.transaction().await?;
