@@ -1,13 +1,14 @@
 //! JSON eval-suite schema for bot agents. Every field is validated before any
 //! live call so a typo fails fast instead of silently weakening a suite.
+use crate::http::check_origin;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use starkbot_core::{Policy, SessionMode};
 use std::{
     collections::{BTreeMap, HashSet},
     path::Path,
 };
-use uuid::Uuid;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -15,23 +16,42 @@ pub struct SuiteConfig {
     pub name: String,
     #[serde(default)]
     pub description: Option<String>,
+    #[serde(default)]
     pub target: Target,
     #[serde(default)]
     pub defaults: Defaults,
     #[serde(default)]
     pub jev: JevConfig,
     pub cases: Vec<CaseConfig>,
+    /// `{{env.NAME}}` placeholders found in `cases` and `jev`, and whether each
+    /// was set when the suite loaded (unset ones stay as literal placeholders).
+    #[serde(skip)]
+    pub env: BTreeMap<String, bool>,
 }
 
+/// Fallback target. `--url`/`--bot` and `STARKBOT_URL`/`STARKBOT_BOT_ID` take
+/// precedence, so shipped suites leave both out and run against any instance.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Target {
-    /// Deployment origin, e.g. `https://starkbot-exa-eqas8.ondigitalocean.app`.
-    pub url: String,
-    /// Bot whose Agent Chat is evaluated; the API key needs a control (or admin) scope.
-    pub bot_id: Uuid,
+    /// Instance origin, e.g. `https://starkbot.example.com`.
+    #[serde(default)]
+    pub url: Option<String>,
+    /// Bot whose Agent Chat is evaluated: its UUID or its exact name.
+    #[serde(default)]
+    pub bot: Option<String>,
+    /// Env var holding the API key; it needs a control (or admin) scope.
     #[serde(default = "default_api_key_env")]
     pub api_key_env: String,
+}
+impl Default for Target {
+    fn default() -> Self {
+        Self {
+            url: None,
+            bot: None,
+            api_key_env: default_api_key_env(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
@@ -200,7 +220,8 @@ impl Default for Expect {
 /// command aborts the run instead of grading against missing truth. With
 /// `after_attempt` it runs after each attempt, right before Jev grades it, so it
 /// can fetch what the agent produced (a pull request, a posted review); then a
-/// failure or empty output fails that attempt's grading.
+/// failure or empty output fails that attempt's grading, and `{{setup.KEY}}`
+/// placeholders in its text and argv are filled from that attempt's setup.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Reference {
@@ -211,35 +232,83 @@ pub struct Reference {
     #[serde(default)]
     pub after_attempt: bool,
 }
+impl Reference {
+    /// This reference with `{{setup.KEY}}` filled from an attempt's setup stdout.
+    pub fn fill_setup(&self, setup_stdout: &str) -> Result<Self> {
+        Ok(Self {
+            text: self
+                .text
+                .as_deref()
+                .map(|text| fill_setup(text, setup_stdout))
+                .transpose()?,
+            command: self
+                .command
+                .iter()
+                .map(|arg| fill_setup(arg, setup_stdout))
+                .collect::<Result<_>>()?,
+            after_attempt: self.after_attempt,
+        })
+    }
+}
 
 /// Command run before each attempt, e.g. a fixture reset (argv, no shell, from
 /// the current directory; its time counts against the case timeout). A non-zero
 /// exit fails the attempt before a session is created. Stdout reaches Jev as
 /// `facts.setup`, and its `KEY=VALUE` lines fill `{{setup.KEY}}` placeholders in
-/// the prompt and follow-ups.
+/// the prompt, follow-ups and `after_attempt` reference.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Setup {
     pub command: Vec<String>,
 }
 
-const SETUP_PLACEHOLDER: &str = "{{setup.";
+/// A `{{<kind>.KEY}}` placeholder family.
+struct Placeholder {
+    prefix: &'static str,
+    valid: fn(&str) -> bool,
+    rule: &'static str,
+}
+const SETUP: Placeholder = Placeholder {
+    prefix: "{{setup.",
+    valid: |key| slug(key, b"_"),
+    rule: "a key of a-z, 0-9 or _",
+};
+const ENV: Placeholder = Placeholder {
+    prefix: "{{env.",
+    valid: |name| {
+        !name.is_empty()
+            && name.len() <= 64
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+    },
+    rule: "a name of A-Z, 0-9 or _",
+};
 
-/// Replace every `{{setup.KEY}}` in `message` with `value(KEY)`.
-fn substitute(message: &str, mut value: impl FnMut(&str) -> Result<String>) -> Result<String> {
+/// Replace every placeholder of `kind` in `message` with `value(KEY)`; `None`
+/// keeps the placeholder as written.
+fn substitute(
+    message: &str,
+    kind: &Placeholder,
+    mut value: impl FnMut(&str) -> Result<Option<String>>,
+) -> Result<String> {
+    let prefix = kind.prefix;
     let mut out = String::with_capacity(message.len());
     let mut rest = message;
-    while let Some(start) = rest.find(SETUP_PLACEHOLDER) {
+    while let Some(start) = rest.find(prefix) {
         out.push_str(&rest[..start]);
-        let after = &rest[start + SETUP_PLACEHOLDER.len()..];
+        let after = &rest[start + prefix.len()..];
         let end = after
             .find("}}")
-            .context("unclosed {{setup.…}} placeholder")?;
+            .with_context(|| format!("unclosed {prefix}…}}}} placeholder"))?;
         let key = &after[..end];
-        if !slug(key, b"_") {
-            bail!("placeholder {{{{setup.{key}}}}} needs a key of a-z, 0-9 or _");
+        if !(kind.valid)(key) {
+            bail!("placeholder {prefix}{key}}}}} needs {}", kind.rule);
         }
-        out.push_str(&value(key)?);
+        match value(key)? {
+            Some(value) => out.push_str(&value),
+            None => out.push_str(&rest[start..start + prefix.len() + end + 2]),
+        }
         rest = &after[end + 2..];
     }
     out.push_str(rest);
@@ -248,15 +317,46 @@ fn substitute(message: &str, mut value: impl FnMut(&str) -> Result<String>) -> R
 
 /// Fill `{{setup.KEY}}` placeholders from the `KEY=VALUE` lines of a case's setup stdout.
 pub fn fill_setup(message: &str, setup_stdout: &str) -> Result<String> {
-    substitute(message, |key| {
+    substitute(message, &SETUP, |key| {
         setup_stdout
             .lines()
             .find_map(|line| line.trim().strip_prefix(key)?.strip_prefix('='))
-            .map(|value| value.trim().to_owned())
+            .map(|value| Some(value.trim().to_owned()))
             .with_context(|| {
                 format!("setup printed no `{key}=` line for {{{{setup.{key}}}}}")
             })
     })
+}
+
+/// Fill `{{env.NAME}}` in every string under `value` from `lookup`. Unset or
+/// blank variables keep their placeholder; `seen` records each name and
+/// whether it was set.
+fn fill_env(
+    value: &mut Value,
+    lookup: &impl Fn(&str) -> Option<String>,
+    seen: &mut BTreeMap<String, bool>,
+) -> Result<()> {
+    match value {
+        Value::String(text) if text.contains(ENV.prefix) => {
+            *text = substitute(text, &ENV, |name| {
+                let value = lookup(name).filter(|value| !value.trim().is_empty());
+                seen.insert(name.to_owned(), value.is_some());
+                Ok(value)
+            })?;
+        }
+        Value::Array(items) => {
+            for item in items {
+                fill_env(item, lookup, seen)?;
+            }
+        }
+        Value::Object(fields) => {
+            for field in fields.values_mut() {
+                fill_env(field, lookup, seen)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -450,23 +550,63 @@ fn validate_provider(provider: &Option<String>, at: &str) -> Result<()> {
 }
 
 impl SuiteConfig {
+    /// Load and validate a suite, filling `{{env.NAME}}` from the environment.
     pub fn load(path: &Path) -> Result<Self> {
+        Self::load_with(path, |name| std::env::var(name).ok())
+    }
+
+    pub fn load_with(path: &Path, lookup: impl Fn(&str) -> Option<String>) -> Result<Self> {
         let bytes =
             std::fs::read(path).with_context(|| format!("read eval suite {}", path.display()))?;
-        let config: Self = serde_json::from_slice(&bytes)
+        let mut document: Value = serde_json::from_slice(&bytes)
             .with_context(|| format!("parse eval suite {}", path.display()))?;
+        let mut env = BTreeMap::new();
+        if let Value::Object(fields) = &mut document {
+            for key in ["cases", "jev"] {
+                if let Some(value) = fields.get_mut(key) {
+                    fill_env(value, &lookup, &mut env)
+                        .with_context(|| format!("eval suite {}: {key}", path.display()))?;
+                }
+            }
+        }
+        let mut config: Self = serde_json::from_value(document)
+            .with_context(|| format!("parse eval suite {}", path.display()))?;
+        config.env = env;
         config.validate()?;
         Ok(config)
+    }
+
+    /// Fail when a `{{env.NAME}}` placeholder had no value at load time.
+    pub fn require_env(&self) -> Result<()> {
+        let missing: Vec<&str> = self
+            .env
+            .iter()
+            .filter(|(_, set)| !**set)
+            .map(|(name, _)| name.as_str())
+            .collect();
+        if !missing.is_empty() {
+            bail!(
+                "this suite needs {} in the environment (see its description)",
+                missing.join(", ")
+            );
+        }
+        Ok(())
     }
 
     pub fn validate(&self) -> Result<()> {
         if self.name.trim().is_empty() {
             bail!("suite name is required");
         }
-        let url = reqwest::Url::parse(&self.target.url).context("target.url must be a URL")?;
-        let loopback = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
-        if !(url.scheme() == "https" || (url.scheme() == "http" && loopback)) || url.path() != "/" {
-            bail!("target.url must be an HTTPS origin (HTTP only for loopback) without a path");
+        if let Some(url) = &self.target.url {
+            check_origin(url).context("target.url")?;
+        }
+        if self
+            .target
+            .bot
+            .as_deref()
+            .is_some_and(|bot| bot.trim().is_empty())
+        {
+            bail!("target.bot must be a bot UUID or name when set");
         }
         if self.target.api_key_env.trim().is_empty() || self.jev.api_key_env.trim().is_empty() {
             bail!("api_key_env names must not be empty");
@@ -527,6 +667,16 @@ impl SuiteConfig {
                 if reference.after_attempt && reference.command.is_empty() {
                     bail!("{at}: reference.after_attempt needs a command");
                 }
+                // Only an after-attempt reference runs once the attempt's setup output exists.
+                for part in reference.text.iter().chain(&reference.command) {
+                    substitute(part, &SETUP, |key| match case.setup {
+                        Some(_) if reference.after_attempt => Ok(Some(String::new())),
+                        _ => bail!(
+                            "{{{{setup.{key}}}}} in a reference needs `after_attempt` and a case `setup` command"
+                        ),
+                    })
+                    .with_context(|| format!("{at}: reference"))?;
+                }
             }
             if let Some(setup) = &case.setup
                 && setup.command.first().is_none_or(|c| c.trim().is_empty())
@@ -534,8 +684,8 @@ impl SuiteConfig {
                 bail!("{at}: setup needs a command argv");
             }
             for message in std::iter::once(&case.prompt).chain(&case.follow_ups) {
-                substitute(message, |key| match case.setup {
-                    Some(_) => Ok(String::new()),
+                substitute(message, &SETUP, |key| match case.setup {
+                    Some(_) => Ok(Some(String::new())),
                     None => bail!("{{{{setup.{key}}}}} needs a case `setup` command"),
                 })
                 .with_context(|| format!("{at}: prompt or follow-up"))?;
@@ -595,7 +745,7 @@ mod tests {
     fn base() -> serde_json::Value {
         json!({
             "name": "t",
-            "target": {"url": "https://example.test", "bot_id": Uuid::nil()},
+            "target": {"url": "https://example.test", "bot": "Primary"},
             "jev": {"questions": [{"type":"noul","id":"grounded","instructions":"Is it grounded?","min":0.6}]},
             "cases": [{"id":"hello","prompt":"Say hello"}]
         })
@@ -718,22 +868,90 @@ mod tests {
         typo["cases"][0]["setup"] = json!({"cmd": ["true"]});
         assert!(parse(typo).is_err(), "unknown setup field");
 
-        let mut late_text_only = value;
+        let mut late_text_only = value.clone();
         late_text_only["cases"][0]["reference"] = json!({"text": "x", "after_attempt": true});
         assert!(parse(late_text_only).is_err(), "after_attempt without a command");
+
+        let mut late = value.clone();
+        late["cases"][0]["reference"] = json!({"text": "PRs on {{setup.app_repo}}:", "command": ["sh", "bot-prs.sh", "{{setup.app_repo}}"], "after_attempt": true});
+        let reference = parse(late.clone()).unwrap().resolve()[0].reference.clone().unwrap();
+        let filled = reference.fill_setup("app_repo=acme/starkbot-eval-app\n").unwrap();
+        assert_eq!(filled.text.as_deref(), Some("PRs on acme/starkbot-eval-app:"));
+        assert_eq!(filled.command, ["sh", "bot-prs.sh", "acme/starkbot-eval-app"]);
+        assert!(reference.fill_setup("lib_repo=x").is_err(), "missing setup key");
+
+        let mut early = late;
+        early["cases"][0]["reference"]["after_attempt"] = json!(false);
+        let error = format!("{:#}", parse(early).unwrap_err());
+        assert!(error.contains("needs `after_attempt`"), "a run-start reference has no setup output yet: {error}");
+    }
+
+    fn suite_file(value: &serde_json::Value) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!("starkbot-evals-{}.json", uuid::Uuid::new_v4()));
+        std::fs::write(&path, serde_json::to_vec(value).unwrap()).unwrap();
+        path
     }
 
     #[test]
-    fn shipped_suites_are_valid() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("suites");
+    fn env_placeholders_fill_from_the_environment_or_are_reported_missing() {
+        let mut value = base();
+        value.as_object_mut().unwrap().remove("target");
+        value["cases"][0] = json!({
+            "id": "latest",
+            "prompt": "clone {{env.EVAL_REPO}} and review PR {{setup.pr}}",
+            "setup": {"command": ["sh", "-c", "echo pr=1"]},
+            "reference": {"command": ["gh", "api", "repos/{{env.EVAL_REPO}}/commits/HEAD"]},
+            "judge": [{"type":"noul","id":"cloned","instructions":"{{env.EVAL_REPO}} was cloned; branch {{env.EVAL_BRANCH}}","min":0.5}]
+        });
+        let path = suite_file(&value);
+        let set = SuiteConfig::load_with(&path, |name| (name == "EVAL_REPO").then(|| "acme/app".into())).unwrap();
+        assert!(set.target.url.is_none() && set.target.bot.is_none(), "target is optional");
+        let case = &set.resolve()[0];
+        assert_eq!(case.prompt, "clone acme/app and review PR {{setup.pr}}");
+        assert_eq!(case.reference.as_ref().unwrap().command[2], "repos/acme/app/commits/HEAD");
+        let Question::Noul { instructions, .. } = &case.questions[1] else { panic!("noul") };
+        assert_eq!(instructions, "acme/app was cloned; branch {{env.EVAL_BRANCH}}", "unset stays literal");
+        assert_eq!(set.env, BTreeMap::from([("EVAL_BRANCH".into(), false), ("EVAL_REPO".into(), true)]));
+        let error = format!("{:#}", set.require_env().unwrap_err());
+        assert!(error.contains("EVAL_BRANCH") && !error.contains("EVAL_REPO"), "{error}");
+
+        let all = SuiteConfig::load_with(&path, |_| Some("v".into())).unwrap();
+        all.require_env().unwrap();
+        let blank = SuiteConfig::load_with(&path, |_| Some("  ".into())).unwrap();
+        assert!(blank.require_env().is_err(), "a blank variable is unset");
+
+        value["cases"][0]["prompt"] = json!("clone {{env.eval_repo}}");
+        let bad = suite_file(&value);
+        assert!(SuiteConfig::load_with(&bad, |_| None).is_err(), "env names are A-Z, 0-9, _");
+        for path in [path, bad] {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    /// Every shipped suite (examples included) validates without any target or
+    /// environment, i.e. exactly what `check` sees on a fresh checkout, and none
+    /// is pinned to a deployment, a bot or an owner.
+    #[test]
+    fn shipped_suites_are_valid_and_portable() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("suites");
         let mut seen = 0;
-        for entry in std::fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.extension().is_some_and(|ext| ext == "json") {
-                SuiteConfig::load(&path).unwrap_or_else(|e| panic!("{}: {e:#}", path.display()));
-                seen += 1;
+        for dir in [root.clone(), root.join("examples")] {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.extension().is_some_and(|ext| ext == "json") {
+                    let config = SuiteConfig::load_with(&path, |_| None)
+                        .unwrap_or_else(|e| panic!("{}: {e:#}", path.display()));
+                    assert!(
+                        config.target.url.is_none() && config.target.bot.is_none(),
+                        "{}: shipped suites must not pin a target",
+                        path.display()
+                    );
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    assert!(!text.contains("ethereumdegen"), "{}: hard-coded owner", path.display());
+                    seen += 1;
+                }
             }
         }
-        assert!(seen > 0);
+        assert!(seen >= 7);
     }
 }

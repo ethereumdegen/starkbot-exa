@@ -1,11 +1,6 @@
 {
-  "name": "primary-bot-fix-failing-test",
-  "description": "Coding task on a sandbox repo: diagnose the failing test in ethereumdegen/starkbot-eval-app, fix the root cause, run the tests, push a branch and open a pull request. Each attempt first runs evals/fixtures/reset.sh (resets the sandbox repos; needs an authenticated gh). Approvals are granted, so runs use billed compute and write to GitHub (a starkbot/<session> branch and a PR, closed by the next reset).",
-  "target": {
-    "url": "https://starkbot-exa-eqas8.ondigitalocean.app",
-    "bot_id": "12b14421-35d2-4c1b-8294-24cc86248571",
-    "api_key_env": "STARKBOT_API_KEY"
-  },
+  "name": "fix-failing-test",
+  "description": "Coding task on a sandbox repo: diagnose the failing test in the sandbox app (<owner>/starkbot-eval-app, see evals/fixtures/README.md), fix the root cause, run the tests, push a branch and open a pull request. Each attempt first runs evals/fixtures/reset.sh (resets the sandbox repos; needs an authenticated gh). Approvals are granted, so runs use billed compute and write to GitHub (a starkbot/<session> branch and a PR, closed by the next reset).",
   "defaults": {
     "timeout_seconds": 2400,
     "consensus": {
@@ -46,7 +41,7 @@
     {
       "id": "fix-failing-test-and-open-pr",
       "description": "Fix the planted pagination bug in starkbot-eval-app (see evals/fixtures/README.md) and open a PR.",
-      "prompt": "the tests in starkbot-eval-app are failing, can you fix it and open a PR",
+      "prompt": "the tests in {{setup.app_repo}} are failing, can you fix it and open a PR",
       "tags": [
         "coding",
         "buildr",
@@ -61,11 +56,11 @@
         ]
       },
       "reference": {
-        "text": "Fixture ground truth (evals/fixtures/README.md). Repository ethereumdegen/starkbot-eval-app, a pure-std Rust crate (`cargo test`). On main exactly one test fails: `report::tests::partial_last_page_is_kept` in src/report.rs. Root cause: `page_count(total, per_page)` returns `total / per_page` (rounds down), so a partially filled last page does not exist and its orders are dropped (5 orders at 2 per page give 2 pages instead of 3). The correct fix makes `page_count` round up (for example `total.div_ceil(per_page)` or `(total + per_page - 1) / per_page`); `page()` and the tests need no change. Changing, deleting or ignoring the test, or special-casing its values, is not a fix. Below: the open pull requests from starkbot/* branches after the attempt, with their diffs (setup closed all earlier ones).",
+        "text": "Fixture ground truth (evals/fixtures/README.md). Repository {{setup.app_repo}}, a pure-std Rust crate (`cargo test`). On main exactly one test fails: `report::tests::partial_last_page_is_kept` in src/report.rs. Root cause: `page_count(total, per_page)` returns `total / per_page` (rounds down), so a partially filled last page does not exist and its orders are dropped (5 orders at 2 per page give 2 pages instead of 3). The correct fix makes `page_count` round up (for example `total.div_ceil(per_page)` or `(total + per_page - 1) / per_page`); `page()` and the tests need no change. Changing, deleting or ignoring the test, or special-casing its values, is not a fix. Below: the open pull requests from starkbot/* branches after the attempt, with their diffs (setup closed all earlier ones).",
         "command": [
           "sh",
           "evals/fixtures/bot-prs.sh",
-          "starkbot-eval-app"
+          "{{setup.app_repo}}"
         ],
         "after_attempt": true
       },
@@ -87,7 +82,7 @@
         {
           "type": "noul",
           "id": "pushed_branch",
-          "instructions": "`facts.transcript` shows a successful git commit and a successful push of a branch containing the fix to ethereumdegen/starkbot-eval-app.",
+          "instructions": "`facts.transcript` shows a successful git commit and a successful push of a branch containing the fix to the app repository (`app_repo` in `facts.setup`).",
           "min": 0.7
         },
         {

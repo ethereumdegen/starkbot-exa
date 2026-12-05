@@ -8,7 +8,11 @@
 //! or `indeterminate`): a dispatched call is never repeated, a checkpoint records the
 //! remote job or publication it started, and an interrupted mutation without one pauses
 //! the run for reconciliation. Exact-action approvals bind the call and its durable
-//! binding (actor, connections, workspace, target) by digest.
+//! binding (actor, connections, workspace, target, injected secrets) by digest.
+//!
+//! Secrets Store values a shell call injects ([`crate::secret_use`]) join the run's
+//! redaction set ([`RunRuntime::config`]) before dispatch, so they are scrubbed from
+//! tool results, events, messages and the stored context like connection keys.
 use crate::{
     AppState,
     db::{self, RowExt},
@@ -20,10 +24,11 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use sqlx::{Row, SqliteConnection};
 use starkbot_agent::{Runtime, ToolAction};
-use starkbot_buildr::{IndeterminateError, RemoteError, RemoteEvents, ToolExecutor};
+use starkbot_buildr::{IndeterminateError, RemoteError, RemoteEvents, SecretEnv, ToolExecutor};
 use starkbot_core::{Checkout, Message, Permission, Session, SessionMode, ToolCall, ToolContext, ToolResult};
 use std::{
-    sync::Arc,
+    collections::BTreeMap,
+    sync::{Arc, RwLock},
     time::{Duration, Instant},
 };
 use tokio_util::sync::CancellationToken;
@@ -70,9 +75,10 @@ pub fn denial_message(tool: &str, denied: bool, note: Option<&str>) -> String {
     }
 }
 /// Whether auto mode may stand in for an exact-action approval: the session requested the
-/// permission, and it is not `publish_repository` (plan review and checkout adoption are never allowed).
-fn auto_covers(requested: &starkbot_core::Policy, permission: &Permission) -> bool {
-    requested.allows(permission) && *permission != Permission::RepositoryPublish
+/// permission, it is not `publish_repository`, and the call injects no secrets (plan
+/// review and checkout adoption are never allowed).
+fn auto_covers(requested: &starkbot_core::Policy, permission: &Permission, secrets: &[String]) -> bool {
+    requested.allows(permission) && *permission != Permission::RepositoryPublish && secrets.is_empty()
 }
 fn permission_name(permission: &Permission) -> String {
     format!("{permission:?}").to_lowercase()
@@ -170,6 +176,9 @@ pub struct RunRuntime {
     pub state: AppState,
     pub session: Session,
     pub fence: Fence,
+    /// The run's redaction set: `state.config` plus the Secrets Store values this run has
+    /// injected so far. Every write of model-visible or stored data redacts with it.
+    config: RwLock<Arc<crate::config::Config>>,
     text: tokio::sync::Mutex<TextBatch>,
 }
 struct TextBatch {
@@ -179,11 +188,28 @@ struct TextBatch {
 impl RunRuntime {
     pub fn new(state: AppState, session: Session, fence: Fence) -> Self {
         Self {
+            config: RwLock::new(state.config.clone()),
             state,
             session,
             fence,
             text: tokio::sync::Mutex::new(TextBatch { buffer: String::new(), last_flush: Instant::now() - Duration::from_millis(100) }),
         }
+    }
+    /// The run's configuration to redact with: `state.config` whose `secrets` also hold
+    /// every Secrets Store value this run injected.
+    pub fn config(&self) -> Arc<crate::config::Config> {
+        self.config.read().expect("redaction config lock").clone()
+    }
+    /// Adds injected secret values to the run's redaction set.
+    fn redact_also<'a>(&self, values: impl Iterator<Item = &'a str>) {
+        let mut current = self.config.write().expect("redaction config lock");
+        let mut next = (**current).clone();
+        for value in values {
+            if !next.secrets.iter().any(|known| known == value) {
+                next.secrets.push(value.to_owned());
+            }
+        }
+        *current = Arc::new(next);
     }
     pub async fn flush_text(&self) -> Result<()> {
         let text = {
@@ -200,10 +226,10 @@ impl RunRuntime {
         let data = if matches!(kind, "message" | "task_message") && data.get("message").is_some_and(Value::is_object) {
             let message: Message = serde_json::from_value(data["message"].clone())?;
             let mut data = data;
-            data["message"] = serde_json::to_value(store::sanitize_message(&message, &self.state.config))?;
+            data["message"] = serde_json::to_value(store::sanitize_message(&message, &self.config()))?;
             data
         } else {
-            store::sanitize(&data, &self.state.config)
+            store::sanitize(&data, &self.config())
         };
         let mut tx = self.fence.transaction().await?;
         if kind == "usage" {
@@ -372,7 +398,7 @@ impl RunRuntime {
                 &mut tx,
                 run,
                 "approval_requested",
-                store::sanitize(&json!({"approval_id":id,"tool_call":adoption,"permission":adoption_permission}), &self.state.config),
+                store::sanitize(&json!({"approval_id":id,"tool_call":adoption,"permission":adoption_permission}), &self.config()),
             )
             .await?;
             tx.commit().await?;
@@ -557,7 +583,7 @@ impl RunRuntime {
         if self.state.shutdown.is_cancelled() {
             bail!("server shutdown leaves this tool pending for durable recovery");
         }
-        result.content = store::sanitize(&result.content, &self.state.config);
+        result.content = store::sanitize(&result.content, &self.config());
         let value = serde_json::to_value(&result)?;
         let mut tx = self.fence.transaction().await?;
         let unresolved = store::unresolved_result(&result);
@@ -701,7 +727,7 @@ impl Runtime for RunRuntime {
             bail!("server shutdown leaves the interrupted provider turn recoverable");
         }
         let mut message = message.clone();
-        message.text = store::truncate(&store::redact_text(&message.text, &self.state.config), 196_608);
+        message.text = store::truncate(&store::redact_text(&message.text, &self.config()), 196_608);
         let todo: Option<Vec<starkbot_core::TodoPhase>> = message
             .provider_data
             .as_ref()
@@ -808,12 +834,12 @@ impl Runtime for RunRuntime {
             return Ok(ToolAction::Completed(ToolResult::error("tool call exceeds input bound")));
         }
         let arguments = serde_json::to_string(&call.arguments)?;
-        if store::redact_text(&arguments, &self.state.config) != arguments {
+        if store::redact_text(&arguments, &self.config()) != arguments {
             return Ok(ToolAction::Completed(ToolResult::error(
                 "Protected credential data in tool arguments was refused before approval or dispatch",
             )));
         }
-        let backend_tool = matches!(call.name.as_str(), "skill" | "propose_plan");
+        let backend_tool = matches!(call.name.as_str(), "skill" | "propose_plan" | "secrets_list");
         let mut context = self.binding().await?;
         if !backend_tool {
             // Best effort: what is not settled stays unreconciled and the call proceeds.
@@ -824,7 +850,7 @@ impl Runtime for RunRuntime {
             }
         }
         let permission = match call.name.as_str() {
-            "skill" => Permission::Read,
+            "skill" | "secrets_list" => Permission::Read,
             "propose_plan" if call.id.contains(":child:") => {
                 return Ok(ToolAction::Completed(ToolResult::error("Child tasks cannot propose plans")));
             }
@@ -839,6 +865,13 @@ impl Runtime for RunRuntime {
                 Err(e) => return Ok(ToolAction::Completed(ToolResult::error(e.to_string()))),
             },
         };
+        // Validated with the arguments above: Secrets Store names a shell call injects.
+        let secrets = starkbot_buildr::requested_secrets(call);
+        if self.session.mode == SessionMode::Plan && !secrets.is_empty() {
+            return Ok(ToolAction::Completed(ToolResult::error(
+                "Plan mode cannot use secrets: commands with secrets run only after the user approves a plan and then the exact command. Continue exploring and submit the plan with propose_plan.",
+            )));
+        }
         if self.session.mode == SessionMode::Plan && !crate::worker::plan_allows(&call.name, &permission) {
             return Ok(ToolAction::Completed(ToolResult::error(
                 "Plan mode is read-only: this action is unavailable until the user approves a plan. Continue exploring and submit the plan with propose_plan.",
@@ -938,9 +971,20 @@ impl Runtime for RunRuntime {
         if !recovering {
             store::execution_allowed(&mut tx).await?;
         }
+        if !secrets.is_empty() && !recovering {
+            let granted = crate::secret_use::granted(&mut tx, self.session.bot_id).await?;
+            if let Err(refusal) = crate::secret_use::resolve(&granted, &secrets) {
+                tx.commit().await?;
+                return self.complete(call, ToolResult::error(refusal)).await;
+            }
+        }
         let instance_policy = crate::integrations::policy_in_tx(&mut tx).await.map_err(|e| anyhow::anyhow!("{}", e.2))?;
         let policy = store::intersect_policy(&self.session.policy, &instance_policy);
-        if (!policy.allows(&permission) || permission == Permission::RepositoryPublish) && !recovering {
+        // The approval a call with secrets dispatches under: `(approval id, approver)`.
+        let mut approved: Option<(Uuid, Option<Uuid>)> = None;
+        // Injecting secrets always needs a human's exact approval naming them: neither
+        // policy nor auto mode grants it (as with publication and checkout adoption).
+        if (!policy.allows(&permission) || permission == Permission::RepositoryPublish || !secrets.is_empty()) && !recovering {
             let binding = store::approval_binding(&mut tx, self.fence.run_id, &context, call).await?;
             let approval_digest = store::digest(&json!({"call":call,"binding":binding}))?;
             let approval = sqlx::query("SELECT * FROM approvals WHERE run_id=$1 AND call_id=$2")
@@ -968,6 +1012,7 @@ impl Runtime for RunRuntime {
                     ));
                 }
                 sqlx::query("UPDATE approvals SET status='consumed' WHERE id=$1").bind(db::id(row.uuid("id")?)).execute(&mut *tx).await?;
+                approved = Some((row.uuid("id")?, row.opt_uuid("resolved_by")?));
             } else {
                 if permission == Permission::PlanApproval && self.session.mode != SessionMode::Plan {
                     tx.commit().await?;
@@ -975,7 +1020,7 @@ impl Runtime for RunRuntime {
                         .complete(call, ToolResult::error("Plan mode is off; propose_plan is only available in plan mode. Continue with the approved plan."))
                         .await;
                 }
-                let auto = if auto_covers(&self.session.policy, &permission) {
+                let auto = if auto_covers(&self.session.policy, &permission, &secrets) {
                     store::auto_approver(&mut tx, self.session.id).await?
                 } else {
                     None
@@ -995,12 +1040,14 @@ impl Runtime for RunRuntime {
                         &mut tx,
                         self.fence.run_id,
                         "approval_requested",
-                        store::sanitize(&json!({"approval_id":id,"tool_call":call,"permission":permission_name(&permission)}), &self.state.config),
+                        store::sanitize(&json!({"approval_id":id,"tool_call":call,"permission":permission_name(&permission),"secrets":secrets}), &self.config()),
                     )
                     .await?;
                     tx.commit().await?;
                     return Ok(ToolAction::AwaitingInput(if permission == Permission::PlanApproval {
                         "Awaiting plan review: the user approves the plan or requests changes.".into()
+                    } else if !secrets.is_empty() {
+                        format!("Awaiting exact-action approval to run this command with secrets {}; shell permission includes arbitrary code and repository network access.", secrets.join(", "))
                     } else {
                         "Awaiting exact-action approval; shell permission includes arbitrary code and repository network access.".into()
                     }));
@@ -1020,6 +1067,44 @@ impl Runtime for RunRuntime {
             result.disposition = Some("cancelled_before_dispatch".into());
             return self.complete(call, result).await;
         }
+        // Decrypted inside the dispatch checkpoint, which also audits each injection; the
+        // values join the redaction set before anything this call returns is written.
+        let env = if secrets.is_empty() || recovering {
+            SecretEnv::default()
+        } else {
+            let granted = crate::secret_use::granted(&mut tx, self.session.bot_id).await?;
+            let refused = |message: String| ToolResult::error(format!("{message} Nothing was executed."));
+            let entries = match crate::secret_use::resolve(&granted, &secrets) {
+                Ok(entries) => entries,
+                Err(refusal) => {
+                    tx.commit().await?;
+                    return self.complete(call, ToolResult::error(refusal)).await;
+                }
+            };
+            let Some(approval) = approved else {
+                bail!("a call with secrets dispatches only under its exact approval");
+            };
+            let mut values = BTreeMap::new();
+            for entry in &entries {
+                match crate::secret_use::decrypt(&self.state, entry) {
+                    Ok(value) => values.insert(entry.name.clone(), value),
+                    Err(error) => {
+                        tx.commit().await?;
+                        return self.complete(call, refused(format!("{error}."))).await;
+                    }
+                };
+            }
+            self.redact_also(values.values().map(String::as_str));
+            let env = match SecretEnv::new(values) {
+                Ok(env) => env,
+                Err(error) => {
+                    tx.commit().await?;
+                    return self.complete(call, refused(format!("{error}."))).await;
+                }
+            };
+            crate::secret_use::audit(&mut tx, &entries, self.session.bot_id, self.fence.run_id, &call.id, approval).await?;
+            env
+        };
         sqlx::query("UPDATE tool_invocations SET state='started',fence=$3 WHERE run_id=$1 AND call_id=$2")
             .bind(db::id(self.fence.run_id))
             .bind(&call.id)
@@ -1031,7 +1116,7 @@ impl Runtime for RunRuntime {
             &mut tx,
             self.fence.run_id,
             kind,
-            store::sanitize(&json!({"call":call,"tool_call_id":call.id,"recovering":recovering}), &self.state.config),
+            store::sanitize(&json!({"call":call,"tool_call_id":call.id,"recovering":recovering}), &self.config()),
         )
         .await?;
         tx.commit().await?;
@@ -1045,6 +1130,12 @@ impl Runtime for RunRuntime {
                 let result = crate::skills::execute(self, call, cancel).await?;
                 return self.complete(call, result).await;
             }
+            "secrets_list" => {
+                let mut tx = self.fence.transaction().await?;
+                let granted = crate::secret_use::granted(&mut tx, self.session.bot_id).await?;
+                tx.commit().await?;
+                return self.complete(call, ToolResult::success(crate::secret_use::list(&granted))).await;
+            }
             "propose_plan" => {
                 let (title, _) = plan_arguments(call).map_err(anyhow::Error::msg)?;
                 return self
@@ -1056,7 +1147,7 @@ impl Runtime for RunRuntime {
         let executor = self.state.executor.as_ref().ok_or_else(|| anyhow::anyhow!("Buildr is not configured"))?;
         let sink = ToolSink { runtime: self, call_id: call.id.clone(), cancel: cancel.clone(), synced: std::sync::Mutex::new(None) };
         // The remote request runs with no transaction held; the heartbeat keeps renewing.
-        match executor.execute(call, &context, cancel, &sink).await {
+        match executor.execute(call, &context, &env, cancel, &sink).await {
             Ok(result) => self.complete(call, with_adoption(result, &adopted)).await,
             Err(error) => {
                 let saved = sink.checkpoint_state().await?;
@@ -1064,13 +1155,13 @@ impl Runtime for RunRuntime {
                 if call.name == "publish_repository" && saved.as_ref().is_some_and(|v| v["phase"] == "publication") {
                     let mut result = ToolResult::error(format!(
                         "Publication is durably paused: {}. Resolve the reported grant/access/source issue, then repeat publish_repository with exactly the same arguments; preparation and upstream creation will be reconciled, not blindly repeated.",
-                        store::redact_text(&error.to_string(), &self.state.config)
+                        store::redact_text(&error.to_string(), &self.config())
                     ));
                     result.disposition = Some("blocked_dependency".into());
                     return self.complete(call, result).await;
                 }
                 let polling = saved.as_ref().is_some_and(|v| v["phase"] == "polling" && v["job_id"].is_string());
-                let message = store::redact_text(&error.to_string(), &self.state.config);
+                let message = store::redact_text(&error.to_string(), &self.config());
                 if created || polling {
                     return self.pause(call, &message, false).await;
                 }
@@ -1235,7 +1326,8 @@ impl RemoteEvents for ToolSink<'_> {
                 ToolExecutor::permission(&call)?
             };
             let allowed = crate::integrations::policy_in_tx(&mut tx).await.map_err(|e| anyhow::anyhow!("{}", e.2))?;
-            if !store::intersect_policy(&runtime.session.policy, &allowed).allows(&permission) || permission == Permission::RepositoryPublish {
+            let secrets = starkbot_buildr::requested_secrets(&call);
+            if !store::intersect_policy(&runtime.session.policy, &allowed).allows(&permission) || permission == Permission::RepositoryPublish || !secrets.is_empty() {
                 let approval = sqlx::query("SELECT * FROM approvals WHERE run_id=$1 AND call_id=$2")
                     .bind(db::id(runtime.fence.run_id))
                     .bind(&self.call_id)
@@ -1254,7 +1346,7 @@ impl RemoteEvents for ToolSink<'_> {
                     {
                         bail!("exact-action approval expired or binding changed before dispatch");
                     }
-                } else if !(auto_covers(&runtime.session.policy, &permission) && store::auto_approver(&mut tx, runtime.session.id).await?.is_some()) {
+                } else if !(auto_covers(&runtime.session.policy, &permission, &secrets) && store::auto_approver(&mut tx, runtime.session.id).await?.is_some()) {
                     bail!("instance policy changed or auto mode was turned off; exact-action approval is now required");
                 }
             }
@@ -1325,10 +1417,12 @@ impl RemoteEvents for ToolSink<'_> {
                 bail!("publication binding or pinned Buildr funding changed; reconcile the original operation");
             }
         }
+        // Recovery state stays replayable (nothing truncated) but never holds a secret value.
+        let stored = store::mask_secrets(&state, &runtime.config().secrets);
         sqlx::query("UPDATE tool_invocations SET checkpoint=$3 WHERE run_id=$1 AND call_id=$2")
             .bind(db::id(runtime.fence.run_id))
             .bind(&self.call_id)
-            .bind(&state)
+            .bind(&stored)
             .execute(&mut *tx)
             .await?;
         if state["phase"] == "created" {
@@ -1341,7 +1435,7 @@ impl RemoteEvents for ToolSink<'_> {
             .await?;
         }
         if state["job_id"].is_string() || state["result"]["remote_job_id"].is_string() {
-            let mut remote = store::sanitize(&state, &runtime.state.config);
+            let mut remote = store::sanitize(&state, &runtime.config());
             if let Some(job_id) = state["result"]["remote_job_id"].as_str() {
                 remote["job_id"] = json!(job_id);
             }

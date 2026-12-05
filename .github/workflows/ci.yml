@@ -5,14 +5,14 @@ on:
   workflow_dispatch:
     inputs:
       live:
-        description: Run a live JSON eval suite against the production bot (real, billed model turns and Jev requests)
+        description: Run a live JSON eval suite against the live-evals environment's STARKBOT_URL/STARKBOT_BOT_ID (real, billed model turns and Jev requests)
         type: boolean
         default: false
         required: true
       suite:
         description: Suite file under evals/suites
         type: string
-        default: evals/suites/primary-bot.json
+        default: evals/suites/chat-basics.json
         required: false
 permissions:
   contents: read
@@ -70,8 +70,8 @@ jobs:
       packages: write
     steps:
       - uses: actions/checkout@v4
-      - name: Lint the deploy scripts
-        run: shellcheck deploy/docker/*.sh deploy/digitalocean/*.sh
+      - name: Lint the shell scripts
+        run: shellcheck deploy/docker/*.sh deploy/digitalocean/*.sh evals/fixtures/*.sh
       - name: Validate docker-compose.yml
         run: cp .env.example .env && docker compose config --quiet && rm .env
       - uses: docker/setup-qemu-action@v3
@@ -125,15 +125,22 @@ jobs:
     if: github.event_name == 'workflow_dispatch' && inputs.live == true
     needs: offline
     runs-on: ubuntu-latest
-    # Configure this environment with required reviewers and private secrets.
+    # Configure this environment with required reviewers, private secrets and
+    # the variables below (docs/evals.md).
     environment: live-evals
     timeout-minutes: 360
     env:
+      # Target instance and bot (UUID or exact name).
+      STARKBOT_URL: ${{ vars.STARKBOT_URL }}
+      STARKBOT_BOT_ID: ${{ vars.STARKBOT_BOT_ID }}
       STARKBOT_API_KEY: ${{ secrets.STARKBOT_API_KEY }}
       TYPESAFE_API_KEY: ${{ secrets.TYPESAFE_API_KEY }}
-      # Only suites whose `reference` commands call `gh api` on other private
-      # repositories need this (for example primary-bot-coding.json).
+      # Suites that run `gh` need this: the sandbox suites (fixture reset and
+      # references, owner STARKBOT_EVAL_FIXTURE_OWNER) and the examples.
       GH_TOKEN: ${{ secrets.EVAL_GH_TOKEN }}
+      STARKBOT_EVAL_FIXTURE_OWNER: ${{ vars.STARKBOT_EVAL_FIXTURE_OWNER }}
+      STARKBOT_EVAL_LATEST_COMMIT_REPO: ${{ vars.STARKBOT_EVAL_LATEST_COMMIT_REPO }}
+      STARKBOT_EVAL_LESSONS_REPO: ${{ vars.STARKBOT_EVAL_LESSONS_REPO }}
       SUITE: ${{ inputs.suite }}
     steps:
       - uses: actions/checkout@v4

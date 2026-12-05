@@ -624,7 +624,19 @@ async fn resolve_session_state(
             "connect a Buildr integration in Settings before using remote workspaces or coding tools",
         ));
     }
-    scoped_connections(state, session.provider.as_deref(), buildr.as_ref(), provider.as_ref())
+    let mut scoped = scoped_connections(state, session.provider.as_deref(), buildr.as_ref(), provider.as_ref())?;
+    if let Some(run_id) = run_id {
+        // Secrets Store values the run already injected rejoin its redaction set.
+        let mut tx = state.db.read().await?;
+        let values = crate::secret_use::run_values(state, &mut tx, run_id).await.map_err(|e| ApiError::unavailable(e.to_string()))?;
+        tx.commit().await?;
+        if !values.is_empty() {
+            let mut config = (*scoped.config).clone();
+            config.secrets.extend(values);
+            scoped.config = Arc::new(config);
+        }
+    }
+    Ok(scoped)
 }
 
 fn scoped_connections(

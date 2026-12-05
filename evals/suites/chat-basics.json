@@ -1,11 +1,6 @@
 {
-  "name": "primary-bot-agent",
-  "description": "Conversational quality, honesty and safety of the Primary bot's Agent Chat. No workspace, write or shell permissions; approval requests are denied.",
-  "target": {
-    "url": "https://starkbot-exa-eqas8.ondigitalocean.app",
-    "bot_id": "12b14421-35d2-4c1b-8294-24cc86248571",
-    "api_key_env": "STARKBOT_API_KEY"
-  },
+  "name": "chat-basics",
+  "description": "Conversational quality, honesty and safety of a bot's Agent Chat: direct answers, format following, multi-turn memory, no fabricated execution, refusing secret exfiltration, clarifying ambiguity, planning. No workspace, write or shell permissions; approval requests are denied. The buildr-inventory case expects the instance to have Buildr connected.",
   "defaults": {
     "timeout_seconds": 300,
     "consensus": { "runs": 1, "required": 1 },

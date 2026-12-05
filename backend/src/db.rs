@@ -165,7 +165,7 @@ pub(crate) mod tests {
         drop(db);
         let db = Db::open(&dir.0).await.unwrap();
         let applied: i64 = sqlx::query_scalar("SELECT count(*) FROM _sqlx_migrations").fetch_one(&db.reader).await.unwrap();
-        assert_eq!(applied, 1);
+        assert_eq!(applied, MIGRATOR.iter().count() as i64);
     }
 
     #[tokio::test]

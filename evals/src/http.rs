@@ -16,27 +16,34 @@ pub struct HttpApi {
     pub base: String,
     pub token: String,
 }
+/// Reject anything but a bare origin: HTTPS, or plain HTTP on loopback only.
+pub fn check_origin(base: &str) -> Result<()> {
+    let url = reqwest::Url::parse(base).with_context(|| format!("{base:?} is not a URL"))?;
+    if url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        bail!(
+            "{base:?}: the instance URL must be an origin without credentials, path, query or fragment"
+        );
+    }
+    if url.scheme() != "https"
+        && !(url.scheme() == "http"
+            && matches!(
+                url.host_str(),
+                Some("localhost" | "127.0.0.1" | "[::1]" | "::1")
+            ))
+    {
+        bail!("{base:?}: the instance URL must use HTTPS (plain HTTP only on loopback)");
+    }
+    Ok(())
+}
 impl HttpApi {
     pub async fn new(base: String, token: String) -> Result<Self> {
-        let url = reqwest::Url::parse(&base)?;
-        if url.host_str().is_none()
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.path() != "/"
-            || url.query().is_some()
-            || url.fragment().is_some()
-        {
-            bail!("control API requires an origin without credentials, path, query or fragment");
-        }
-        if url.scheme() != "https"
-            && !(url.scheme() == "http"
-                && matches!(
-                    url.host_str(),
-                    Some("localhost" | "127.0.0.1" | "[::1]" | "::1")
-                ))
-        {
-            bail!("control API requires HTTPS except loopback");
-        }
+        check_origin(&base)?;
         let api = Self {
             client: reqwest::Client::builder()
                 .timeout(Duration::from_secs(30))

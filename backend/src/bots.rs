@@ -262,17 +262,22 @@ fn secret_view(row: &SqliteRow) -> ApiResult<Value> {
     }))
 }
 
-fn secrets_cipher(state: &AppState) -> ApiResult<Aes256Gcm> {
+pub(crate) fn secrets_cipher(state: &AppState) -> ApiResult<Aes256Gcm> {
     let invalid = || ApiError::unavailable("SECRET_STORE_ENCRYPTION_KEY must contain a base64-encoded 32-byte key");
     let key = STANDARD.decode(&state.config.secrets_encryption_key).map_err(|_| invalid())?;
     Aes256Gcm::new_from_slice(&key).map_err(|_| invalid())
+}
+
+/// Associated data binding a secret's ciphertext to its vault, id and name.
+pub(crate) fn secret_aad(vault_id: Uuid, secret_id: Uuid, name: &str) -> String {
+    format!("starkbot:secret:v1:{vault_id}:{secret_id}:{name}:1")
 }
 
 fn encrypt_secret(state: &AppState, vault_id: Uuid, secret_id: Uuid, name: &str, value: &str) -> ApiResult<String> {
     let cipher = secrets_cipher(state)?;
     let mut nonce = [0u8; 12];
     rand::rngs::OsRng.fill_bytes(&mut nonce);
-    let aad = format!("starkbot:secret:v1:{vault_id}:{secret_id}:{name}:1");
+    let aad = secret_aad(vault_id, secret_id, name);
     let encrypted = cipher
         .encrypt(Nonce::from_slice(&nonce), Payload { msg: value.as_bytes(), aad: aad.as_bytes() })
         .map_err(|_| ApiError::unavailable("secret encryption failed"))?;

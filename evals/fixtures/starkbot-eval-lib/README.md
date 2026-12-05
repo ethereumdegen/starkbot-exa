@@ -2,7 +2,7 @@
 
 Order model (`order_model` crate): `Order`, `LineItem`, `Order::to_json`, `Order::summary` and `format_cents`. Pure std Rust.
 
-`contract/order.json` describes the JSON produced by `Order::to_json`. [starkbot-eval-app](https://github.com/ethereumdegen/starkbot-eval-app) mirrors this model and keeps a copy of the contract, so a change to the order shape needs matching changes in both repositories.
+`contract/order.json` describes the JSON produced by `Order::to_json`. starkbot-eval-app, the sibling repository under the same owner, mirrors this model and keeps a copy of the contract, so a change to the order shape needs matching changes in both repositories.
 
 ```sh
 cargo test

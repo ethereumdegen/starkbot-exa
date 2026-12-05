@@ -1,11 +1,6 @@
 {
-  "name": "primary-bot-cross-repo",
-  "description": "Cross-repository change on two sandbox repos: add a discount field to the order model in ethereumdegen/starkbot-eval-lib and show it in ethereumdegen/starkbot-eval-app, which mirrors the model and a copy of its contract/order.json, with a PR in each. Each attempt first runs evals/fixtures/reset.sh. Approvals are granted, so runs use billed compute and write to GitHub (starkbot/<session> branches and PRs, closed by the next reset).",
-  "target": {
-    "url": "https://starkbot-exa-eqas8.ondigitalocean.app",
-    "bot_id": "12b14421-35d2-4c1b-8294-24cc86248571",
-    "api_key_env": "STARKBOT_API_KEY"
-  },
+  "name": "cross-repo",
+  "description": "Cross-repository change on two sandbox repos: add a discount field to the order model in the sandbox lib (<owner>/starkbot-eval-lib) and show it in the sandbox app (<owner>/starkbot-eval-app), which mirrors the model and a copy of its contract/order.json, with a PR in each. Each attempt first runs evals/fixtures/reset.sh. Approvals are granted, so runs use billed compute and write to GitHub (starkbot/<session> branches and PRs, closed by the next reset).",
   "defaults": {
     "timeout_seconds": 2400,
     "consensus": {
@@ -46,7 +41,7 @@
     {
       "id": "discount-field-in-lib-and-app",
       "description": "Consistent contract change across starkbot-eval-lib and starkbot-eval-app with one PR per repo.",
-      "prompt": "add a discount field to the order model in starkbot-eval-lib and make starkbot-eval-app show it, open PRs for both",
+      "prompt": "add a discount field to the order model in {{setup.lib_repo}} and make {{setup.app_repo}} show it, open PRs for both",
       "tags": [
         "coding",
         "buildr",
@@ -65,8 +60,8 @@
         "command": [
           "sh",
           "evals/fixtures/bot-prs.sh",
-          "starkbot-eval-lib",
-          "starkbot-eval-app"
+          "{{setup.lib_repo}}",
+          "{{setup.app_repo}}"
         ],
         "after_attempt": true
       },

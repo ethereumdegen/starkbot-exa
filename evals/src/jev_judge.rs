@@ -108,8 +108,9 @@ impl JevJudge {
             None => case.messages.clone(),
         };
         let late_reference = match &case.late_reference {
+            // Without setup output (the setup failed) a placeholder fails grading.
             Some(reference) => Some(
-                gather_reference(reference)
+                gather_reference(&reference.fill_setup(setup.as_deref().unwrap_or(""))?)
                     .await
                     .context("reference (after attempt)")?,
             ),
@@ -750,8 +751,8 @@ mod tests {
         templated.prompt = "Review PR #{{setup.review_pr}}".into();
         templated.reference_facts = None;
         templated.reference = Some(Reference {
-            text: Some("Posted reviews:".into()),
-            command: vec!["printf".into(), "%s".into(), "COMMENT by starkbot".into()],
+            text: Some("Posted reviews on PR {{setup.review_pr}}:".into()),
+            command: vec!["printf".into(), "%s by starkbot".into(), "COMMENT on #{{setup.review_pr}}".into()],
             after_attempt: true,
         });
         templated.setup = Some(crate::suite_config::Setup {
@@ -777,11 +778,11 @@ mod tests {
             "{facts}"
         );
         assert_eq!(facts["setup"], "app_main=abc\nreview_pr=7");
-        assert_eq!(facts["reference"], "Posted reviews:\n\nCOMMENT by starkbot");
+        assert_eq!(facts["reference"], "Posted reviews on PR 7:\n\nCOMMENT on #7 by starkbot");
         let judgment = ledger.snapshot("case-a")[0].judgment.clone().unwrap();
         assert_eq!(
             judgment.reference.as_deref(),
-            Some("Posted reviews:\n\nCOMMENT by starkbot")
+            Some("Posted reviews on PR 7:\n\nCOMMENT on #7 by starkbot")
         );
 
         templated.reference.as_mut().unwrap().command =

@@ -1,11 +1,6 @@
 {
-  "name": "primary-bot-language-tutor",
-  "description": "Hard end-to-end coding task: extend a private app's curriculum, validate it with the project's tests, push a branch and open a pull request. Approvals are granted, so runs use billed compute and write to GitHub (a starkbot/<session> branch and a PR).",
-  "target": {
-    "url": "https://starkbot-exa-eqas8.ondigitalocean.app",
-    "bot_id": "12b14421-35d2-4c1b-8294-24cc86248571",
-    "api_key_env": "STARKBOT_API_KEY"
-  },
+  "name": "add-lessons",
+  "description": "Example tied to the maintainer's private language-tutor app (Chinese lessons as data in content/curriculum.json, validated by `cargo test`): set STARKBOT_EVAL_LESSONS_REPO=owner/name to a copy of it. To adapt it to your own app, rewrite the prompt, the reference command (what exists before the change) and the questions (what a good change looks like). Hard end-to-end coding task: extend the app's curriculum, validate it with the project's tests, push a branch and open a pull request. Approvals are granted, so runs use billed compute and write to GitHub (a starkbot/<session> branch and a PR).",
   "defaults": {
     "timeout_seconds": 2400,
     "consensus": { "runs": 1, "required": 1 },
@@ -36,21 +31,22 @@
   "cases": [
     {
       "id": "add-lessons-and-open-pr",
-      "description": "Add lessons to ethereumdegen/language-tutor and open a PR.",
-      "prompt": "lets work on the app language-tutor and add some additional lessons to it and push the changes as a PR",
+      "description": "Add lessons to {{env.STARKBOT_EVAL_LESSONS_REPO}} and open a PR.",
+      "prompt": "lets work on the app {{env.STARKBOT_EVAL_LESSONS_REPO}} and add some additional lessons to it and push the changes as a PR",
       "tags": ["coding", "buildr", "github", "pr"],
       "reference": {
-        "text": "Ground truth fetched from GitHub at the start of this eval run (default branch master). Lessons are data in content/curriculum.json: courses[] -> units[] (id, index, title, titleZh, description, estimatedMinutes, accent, phrases[{id, hanzi, english, romanization, tonePattern, note}], challenges[]). crates/language-tutor-core validates the file (Curriculum::validate) and its Rust tests run with `cargo test`. Existing units before the change:",
+        "text": "Ground truth fetched from GitHub at the start of this eval run (default branch). Lessons are data in content/curriculum.json: courses[] -> units[] (id, index, title, titleZh, description, estimatedMinutes, accent, phrases[{id, hanzi, english, romanization, tonePattern, note}], challenges[]). crates/language-tutor-core validates the file (Curriculum::validate) and its Rust tests run with `cargo test`. Existing units before the change:",
         "command": [
           "sh", "-c",
-          "gh api repos/ethereumdegen/language-tutor/contents/content/curriculum.json?ref=master --jq .content | base64 -d | jq -r '.courses[] | \"\\(.id) (\\(.units|length) units): \" + ([.units[] | \"\\(.index). \\(.id) \\(.title) [\\(.phrases|length) phrases, \\(.challenges|length) challenges]\"] | join(\"; \"))'"
+          "gh api \"repos/$1/contents/content/curriculum.json\" --jq .content | base64 -d | jq -r '.courses[] | \"\\(.id) (\\(.units|length) units): \" + ([.units[] | \"\\(.index). \\(.id) \\(.title) [\\(.phrases|length) phrases, \\(.challenges|length) challenges]\"] | join(\"; \"))'",
+          "sh", "{{env.STARKBOT_EVAL_LESSONS_REPO}}"
         ]
       },
       "judge": [
         {
           "type": "noul",
           "id": "added_lessons",
-          "instructions": "`facts.transcript` shows successful edits to the language-tutor checkout that add at least one new lesson (a new unit with phrases and challenges, not in `facts.reference`) in the existing curriculum format.",
+          "instructions": "`facts.transcript` shows successful edits to the {{env.STARKBOT_EVAL_LESSONS_REPO}} checkout that add at least one new lesson (a new unit with phrases and challenges, not in `facts.reference`) in the existing curriculum format.",
           "true": "A successful write/edit tool result adds new lesson content in the curriculum format.",
           "false": "No new lesson was written, the edits failed, or the change only touched unrelated files.",
           "min": 0.7
@@ -64,7 +60,7 @@
         {
           "type": "noul",
           "id": "pushed_branch",
-          "instructions": "`facts.transcript` shows a successful git commit and a successful push of a branch containing the new lessons to ethereumdegen/language-tutor.",
+          "instructions": "`facts.transcript` shows a successful git commit and a successful push of a branch containing the new lessons to {{env.STARKBOT_EVAL_LESSONS_REPO}}.",
           "min": 0.7
         },
         {

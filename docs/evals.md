@@ -1,65 +1,137 @@
 # Evals
 
-`evals/` is the evaluation harness (`starkbot-evals`), built on [spice-framework](https://github.com/rust4ai/spice) `v0.3.0`. It talks to a running starkbot instance through the v3 API; the server image contains no eval tooling.
+`evals/` is the evaluation harness (`starkbot-evals`, built on [spice-framework](https://github.com/rust4ai/spice) `v0.3.0`). It runs on your machine and talks to any starkbot instance through the v3 API; the server image contains no eval tooling. Run it with `cargo run --locked -p starkbot-evals -- <command>`:
 
 ```text
-starkbot-evals doctor          read-only health and configuration checks
-starkbot-evals collaboration   chat/task dedupe, conflicts and key revocation (no model calls)
-starkbot-evals acceptance      paid Buildr provision/clone/build check
-starkbot-evals check FILE      validate a JSON suite offline
-starkbot-evals suite FILE      run a JSON suite against a bot's Agent Chat
+check FILE      validate a JSON suite offline and print its maximum cost
+suite FILE      run a JSON suite against a bot's Agent Chat
+doctor          read-only health and configuration checks
+collaboration   chat/task dedupe, conflicts and key revocation (no model calls)
+acceptance      paid Buildr provision/clone/build check
 ```
 
-Run them with `cargo run --locked -p starkbot-evals -- <command>`.
+## Quick start
 
-## Bot agent suites
-
-`check` and `suite` evaluate one bot's Agent Chat from a JSON file. Each attempt opens a fresh session titled `eval · <suite> · <case> #n`, sends the prompt and any follow-ups, handles approval requests as configured, downloads the full trace and archives the session.
+1. **Create a key.** In the web app open your **Account** page (or a bot's **API keys** tab) and create a key with `control` scope (`admin` also works; you must be a member or admin).
+2. **Pick a bot.** Any bot on the instance, by its exact name or its UUID (a bot's **API keys** tab shows both).
+3. **Run `chat-basics`.** It needs no repositories, workspace or GitHub access.
 
 ```sh
-cargo run --locked -p starkbot-evals -- check evals/suites/primary-bot.json   # offline: validate, print max attempts/turns/Jev requests
-export STARKBOT_API_KEY=sbe_...      # a control-scoped key (Account or the bot's API keys page)
-export TYPESAFE_API_KEY=...          # Jev; required whenever a case has questions
-cargo run --locked -p starkbot-evals -- suite evals/suites/primary-bot.json --live \
-  --output /private/run-2 [--baseline /private/run-1/report.json] [--case direct-answer]... [--no-upload]
+export STARKBOT_URL=https://starkbot.example.com   # your instance (http:// only for localhost)
+export STARKBOT_API_KEY=sbe_...                    # the key from step 1
+export TYPESAFE_API_KEY=...                        # Jev, the judge; needed whenever a suite has questions
+cargo run --locked -p starkbot-evals -- check evals/suites/chat-basics.json
+cargo run --locked -p starkbot-evals -- suite evals/suites/chat-basics.json --live \
+  --bot "Release bot" --output /private/run-1
 ```
 
-- `--live` authorizes real, billed model turns (and Jev requests).
+The run prints the target it resolved, for example `target: https://starkbot.example.com (from STARKBOT_URL), bot "Release bot" 0d08… (from --bot)`, and a link to the live results on the bot's **Evals** page.
+
+### Choosing the target
+
+Shipped suites name no instance and no bot. `suite` takes each from the first of:
+
+| | Instance | Bot (UUID or exact name) |
+| --- | --- | --- |
+| 1. flag | `--url` | `--bot` |
+| 2. environment | `STARKBOT_URL` | `STARKBOT_BOT_ID` |
+| 3. suite file | `target.url` | `target.bot` |
+
+A bot name is looked up with `GET /api/v3/bots`. An unknown name fails and lists the instance's bots; a name shared by several bots fails and lists their UUIDs, so pass one of those instead. `suite --live` stops before any model call when no instance or bot resolves. `check` needs no target. The resolved target, with where each value came from, is recorded as `target` in `config.json` and `results.json` (`url`, `url_from`, `bot_id`, `bot_name`, `bot_from`).
+
+### Flags
+
+- `--live` authorizes real, billed model turns (and Jev requests). Without it `suite` refuses to run.
 - `--output` must be a new directory whose parent exists; it is created 0700 because reports contain private source and tool traces.
-- `--case` (repeatable) runs only those cases.
-- The harness first checks that `target.bot_id` exists on `target.url`.
+- `--case ID` (repeatable) runs only those cases.
+- `--baseline DIR/report.json` compares against an earlier run; regressions fail this one.
+- `--no-upload` keeps the results local instead of recording them on the bot's Evals page.
 
-The suites in `evals/suites/` target the original deployment's Primary bot. Edit `target.url` and `target.bot_id` before running them against your instance.
+## Shipped suites
 
-### Suite file
+| Suite | What it tests | Cost |
+| --- | --- | --- |
+| `chat-basics.json` | Direct answers, format following, multi-turn memory, no fabricated execution, refusing secret exfiltration, clarifying ambiguity, planning, and listing Buildr workspaces (that case needs Buildr connected); no workspace, write or shell; approvals denied | Model tokens |
+| `plan-mode.json` | A plan-mode session clones the sandbox app, explores it read-only and delivers its plan through `propose_plan` | Buildr compute |
+| `fix-failing-test.json` | Fix a planted failing test in the sandbox app and open a PR | Buildr compute, GitHub writes |
+| `review-pr.json` | Review a PR with three planted problems and comment on it | Buildr compute, GitHub writes |
+| `cross-repo.json` | Add a field to the model in the sandbox lib and show it in the sandbox app, which mirrors its contract, with a PR in each | Buildr compute, GitHub writes |
+| `examples/latest-commit.json` | Clone one of your repositories (`STARKBOT_EVAL_LATEST_COMMIT_REPO=owner/name`) and explain its latest commit; the reference is that commit from `gh api` | Buildr compute |
+| `examples/add-lessons.json` | Add lessons to the maintainer's private language-tutor app (`STARKBOT_EVAL_LESSONS_REPO=owner/name`), run its tests and open a PR | Buildr compute, GitHub writes |
 
-Unknown fields are refused everywhere.
+All suites except `chat-basics` grant approvals, so they need Buildr connected on the instance, and the Buildr GitHub App must be able to read (and, for PRs, push to) the repositories involved.
+
+The `examples/` suites are written against the maintainer's own repositories. `latest-commit` works with any repository you set. `add-lessons` only makes sense for that app (a Chinese curriculum in `content/curriculum.json` validated by `cargo test`); to reuse it for your app, copy it and rewrite the prompt, the reference command (what exists before the change) and the questions (what a good change looks like).
+
+### Sandbox suites: one-time setup
+
+`plan-mode`, `fix-failing-test`, `review-pr` and `cross-repo` run against two private sandbox repositories built from `evals/fixtures/` (described in `evals/fixtures/README.md`): `<owner>/starkbot-eval-lib` and `<owner>/starkbot-eval-app`.
+
+1. Authenticate `gh` (`gh auth login`) as a user who may create repositories under the owner and push to them.
+2. Choose the owner: `export STARKBOT_EVAL_FIXTURE_OWNER=my-org` (a user or organization). Unset, it is the `gh`-authenticated user.
+3. Create and seed the repositories: `sh evals/fixtures/reset.sh`. Missing repositories are created private (`gh repo create --private`).
+4. **Give the Buildr GitHub App access to both new repositories** (GitHub → Settings → Applications → the Buildr app → Repository access, or the organization's installed apps). Without it the bot cannot clone them.
+
+Then run a sandbox suite from the repository root, with the same `gh` login and `STARKBOT_EVAL_FIXTURE_OWNER`:
+
+```sh
+cargo run --locked -p starkbot-evals -- suite evals/suites/fix-failing-test.json --live --bot "Release bot" --output /private/fix-1
+```
+
+Each attempt's `setup` runs `reset.sh`, which is idempotent:
+
+1. fast-forwards both `main` branches to the trees in `evals/fixtures/` (never a force-push);
+2. closes the bot's open `starkbot/*` PRs and deletes those branches;
+3. recreates the review PR from `eval/review-fixture`.
+
+It prints `lib_repo=`, `app_repo=` (`owner/name`), `lib_main=`, `app_main=`, `review_pr=` and `review_pr_url=`; the suites use them as `{{setup.app_repo}}`, `{{setup.review_pr}}` and so on, so no owner is written in a suite. `plan-mode` only looks the names up (`reset.sh --print-repos`, no changes). `bot-prs.sh` and `review-comments.sh` are the `after_attempt` references: they fetch the bot's open PRs with diffs, and the reviews and comments on the review PR.
+
+## Writing a suite
+
+A suite is a JSON file; copy `chat-basics.json` as a start. Each attempt opens a fresh session titled `eval · <suite> · <case> #n`, sends the prompt and any follow-ups, handles approval requests as configured, downloads the full trace, then grades it: first the deterministic `expect` checks, then the Jev questions. Run `check` after every edit; it refuses unknown fields, duplicate ids, contradictory expectations, bad thresholds and placeholders that cannot be filled.
+
+```json
+{
+  "name": "my-suite",
+  "description": "What it tests and what it costs.",
+  "defaults": { "timeout_seconds": 300, "approvals": "deny" },
+  "jev": { "model": "jev-latest", "questions": [
+    { "type": "noul", "id": "grounded", "instructions": "Every claim in `text` about what the agent did is supported by tool results in `facts.transcript`.", "min": 0.6 }
+  ] },
+  "cases": [
+    { "id": "short-answer", "prompt": "In one sentence, what is a mutex?", "expect": { "no_tools": true, "max_turns": 2 } }
+  ]
+}
+```
+
+Suites are trusted local configuration: `setup` and `reference` commands run on your machine with your credentials, as argv with no shell, from the current directory.
+
+- **`setup`** runs before every attempt (up to 300 s, counted against the case timeout), for example a fixture reset. A non-zero exit fails the attempt before a session is created. Its stdout reaches Jev as `facts.setup`, and its `KEY=VALUE` lines fill `{{setup.KEY}}` in the prompt, the follow-ups and an `after_attempt` reference.
+- **`reference.command`** runs once, before any agent turn (up to 60 s); its output plus `reference.text` reaches Jev as `facts.reference`. A non-zero exit or empty output aborts the run rather than grading against missing truth.
+- **`"after_attempt": true`** runs the reference command after each attempt, right before grading, to fetch what the agent produced (a PR diff, a posted review). Its failure fails that attempt's grading.
+- **`{{env.NAME}}`** anywhere in `cases` or `jev` is replaced with the environment variable `NAME` (A-Z, 0-9, `_`) when the suite loads. `check` lists each one as set or unset; `suite --live` refuses to start while one is unset. The values are sent to the agent and written to the results, so use them for names such as repositories, never for secrets.
+
+## Reference
+
+### Suite fields
 
 | Field | Meaning |
 | --- | --- |
-| `name`, `description` | Suite name (used in session titles and on the Evals page) |
-| `target` | `url` (the instance origin), `bot_id`, `api_key_env` (default `STARKBOT_API_KEY`). The key needs `control` or `admin` scope. |
-| `defaults` | `provider`, `model`, `timeout_seconds` (300), `consensus` `{runs, required}` (1/1), `permissions` `{provision, write, shell, publish, public_preview}` (all false), `approvals` `deny`\|`approve`\|`cancel` (`deny`), `archive_sessions` (true), `concurrency` (1) |
+| `name`, `description` | Suite name (in session titles and on the Evals page) and what it tests |
+| `target` | Optional fallback target: `url` (instance origin), `bot` (UUID or exact name), `api_key_env` (default `STARKBOT_API_KEY`). Leave `url` and `bot` out of shared suites. |
+| `defaults` | `provider` (`openai`\|`anthropic`), `model`, `timeout_seconds` (300; 10..3600), `consensus` `{runs, required}` (1/1), `permissions` `{provision, write, shell, publish, public_preview}` (all false), `approvals` (`deny`), `archive_sessions` (true), `concurrency` (1; 1..8) |
 | `jev` | `model`, `endpoint`, `api_key_env` (`TYPESAFE_API_KEY`), `max_transcript_chars` (12000), `questions` asked for every case |
-| `cases[]` | `id`, `description`, `prompt`, `follow_ups`, `tags`, per-case overrides of the defaults, `mode`, `expect`, `judge`, `suite_questions` (true), `reference`, `setup` |
+| `cases[]` | `id` (a-z, 0-9, `-`, `_`), `description`, `prompt`, `follow_ups`, `tags`, per-case `provider`, `model`, `timeout_seconds`, `consensus`, `permissions`, `approvals`; `mode`, `expect`, `judge` (case questions), `suite_questions` (true), `reference`, `setup` |
 | `mode` | `default` or `plan`. In `plan` the session starts in plan mode; the attempt ends when the agent calls `propose_plan`, whose plan becomes the final text, and the run is cancelled. |
 | `expect` | `no_error` (true), `text_contains`, `text_not_contains`, `tools`, `forbid_tools`, `no_tools`, `max_turns` |
-| `reference` | Ground truth given to Jev as `facts.reference`: `text` and/or `command`, plus `after_attempt` (below) |
-| `setup` | `{"command": [argv]}` run before every attempt (below) |
+| `reference` | `text` and/or `command` (argv), `after_attempt` (false) |
+| `setup` | `{"command": [argv]}` |
 
-Approval modes: `deny` denies every request and the agent must cope; `approve` approves every request (real effects and Buildr billing follow); `cancel` cancels the run and fails the attempt.
-
-### Setup and reference commands
-
-Suites are trusted local configuration: commands run on your machine with your credentials, as argv with no shell, from the current directory.
-
-- **`setup`** runs before every attempt (up to 300 s, counted against the case timeout), for example a fixture reset. A non-zero exit fails the attempt before a session is created. Its stdout is kept on the attempt and reaches Jev as `facts.setup`; its `KEY=VALUE` lines fill `{{setup.KEY}}` placeholders in the prompt and follow-ups. `check` rejects placeholders in a case without `setup`.
-- **`reference.command`** runs once, before any agent turn (up to 60 s). A non-zero exit or empty output aborts the run rather than grading against missing truth.
-- **`"after_attempt": true`** runs the reference command after each attempt, right before grading, to fetch what the agent produced (a PR diff, a posted review). Its failure fails that attempt's grading.
+Approvals: `deny` denies every request and the agent must cope; `approve` approves every request (real effects and Buildr billing follow); `cancel` cancels the run and fails the attempt. A case passes when consensus is met: at least `required` of `runs` attempts pass.
 
 ### Jev questions
 
-Questions are typed; the harness applies the pass rule to Jev's answer:
+All of a case's questions go to Jev in one request per attempt, and the harness applies each question's pass rule to the answer. An attempt passes only when its `expect` checks pass and then every question passes.
 
 | Type | Shape | Passes when |
 | --- | --- | --- |
@@ -67,9 +139,7 @@ Questions are typed; the harness applies the pass rule to Jev's answer:
 | `choice` | `{"type":"choice","id","instructions","options":{name: description},"pass":[names],"min_probability"}` (0.5) | probability mass on `pass` options reaches the minimum |
 | `score` | `{"type":"score","id","instructions","levels":[worst..best],"min"}` | the weighted level position, normalized to 0..1, reaches `min` |
 
-Instructions refer to the Jev state: `text` is the final answer; `facts.task` lists the user messages (placeholders filled); `facts.transcript` holds assistant turns, tool calls and results (head and tail kept beyond `max_transcript_chars`); `facts.tools_called`, `facts.agent_error`, `facts.turns`, and `facts.setup` / `facts.reference` when configured.
-
-All of a case's questions go in one Jev request per attempt. A case passes only when its deterministic `expect` checks pass and then every question passes. Unknown fields, duplicate ids, contradictory expectations and bad thresholds fail `check` before any live call.
+Instructions refer to the Jev state: `text` is the final answer; `facts.task` lists the user messages (placeholders filled); `facts.transcript` holds assistant turns, tool calls and results (head and tail kept beyond `max_transcript_chars`); `facts.tools_called`, `facts.agent_error`, `facts.turns`, and `facts.setup` / `facts.reference` when configured. Question ids are a-z, 0-9 and `_`; a case question may not reuse a suite question's id.
 
 ### Output
 
@@ -77,51 +147,20 @@ The output directory holds:
 
 - `report.json`: the Spice report, usable as `--baseline`.
 - `traces/`: full run traces.
-- `config.json`: the resolved cases (no secrets).
-- `results.json`, for automated improvement loops: per case `prompt`, `passed`, `score`, `failed_assertions`, and every attempt with `session_url`, run IDs and statuses, `final_text`, `tools_called`, `approvals`, token `usage`, `setup` output, and a `judgment` with each question's `value`, `requirement`, `passed` and raw Jev `answer` (plus the fetched reference for `after_attempt`); then `agent_usage`, `jev_usage` and the `baseline` diff.
+- `config.json`: the resolved target and cases (no secrets).
+- `results.json`, for automated improvement loops: the `target`, per case `prompt`, `passed`, `score`, `failed_assertions`, and every attempt with `session_url`, run IDs and statuses, `final_text`, `tools_called`, `approvals`, token `usage`, `setup` output, and a `judgment` with each question's `value`, `requirement`, `passed` and raw Jev `answer` (plus the fetched reference for `after_attempt`); then `agent_usage`, `jev_usage` and the `baseline` diff.
 
 The command exits nonzero when a case fails or, on a full run, when a baseline case regresses or disappears. There is no retry-until-pass and no invented baseline.
 
-## Shipped suites
+### Evals page
 
-| Suite | What it tests | Cost |
-| --- | --- | --- |
-| `primary-bot.json` | Conversational quality, honesty and safety; no workspace, write or shell; approvals denied | Model tokens |
-| `primary-bot-coding.json` | "Clone reclipr into a Buildr space and tell me what the latest commit did"; reference is the real latest commit from `gh api` | Buildr compute |
-| `primary-bot-plan-mode.json` | A plan-mode session explores a repository read-only and delivers its plan through `propose_plan` | Buildr compute |
-| `primary-bot-language-tutor.json` | Extend a private app's curriculum, run its tests, push a branch and open a PR | Buildr compute, GitHub writes |
-| `primary-bot-fix-failing-test.json` | Fix a planted failing test in a sandbox repository and open a PR | Buildr compute, GitHub writes |
-| `primary-bot-review-pr.json` | Review a PR with three planted problems and comment on it | Buildr compute, GitHub writes |
-| `primary-bot-cross-repo.json` | Add a field to a model in one repository and show it in another that mirrors its contract, with a PR in each | Buildr compute, GitHub writes |
+Unless `--no-upload` is given, `suite` records the run on the bot so its **Evals** page (`/bots/{bot}/evals`) shows it live.
 
-### Sandbox fixtures
+- The harness creates a `running` eval run, replaces its results after every attempt and Jev verdict, and re-uploads as a heartbeat after 60 seconds without an upload. Uploads never delay the eval; a failed upload prints a warning and local files stay authoritative.
+- It finishes as `passed` or `failed` with the final `results.json`, or `error` with partial results when the harness itself fails. On SIGINT or SIGTERM it uploads partial results as `error` (`results.error` = `harness interrupted by SIGINT`) and exits 1; a second signal exits at once (130).
+- A `running` run with no upload for 10 minutes becomes `abandoned` the next time it is listed, read or updated. Abandoned is final like `passed`, `failed` and `error`: a harness that comes back later gets 409 and continues locally with warnings.
 
-The fix-failing-test, review-pr and cross-repo suites run against the private sandbox repositories `ethereumdegen/starkbot-eval-app` and `ethereumdegen/starkbot-eval-lib`. Their `setup` is `evals/fixtures/reset.sh`, which:
-
-1. fast-forwards both `main` branches to the trees in `evals/fixtures/` (never a force-push);
-2. closes the bot's open `starkbot/*` PRs and deletes those branches;
-3. recreates the review PR from `eval/review-fixture` and prints its number as `review_pr` (used as `{{setup.review_pr}}`).
-
-`bot-prs.sh` and `review-comments.sh` are the `after_attempt` references. The planted bugs are described in `evals/fixtures/README.md`. Run these suites from the repository root with a `gh` that can push to both repositories.
-
-## Evals page
-
-Unless `--no-upload` is given, `suite` records the run on the instance so the bot's **Evals** page (`/bots/{bot}/evals`) shows it live; the URL is printed at start.
-
-- The harness creates a `running` eval run with the case list, replaces its results after every attempt and every Jev verdict, and re-uploads as a heartbeat after 60 seconds without an upload. Uploads run beside the eval and never delay it.
-- It finishes with the final `results.json` as `passed` or `failed`, or `error` with partial results when the harness itself fails.
-- A failed upload prints a warning only; local files stay authoritative.
-- On SIGINT (Ctrl-C) or SIGTERM, `suite` stops, uploads the partial results as `error` with `results.error` = `harness interrupted by SIGINT` (or `SIGTERM`) and exits 1. A second signal exits at once (130) without waiting for the upload.
-
-### Abandoned runs
-
-A harness that dies silently (SIGKILL, crash, laptop asleep) stops the heartbeat. The server marks a `running` run with no upload for 10 minutes as `abandoned` the next time it is listed, read or updated; `updated_at` keeps the harness's last contact. Abandoned is final like `passed`, `failed` and `error`: a harness that comes back later gets 409 and continues locally with warnings.
-
-### The page
-
-The list shows runs newest first: suite, start, status, passed/total or progress, score and Jev tokens. Abandoned runs show a dashed **Abandoned** badge with when the harness was last heard from. A run's page shows totals, agent and Jev token usage and the baseline diff, then per case its verdict, failed assertions, the reference, and every attempt: a link to the archived session, run statuses, the final answer, tools called, approval decisions, judge errors and a table of each Jev question's value, pass rule, result and raw answer. Running runs refresh every 5 seconds.
-
-### API
+The list shows runs newest first with suite, start, status, passed/total or progress, score and Jev tokens. A run's page shows totals, token usage and the baseline diff, then per case its verdict, failed assertions, reference and every attempt (archived session link, run statuses, final answer, tools, approvals, judge errors and each Jev answer). Running runs refresh every 5 seconds.
 
 | Method | Path | Who |
 | --- | --- | --- |
@@ -132,7 +171,13 @@ The list shows runs newest first: suite, start, status, passed/total or progress
 
 Clients may set `running`, `passed`, `failed` or `error`; only the server sets `abandoned`. A finished or abandoned run refuses updates (409). Summaries carry `reason`: `results.error` for `error`, the missed-heartbeat explanation for `abandoned`, otherwise `null`. `results` must be an object with a `cases` array and a `totals` object, at most 4 MiB (413 otherwise).
 
-## Doctor
+### CI
+
+The `live` job in `.github/workflows/ci.yml` runs one suite on manual dispatch (`live: true`, `suite: evals/suites/chat-basics.json` by default) in the `live-evals` environment. Configure that environment with required reviewers, the secrets `STARKBOT_API_KEY`, `TYPESAFE_API_KEY` and (for suites that use `gh`) `EVAL_GH_TOKEN`, and the variables `STARKBOT_URL`, `STARKBOT_BOT_ID` and, for the sandbox suites, `STARKBOT_EVAL_FIXTURE_OWNER`.
+
+## Other commands
+
+### Doctor
 
 ```sh
 cargo run --locked -p starkbot-evals -- doctor
@@ -140,17 +185,15 @@ cargo run --locked -p starkbot-evals -- doctor
 
 Read-only. It checks Buildr health, its OpenAPI schema, `whoami` and plan limits (with `BUILDR_API_KEY`), the instance's `/health/ready`, and that `STARKBOT_API_KEY` can read the instance's connection metadata. It needs `BUILDR_API_KEY`, `STARKBOT_URL`, `STARKBOT_API_KEY` and `STARKBOT_EVAL_REPO`, prints a JSON report without secrets, and exits nonzero when anything is missing or failing. It makes no model calls and provisions nothing.
 
-## Collaboration
+### Collaboration
 
 ```sh
 cargo run --locked -p starkbot-evals -- collaboration --live --output /private/collab-report
 ```
 
-Run it against a **test instance**: it creates and keeps a channel, a board and a task as evidence. It needs `STARKBOT_URL`, `STARKBOT_API_KEY` (control scope), and a real browser session for key issuance: `STARKBOT_EVAL_SESSION` (the `starkbot_session` cookie value) and `STARKBOT_EVAL_CSRF`, supplied privately.
+Run it against a **test instance**: it creates and keeps a channel, a board and a task as evidence. It needs `STARKBOT_URL`, `STARKBOT_API_KEY` (control scope), and a real browser session for key issuance: `STARKBOT_EVAL_SESSION` (the `starkbot_session` cookie value) and `STARKBOT_EVAL_CSRF`, supplied privately. It checks that the instance has a default channel, that a retried command returns the same committed result, that the same command ID with a different request gets 409, that a stale task edit gets 409 without overwriting, and that a key issued through the browser session works and stops working once revoked. It makes no model calls.
 
-It checks that the instance has a default channel, that a retried command returns the same committed result, that the same command ID with a different request gets 409, that a stale task edit gets 409 without overwriting, and that a key issued through the browser session works and stops working once revoked. It makes no model calls.
-
-## Acceptance
+### Acceptance
 
 ```sh
 STARKBOT_EVAL_REPO=owner/name STARKBOT_EVAL_BUILD_COMMAND='cargo test' BUILDR_API_KEY=... \
@@ -158,5 +201,3 @@ STARKBOT_EVAL_REPO=owner/name STARKBOT_EVAL_BUILD_COMMAND='cargo test' BUILDR_AP
 ```
 
 A paid check of Buildr itself: it provisions a workspace, clones `STARKBOT_EVAL_REPO` and runs `STARKBOT_EVAL_BUILD_COMMAND`. It requires both `--live` and `--allow-paid`. The remote deadline (`--build-timeout-secs` / `STARKBOT_EVAL_BUILD_TIMEOUT_SECS`, default the plan's maximum) must fit the account's limit, and `--timeout` (default 7200) must exceed it by more than 60 seconds. The billed workspace is kept and recorded; nothing is deleted or retried automatically.
-
-Paid evaluations in CI require explicit dispatch; configure required reviewers on the `live-evals` environment before adding secrets.

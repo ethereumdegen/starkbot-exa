@@ -101,11 +101,14 @@ pub async fn drive(state: AppState, session: starkbot_core::Session, fence: Fenc
         Ok(()) => outcome,
         Err(error) => Err(error),
     };
-    // The heartbeat keeps the lease renewed through the final commit.
+    // The heartbeat keeps the lease renewed through the final commit. The final text and
+    // error are redacted with the run's set, including secrets it injected.
     let finalization = if state.shutdown.is_cancelled() {
         Ok(())
     } else {
-        finish(&state, session.id, &fence, outcome, over_budget).await
+        let mut finishing = state.clone();
+        finishing.config = runtime.config();
+        finish(&finishing, session.id, &fence, outcome, over_budget).await
     };
     heartbeat.stop().await;
     // Shutdown leaves running work recoverable; uncertain in-flight mutations are inspected before replay.
@@ -134,13 +137,17 @@ pub(crate) async fn run_tools(fence: &Fence, remote_available: bool, mode: Sessi
     Ok(tools)
 }
 /// Tools a run may call. Plan mode keeps read-only exploration, workspace lifecycle
-/// (still policy/approval-gated), todo/task/skill, and adds `propose_plan`.
+/// (still policy/approval-gated), todo/task/skill, and adds `propose_plan`. With Buildr,
+/// `secrets_list` names the Secrets Store entries shell tools may inject (not in plan
+/// mode, which cannot use secrets).
 pub(crate) fn tools_for_run(
     remote_available: bool,
     mode: SessionMode,
 ) -> Vec<starkbot_core::ToolDefinition> {
     let mut tools = if remote_available {
-        starkbot_buildr::ToolExecutor::definitions()
+        let mut remote = starkbot_buildr::ToolExecutor::definitions();
+        remote.push(crate::secret_use::definition());
+        remote
     } else {
         Vec::new()
     };
@@ -211,6 +218,8 @@ mod tests {
             "never modify other checkouts from shell",
             "doc comments, names and messages match what the code actually does",
             "before concluding a change is already on main",
+            "call secrets_list",
+            "request them by name in the secrets argument",
         ] {
             assert!(guidance.contains(expected), "missing: {expected}");
         }
@@ -226,14 +235,14 @@ mod tests {
         for kept in ["read", "glob", "grep", "git", "workspace_status", "workspace_create", "workspace_wake", "repo_clone", "todo", "task", "skill", "propose_plan", "pull_request_read"] {
             assert!(plan.iter().any(|name| name == kept), "plan mode keeps {kept}");
         }
-        for dropped in ["write", "edit", "bash", "build", "test", "serve", "serve_stop", "preview", "expose", "fetch", "render", "publish_repository", "publication_snapshot", "workspace_hibernate", "pull_request", "pull_request_review"] {
+        for dropped in ["write", "edit", "bash", "build", "test", "serve", "serve_stop", "preview", "expose", "fetch", "render", "publish_repository", "publication_snapshot", "workspace_hibernate", "pull_request", "pull_request_review", "secrets_list"] {
             assert!(!plan.iter().any(|name| name == dropped), "plan mode drops {dropped}");
         }
         let default = names(SessionMode::Default);
-        assert!(default.iter().any(|name| name == "write") && default.iter().any(|name| name == "skill"));
+        assert!(default.iter().any(|name| name == "write") && default.iter().any(|name| name == "skill") && default.iter().any(|name| name == "secrets_list"));
         assert!(!default.iter().any(|name| name == "propose_plan"));
         let no_remote: Vec<String> = super::tools_for_run(false, SessionMode::Default).into_iter().map(|tool| tool.name).collect();
-        assert!(!no_remote.iter().any(|name| name == "write") && no_remote.iter().any(|name| name == "skill"));
+        assert!(!no_remote.iter().any(|name| name == "write" || name == "secrets_list") && no_remote.iter().any(|name| name == "skill"));
         assert!(super::plan_allows("propose_plan", &Permission::PlanApproval) && super::plan_allows("repo_clone", &Permission::Write));
         assert!(super::plan_allows("read", &Permission::Read) && !super::plan_allows("write", &Permission::Write) && !super::plan_allows("git", &Permission::Write));
     }

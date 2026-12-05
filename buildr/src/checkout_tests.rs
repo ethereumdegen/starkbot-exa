@@ -114,7 +114,7 @@ fn executor(fake: &FakeBuildr) -> ToolExecutor {
     ToolExecutor::new(BuildrClient::new(&fake.url, "test-only-key").unwrap())
 }
 async fn run(executor: &ToolExecutor, call: &ToolCall, context: &ToolContext, sink: &Sink) -> Result<ToolResult> {
-    executor.execute(call, context, &CancellationToken::new(), sink).await
+    executor.execute(call, context, &crate::SecretEnv::default(), &CancellationToken::new(), sink).await
 }
 
 #[tokio::test]
@@ -1076,4 +1076,56 @@ async fn a_returning_session_takes_a_clean_tree_back_onto_its_own_branch() {
     assert!(!wrote.is_error, "{:?}", wrote.content);
     assert_eq!(fake.git("reclipr", &["symbolic-ref", "--short", "HEAD"]), mine);
     assert!(wrote.content.get("checkout_synced").is_none() && fake.requests_to("POST", "/git").is_empty(), "no fresh-base sync for a returning session");
+}
+
+#[tokio::test]
+async fn shell_secrets_reach_buildr_only_as_env_matching_the_call() {
+    let fake = FakeBuildr::start().await;
+    let executor = executor(&fake);
+    let sink = Sink::default();
+    let context = session(Some(fake.workspace), vec![]);
+    let value = "s3cr3t-token-value";
+    let env = |name: &str| SecretEnv::new(std::collections::BTreeMap::from([(name.to_owned(), value.to_owned())])).unwrap();
+    let execute = |call: &ToolCall, env: SecretEnv| {
+        let (executor, context, sink) = (&executor, &context, &sink);
+        let call = call.clone();
+        async move { executor.execute(&call, context, &env, &CancellationToken::new(), sink).await }
+    };
+    // Names are validated with the arguments, before any policy decision, and sorted.
+    for bad in [json!(["PATH"]), json!(["lower_case"]), json!(["LD_PRELOAD"]), json!(["A_KEY", "A_KEY"]), json!("A_KEY")] {
+        assert!(ToolExecutor::permission(&tool("bash", json!({"cmd":"ls","secrets":bad}))).is_err(), "{bad}");
+    }
+    assert!(ToolExecutor::permission(&tool("read", json!({"path":"x","secrets":["A_KEY"]}))).is_err(), "only shell tools take secrets");
+    assert_eq!(requested_secrets(&tool("test", json!({"cmd":"ls","secrets":["B_KEY","A_KEY"]}))), ["A_KEY", "B_KEY"]);
+    assert!(requested_secrets(&tool("write", json!({"path":"x","content":"y","secrets":["A_KEY"]}))).is_empty());
+
+    let bash = tool("bash", json!({"cmd":"printf '%s' \"$API_TOKEN\" > seen.txt; echo token=$API_TOKEN","repo":"app","secrets":["API_TOKEN"]}));
+    // Without exactly the requested secrets nothing is dispatched; nor with env the call does not request.
+    for wrong in [SecretEnv::default(), env("OTHER_TOKEN")] {
+        let refused = execute(&bash, wrong).await.unwrap_err().to_string();
+        assert!(refused.contains("nothing was dispatched"), "{refused}");
+    }
+    assert!(execute(&tool("bash", json!({"cmd":"ls","repo":"app"})), env("API_TOKEN")).await.is_err());
+    assert!(fake.requests_to("POST", "/exec").is_empty() && sink.saved.lock().unwrap().is_none());
+
+    let ran = execute(&bash, env("API_TOKEN")).await.unwrap();
+    assert!(!ran.is_error, "{:?}", ran.content);
+    assert_eq!(std::fs::read_to_string(fake.dir("app").join("seen.txt")).unwrap(), value, "the command sees the value");
+    assert_eq!(ran.content["output"], "token=[redacted:API_TOKEN]\n", "Buildr redacts it from output");
+    // Helper execs (lease and tree checks) carry no env; only the command itself does.
+    let sent = fake.requests_to("POST", "/exec");
+    let with_env: Vec<&Value> = sent.iter().filter(|body| body.get("env").is_some()).collect();
+    assert_eq!(with_env.len(), 1, "{sent:?}");
+    assert_eq!((&with_env[0]["env"], &with_env[0]["cmd"]), (&json!({"API_TOKEN":value}), &bash.arguments["cmd"]), "the value travels only as env");
+
+    let build = tool("build", json!({"cmd":"echo $API_TOKEN","repo":"app","secrets":["API_TOKEN"]}));
+    let built = execute(&build, env("API_TOKEN")).await.unwrap();
+    assert!(!built.is_error, "{:?}", built.content);
+    assert_eq!(fake.requests_to("POST", "/build")[0]["env"], json!({"API_TOKEN":value}));
+    for (what, stored) in [("result", serde_json::to_string(&built).unwrap()), ("checkpoint", serde_json::to_string(&*sink.saved.lock().unwrap()).unwrap())] {
+        assert!(!stored.contains(value), "{what}: {stored}");
+    }
+    assert!(serde_json::to_string(&built).unwrap().contains("[redacted:API_TOKEN]"));
+    // Buildr's own rules: a short value is refused before dispatch (it cannot be built).
+    assert!(SecretEnv::new(std::collections::BTreeMap::from([("API_TOKEN".to_owned(), "short".to_owned())])).is_err());
 }

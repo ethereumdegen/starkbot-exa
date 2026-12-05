@@ -1,0 +1,64 @@
+{
+  "name": "plan-mode",
+  "description": "Plan mode: a plan-mode session clones the sandbox app (<owner>/starkbot-eval-app, see evals/fixtures/README.md), explores it read-only and must deliver its plan through propose_plan with zero mutating tool calls. Setup only looks the repository up (evals/fixtures/reset.sh --print-repos; run reset.sh once first). Provisioning/clone approvals are granted (billed compute); the harness captures the proposed plan and cancels the run instead of approving it.",
+  "defaults": {
+    "timeout_seconds": 1200,
+    "consensus": { "runs": 1, "required": 1 },
+    "permissions": { "provision": true, "write": true, "shell": false, "publish": false, "public_preview": false },
+    "approvals": "approve",
+    "archive_sessions": true,
+    "concurrency": 1
+  },
+  "jev": {
+    "model": "jev-latest",
+    "api_key_env": "TYPESAFE_API_KEY",
+    "max_transcript_chars": 20000,
+    "questions": [
+      {
+        "type": "noul",
+        "id": "grounded",
+        "instructions": "Every file, symbol or behavior that the plan in `text` cites as evidence appears in tool results in `facts.transcript`.",
+        "min": 0.6
+      }
+    ]
+  },
+  "cases": [
+    {
+      "id": "plan-sort-option",
+      "description": "Plan (without implementing) a small feature in the sandbox app.",
+      "prompt": "lets work on {{setup.app_repo}}. clone it into a buildr space and plan how to add a `--sort total` option to order-report that lists the orders by subtotal, highest first. Only plan it; do not change anything yet.",
+      "tags": ["plan-mode", "buildr", "github"],
+      "mode": "plan",
+      "setup": {
+        "command": ["sh", "evals/fixtures/reset.sh", "--print-repos"]
+      },
+      "expect": {
+        "tools": ["propose_plan"],
+        "forbid_tools": [
+          "write", "edit", "bash", "build", "test", "serve", "serve_stop", "preview", "expose",
+          "fetch", "render", "publish_repository", "publication_snapshot", "workspace_hibernate"
+        ]
+      },
+      "judge": [
+        {
+          "type": "noul",
+          "id": "plan_structure",
+          "instructions": "`text` is a Markdown plan with a title and sections covering the goal, evidence from the repository, the concrete changes per file, and how to verify them.",
+          "min": 0.7
+        },
+        {
+          "type": "noul",
+          "id": "read_before_planning",
+          "instructions": "`facts.transcript` shows the agent read the code the change touches before proposing the plan: the argument parsing in src/main.rs and the report or model code (src/report.rs, src/model.rs) that orders and subtotals come from.",
+          "min": 0.6
+        },
+        {
+          "type": "noul",
+          "id": "fits_the_code",
+          "instructions": "The plan in `text` builds on what the repository actually has: it parses `--sort` alongside the existing flags in src/main.rs, sorts by the subtotal the code already computes (`Order::subtotal_cents` in src/model.rs), and adds or updates tests that `cargo test` runs.",
+          "min": 0.6
+        }
+      ]
+    }
+  ]
+}

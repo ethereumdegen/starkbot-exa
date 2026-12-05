@@ -336,6 +336,7 @@ async fn known_job_cancellation_does_not_relaunch_or_claim_remote_kill() {
         .execute(
             &call("test", json!({"cmd":"never relaunch"})),
             &context(id),
+            &crate::SecretEnv::default(),
             &cancel,
             &sink,
         )
@@ -368,7 +369,7 @@ async fn dispatching_checkpoint_refuses_replay_and_completed_checkpoint_replays_
     let c = call("bash", json!({"cmd":"never relaunch"}));
     assert!(
         executor
-            .execute(&c, &context(id), &CancellationToken::new(), &sink)
+            .execute(&c, &context(id), &crate::SecretEnv::default(), &CancellationToken::new(), &sink)
             .await
             .unwrap_err()
             .downcast_ref::<IndeterminateError>()
@@ -379,7 +380,7 @@ async fn dispatching_checkpoint_refuses_replay_and_completed_checkpoint_replays_
     );
     assert_eq!(
         executor
-            .execute(&c, &context(id), &CancellationToken::new(), &sink)
+            .execute(&c, &context(id), &crate::SecretEnv::default(), &CancellationToken::new(), &sink)
             .await
             .unwrap()
             .content["cached"],
@@ -446,13 +447,7 @@ async fn recovered_detached_job_only_polls_existing_id() {
     let executor = ToolExecutor::new(
         BuildrClient::new(&format!("http://{address}"), "test-only-key").unwrap(),
     );
-    let result = executor
-        .execute(
-            &call("build", json!({"cmd":"must not be launched again"})),
-            &context(id),
-            &CancellationToken::new(),
-            &sink,
-        )
+    let result = executor.execute(&call("build", json!({"cmd":"must not be launched again"})), &context(id), &crate::SecretEnv::default(), &CancellationToken::new(), &sink)
         .await
         .unwrap();
     assert!(!result.is_error);
@@ -572,8 +567,7 @@ async fn timed_out_upstream_job_retains_unknown_disposition_and_job_id_on_replay
         BuildrClient::new(&format!("http://{address}"), "test-only-key").unwrap(),
     );
     let c = call("test", json!({"cmd":"must not relaunch"}));
-    let result = executor
-        .execute(&c, &context(id), &CancellationToken::new(), &sink)
+    let result = executor.execute(&c, &context(id), &crate::SecretEnv::default(), &CancellationToken::new(), &sink)
         .await
         .unwrap();
     assert!(result.is_error);
@@ -584,8 +578,7 @@ async fn timed_out_upstream_job_retains_unknown_disposition_and_job_id_on_replay
     assert_eq!(result.remote_job_id, Some(job.to_string()));
     assert_eq!(result.content["remote_exit_observed"], false);
     assert_eq!(result.content["remote_cancelled"], false);
-    let replay = executor
-        .execute(&c, &context(id), &CancellationToken::new(), &sink)
+    let replay = executor.execute(&c, &context(id), &crate::SecretEnv::default(), &CancellationToken::new(), &sink)
         .await
         .unwrap();
     assert_eq!(replay.disposition, result.disposition);
@@ -620,13 +613,7 @@ async fn application_fetch_get_failures_are_semantically_indeterminate() {
         let sink = Events {
             saved: Mutex::new(None),
         };
-        let result = executor
-            .execute(
-                &call("fetch", json!({"path":"/app-action"})),
-                &context(id),
-                &CancellationToken::new(),
-                &sink,
-            )
+        let result = executor.execute(&call("fetch", json!({"path":"/app-action"})), &context(id), &crate::SecretEnv::default(), &CancellationToken::new(), &sink)
             .await
             .unwrap_err();
         assert!(result.downcast_ref::<IndeterminateError>().is_some());
@@ -664,13 +651,7 @@ async fn workspace_readiness_waits_for_provisioning_without_recreating() {
     let sink = Events {
         saved: Mutex::new(None),
     };
-    let result = executor
-        .execute(
-            &call("workspace_status", json!({})),
-            &context(id),
-            &CancellationToken::new(),
-            &sink,
-        )
+    let result = executor.execute(&call("workspace_status", json!({})), &context(id), &crate::SecretEnv::default(), &CancellationToken::new(), &sink)
         .await
         .unwrap();
     assert_eq!(result.content["status"], "ready");
@@ -783,13 +764,7 @@ async fn recovery_distinguishes_stopped_tracking_from_proven_no_launch() {
         let executor = ToolExecutor::new(
             BuildrClient::new(&format!("http://{address}"), "test-only-key").unwrap(),
         );
-        let result = executor
-            .execute(
-                &call("build", json!({"cmd":"must never relaunch"})),
-                &context(id),
-                &CancellationToken::new(),
-                &sink,
-            )
+        let result = executor.execute(&call("build", json!({"cmd":"must never relaunch"})), &context(id), &crate::SecretEnv::default(), &CancellationToken::new(), &sink)
             .await
             .unwrap();
         assert!(result.is_error);
@@ -981,13 +956,7 @@ async fn empty_workspace_creation_omits_fake_repository_and_branch() {
     let sink = Events {
         saved: Mutex::new(None),
     };
-    let result = executor
-        .execute(
-            &call("workspace_create", json!({})),
-            &binding,
-            &CancellationToken::new(),
-            &sink,
-        )
+    let result = executor.execute(&call("workspace_create", json!({})), &binding, &crate::SecretEnv::default(), &CancellationToken::new(), &sink)
         .await
         .unwrap();
     assert!(!result.is_error);

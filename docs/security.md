@@ -88,7 +88,14 @@ Buildr, OpenAI and Anthropic connections are instance-level, one live per kind, 
 
 ### Secrets Store
 
-Each user has a personal vault (`/secrets`) of named values, encrypted with AES-256-GCM under `SECRET_STORE_ENCRYPTION_KEY`. Values are write-only: the API returns metadata only. A vault reaches a bot only through an explicit grant (scope `metadata` or `use`, optional expiry, one per vault and bot), made by someone who manages that bot. All secret and grant routes are browser-only. At present no agent tool reads vault values.
+Each user has a personal vault (`/secrets`) of named values, encrypted with AES-256-GCM under `SECRET_STORE_ENCRYPTION_KEY` (the vault, entry id and name bound as associated data). Values are write-only: the API returns metadata only. A vault reaches a bot only through an explicit grant (scope `metadata` or `use`, optional expiry, one per vault and bot), made by someone who manages that bot; a grant stops counting when it expires or is revoked, or while its owner is disabled or a viewer. All secret and grant routes are browser-only.
+
+How a bot uses a granted secret ([agent.md](agent.md#secrets-in-commands)):
+
+- **Names only to the model.** `secrets_list` returns names, descriptions and whether each entry is usable (`use` scope and a valid, unreserved environment variable name). No tool returns a value.
+- **Exact approval, every time.** A `bash`, `build`, `test` or `serve` call naming `secrets` always pauses for a human's exact-action approval, which shows the names and binds each entry's id and version into the digest. Instance policy and auto mode never grant secret use; plan mode refuses it.
+- **Decrypted only at dispatch.** Inside the dispatch checkpoint the server re-resolves the grant, decrypts the entries and records one `secret_access_audit` row per entry (secret, bot, run, tool call, approval, approver, time). The values travel to Buildr only in the request body's `env`; Buildr exports them in the script it sends on stdin, never in a URL, the recorded command or its run tables, and refuses reserved names (`PATH`, `HOME`, `LD_*`, …) and values outside 8–16384 bytes.
+- **Redacted twice.** Buildr replaces each value with `[redacted:NAME]` in command output, run rows and logs. Independently, the values join the run's redaction set: tool results, events, messages, stored context, checkpoints and the final text are scrubbed, and a resumed run reloads the set from its audit rows. Redaction only matches the value as written; a command can still transform and print it (for example base64), so approve only commands you trust with the secret. An approved command has the secret in its environment and can send it anywhere its network reaches.
 
 ### Encryption keys
 

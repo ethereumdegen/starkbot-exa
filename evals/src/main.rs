@@ -6,6 +6,7 @@ mod ledger;
 mod reporter;
 mod suite;
 mod suite_config;
+mod target;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use http::HttpApi;
@@ -62,6 +63,12 @@ enum Command {
         /// New private result directory. Parent directory must already exist.
         #[arg(long)]
         output: PathBuf,
+        /// Instance origin; beats STARKBOT_URL, which beats the suite's target.url.
+        #[arg(long)]
+        url: Option<String>,
+        /// Bot UUID or exact name; beats STARKBOT_BOT_ID, which beats the suite's target.bot.
+        #[arg(long)]
+        bot: Option<String>,
         /// report.json from an earlier run; regressions fail this run.
         #[arg(long)]
         baseline: Option<PathBuf>,
@@ -373,6 +380,8 @@ async fn main() {
             config,
             live,
             output,
+            url,
+            bot,
             baseline,
             cases,
             no_upload,
@@ -384,6 +393,7 @@ async fn main() {
                 live,
                 cases,
                 upload: !no_upload,
+                target: target::Overrides { url, bot },
             })
             .await
         }

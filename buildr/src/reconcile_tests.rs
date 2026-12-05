@@ -67,8 +67,7 @@ fn execs(fake: &FakeBuildr, op: &str) -> usize {
     fake.exec_ops().iter().filter(|o| *o == op).count()
 }
 async fn run(fake: &FakeBuildr, call: &ToolCall, journal: &Journal) -> Result<ToolResult> {
-    ToolExecutor::new(BuildrClient::new(&fake.url, "test-only-key").unwrap())
-        .execute(call, &holder(fake.workspace), &CancellationToken::new(), journal)
+    ToolExecutor::new(BuildrClient::new(&fake.url, "test-only-key").unwrap()).execute(call, &holder(fake.workspace), &crate::SecretEnv::default(), &CancellationToken::new(), journal)
         .await
 }
 fn sha(content: &str) -> String {
@@ -262,8 +261,7 @@ async fn an_interrupted_reconciliation_resumes_by_reading_the_file_back() {
     let mut lost = holder(fake.workspace);
     lost.checkouts[0].lease_session_id = Some(Uuid::new_v4());
     let journal = Journal::resuming(saved(true));
-    let unleased = ToolExecutor::new(BuildrClient::new(&fake.url, "test-only-key").unwrap())
-        .execute(&call("write", json!({"path":"notes.md","content":"notes\n","expected_sha256":sha("rewritten\n")})), &lost, &CancellationToken::new(), &journal)
+    let unleased = ToolExecutor::new(BuildrClient::new(&fake.url, "test-only-key").unwrap()).execute(&call("write", json!({"path":"notes.md","content":"notes\n","expected_sha256":sha("rewritten\n")})), &lost, &crate::SecretEnv::default(), &CancellationToken::new(), &journal)
         .await
         .unwrap();
     assert!(unleased.is_error && unleased.content["state"] == "unapplied", "{}", unleased.content);

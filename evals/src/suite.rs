@@ -1,12 +1,13 @@
 //! `starkbot-evals check|suite`: JSON-configured Spice suites against a bot's
 //! Agent Chat, graded by deterministic assertions and Jev questions.
 use crate::{
-    http::HttpApi,
     bot_agent::BotAgent,
+    http::HttpApi,
     jev_judge::{self, JevJudge},
     ledger::{AttemptRecord, Ledger},
     reporter::{Reporter, Signals},
     suite_config::{Reference, ResolvedCase, Setup, SuiteConfig},
+    target::{self, BOT_ENV, URL_ENV},
 };
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -40,6 +41,24 @@ pub fn check(path: &Path) -> Result<()> {
         "  {} cases, at most {attempts} attempts / {messages} agent turns / {judged} Jev requests",
         cases.len()
     );
+    match (&config.target.url, &config.target.bot) {
+        (None, None) => println!(
+            "  target: none in the file; suite --live takes --url/--bot or {URL_ENV}/{BOT_ENV}"
+        ),
+        (url, bot) => println!(
+            "  target in the file: url {}, bot {} (--url/--bot and {URL_ENV}/{BOT_ENV} take precedence)",
+            url.as_deref().unwrap_or("(unset)"),
+            bot.as_deref().unwrap_or("(unset)")
+        ),
+    }
+    for (name, set) in &config.env {
+        let state = if *set {
+            "set"
+        } else {
+            "UNSET (suite --live needs it)"
+        };
+        println!("  env {name}: {state}");
+    }
     for case in &cases {
         println!(
             "  - {} (consensus {}/{}, {} follow-ups, {} Jev questions, approvals {:?})",
@@ -62,6 +81,8 @@ pub struct SuiteArgs {
     pub cases: Vec<String>,
     /// Upload progress and results to the target bot's evals API (bot Evals page).
     pub upload: bool,
+    /// `--url`/`--bot`; they beat the environment and the suite's `target`.
+    pub target: target::Overrides,
 }
 
 fn select(config: &SuiteConfig, wanted: &[String]) -> Result<Vec<ResolvedCase>> {
@@ -205,6 +226,10 @@ pub async fn run(args: SuiteArgs) -> Result<()> {
         );
     }
     let config = SuiteConfig::load(&args.config)?;
+    config.require_env()?;
+    let selected = target::select(&args.target, &config.target, |name| {
+        std::env::var(name).ok()
+    })?;
     let mut cases = select(&config, &args.cases)?;
     for case in &mut cases {
         if let Some(reference) = case.reference.as_ref().filter(|r| !r.after_attempt) {
@@ -234,13 +259,18 @@ pub async fn run(args: SuiteArgs) -> Result<()> {
         .map(|path| SuiteReport::load_from_file(path))
         .transpose()
         .context("--baseline must be a readable report.json from an earlier run")?;
-    let api = HttpApi::new(config.target.url.clone(), key).await?;
-    let bot = config.target.bot_id;
-    api.request::<Value>("GET", &format!("/bots/{bot}"), None)
+    let api = HttpApi::new(selected.url.value.clone(), key)
         .await
-        .with_context(|| format!("bot {bot} is not on the target instance"))?;
-
-    let target = json!({"url": config.target.url, "bot_id": bot});
+        .with_context(|| {
+            format!(
+                "connect to {} (from {})",
+                selected.url.value, selected.url.source
+            )
+        })?;
+    let resolved = selected.resolve(&api).await?;
+    println!("target: {}", resolved.describe());
+    let bot = resolved.bot.id;
+    let target = resolved.json();
     private_directory(&args.output)?;
     fs::create_dir(args.output.join("traces"))?;
     write_json(
@@ -263,15 +293,14 @@ pub async fn run(args: SuiteArgs) -> Result<()> {
     };
     if let Some(reporter) = &reporter {
         println!(
-            "live results: {}/bots/{}/evals/{}",
-            config.target.url.trim_end_matches('/'),
-            config.target.bot_id,
+            "live results: {}/bots/{bot}/evals/{}",
+            resolved.origin(),
             reporter.id()
         );
     }
     let agent = Arc::new(BotAgent {
         api,
-        bot_id: config.target.bot_id,
+        bot_id: bot,
         suite: config.name.clone(),
         cases: cases
             .iter()

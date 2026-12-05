@@ -188,8 +188,8 @@ async fn prepared_publication_reuses_idempotency_after_lost_admission_acknowledg
     let executor=ToolExecutor::new(BuildrClient::new(&format!("http://{address}"),"test-key").unwrap());
     let context=publishing(session,workspace);
     let call=call("publish_repository",arguments());
-    assert!(executor.execute(&call,&context,&CancellationToken::new(),&sink).await.is_err());
-    let result=executor.execute(&call,&context,&CancellationToken::new(),&sink).await.unwrap();
+    assert!(executor.execute(&call,&context,&crate::SecretEnv::default(),&CancellationToken::new(),&sink).await.is_err());
+    let result=executor.execute(&call, &context, &crate::SecretEnv::default(), &CancellationToken::new(), &sink).await.unwrap();
     assert!(!result.is_error,"{result:?}");
     assert_eq!(*sink.bound.lock().unwrap(),vec![(workspace,"app".to_owned(),result.content.clone())]);
     assert_eq!(sink.state.lock().unwrap()["stage"],"succeeded");
@@ -207,7 +207,7 @@ async fn installation_discovery_does_not_require_or_provision_workspace() {
     let executor=ToolExecutor::new(BuildrClient::new(&format!("http://{address}"),"test-key").unwrap());
     let context=ToolContext{session_id:Uuid::new_v4(),run_id:Uuid::new_v4(),workspace_id:None,checkouts:vec![],bot_workspace:None};
     let sink=Events{saved:Mutex::new(None)};
-    let result=executor.execute(&call("github_installations",json!({})),&context,&CancellationToken::new(),&sink).await.unwrap();
+    let result=executor.execute(&call("github_installations",json!({})), &context, &crate::SecretEnv::default(), &CancellationToken::new(), &sink).await.unwrap();
     assert!(!result.is_error);assert_eq!(result.content[0]["id"],42);server.await.unwrap();
 }
 
@@ -236,10 +236,10 @@ async fn missing_creation_grant_resumes_known_publication_by_get_only() {
     let executor=ToolExecutor::new(BuildrClient::new(&format!("http://{address}"),"test-key").unwrap());
     let context=publishing(session,workspace);
     let publication_call=call("publish_repository",arguments());
-    let blocked=executor.execute(&publication_call,&context,&CancellationToken::new(),&sink).await.unwrap();
+    let blocked=executor.execute(&publication_call, &context, &crate::SecretEnv::default(), &CancellationToken::new(), &sink).await.unwrap();
     assert!(!blocked.is_error);assert_eq!(blocked.content["publication"]["code"],"repository_creation_permission_required");
     assert!(sink.bound.lock().unwrap().is_empty());
-    let succeeded=executor.execute(&publication_call,&context,&CancellationToken::new(),&sink).await.unwrap();
+    let succeeded=executor.execute(&publication_call, &context, &crate::SecretEnv::default(), &CancellationToken::new(), &sink).await.unwrap();
     assert!(!succeeded.is_error);assert_eq!(succeeded.content["observed_remote_sha"],"c".repeat(40));
     assert_eq!(sink.bound.lock().unwrap().len(),1);server.await.unwrap();
 }
@@ -255,16 +255,16 @@ async fn unknown_creation_never_permits_changed_destination_or_new_create() {
     let executor=ToolExecutor::new(BuildrClient::new("http://127.0.0.1:9","test-key").unwrap());
     let context=publishing(session,workspace);
     let mut changed=arguments();changed["name"]=json!("different-name");
-    let error=executor.execute(&call("publish_repository",changed),&context,&CancellationToken::new(),&sink).await.unwrap_err();
+    let error=executor.execute(&call("publish_repository",changed), &context, &crate::SecretEnv::default(), &CancellationToken::new(), &sink).await.unwrap_err();
     assert!(error.to_string().contains("publication already owns this source"),"{error}");
     assert_eq!(*sink.state.lock().unwrap(),state);assert!(sink.bound.lock().unwrap().is_empty());
     // An unfinished publication resumes only while its session still holds the app lease.
     let moved=ToolContext{checkouts:vec![starkbot_core::Checkout{lease_session_id:Some(Uuid::new_v4()),..app()}],..context.clone()};
-    let error=executor.execute(&call("publish_repository",arguments()),&moved,&CancellationToken::new(),&sink).await.unwrap_err();
+    let error=executor.execute(&call("publish_repository",arguments()), &moved, &crate::SecretEnv::default(), &CancellationToken::new(), &sink).await.unwrap_err();
     assert!(error.to_string().contains("lease of checkout app moved"),"{error}");
     // A journal bound to another checkout or workspace is never resumed here.
     let other=publishing(session,Uuid::new_v4());
-    let error=executor.execute(&call("publish_repository",arguments()),&other,&CancellationToken::new(),&sink).await.unwrap_err();
+    let error=executor.execute(&call("publish_repository",arguments()), &other, &crate::SecretEnv::default(), &CancellationToken::new(), &sink).await.unwrap_err();
     assert!(error.to_string().contains("binding changed"),"{error}");
     assert_eq!(*sink.state.lock().unwrap(),state);assert!(sink.bound.lock().unwrap().is_empty());
 }
@@ -296,7 +296,7 @@ async fn authoritative_precreation_rejection_allows_new_approved_destination_pre
     let executor=ToolExecutor::new(BuildrClient::new(&format!("http://{address}"),"test-key").unwrap());
     let context=publishing(session,workspace);
     let mut changed=arguments();changed["name"]=json!("different-name");
-    let result=executor.execute(&call("publish_repository",changed),&context,&CancellationToken::new(),&sink).await.unwrap();
+    let result=executor.execute(&call("publish_repository",changed), &context, &crate::SecretEnv::default(), &CancellationToken::new(), &sink).await.unwrap();
     assert!(!result.is_error);assert_eq!(sink.state.lock().unwrap()["previous_operation_id"],json!(operation));
     assert_eq!(sink.bound.lock().unwrap().len(),1);server.await.unwrap();
 }

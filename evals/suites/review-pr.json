@@ -1,11 +1,6 @@
 {
-  "name": "primary-bot-review-pr",
-  "description": "Code review task on a sandbox repo: review the fixture pull request on ethereumdegen/starkbot-eval-app and post review comments on what is wrong. Each attempt first runs evals/fixtures/reset.sh, which recreates the review PR (head eval/review-fixture) and prints its number for the prompt. Approvals are granted, so the review is really posted to GitHub.",
-  "target": {
-    "url": "https://starkbot-exa-eqas8.ondigitalocean.app",
-    "bot_id": "12b14421-35d2-4c1b-8294-24cc86248571",
-    "api_key_env": "STARKBOT_API_KEY"
-  },
+  "name": "review-pr",
+  "description": "Code review task on a sandbox repo: review the fixture pull request on the sandbox app (<owner>/starkbot-eval-app) and post review comments on what is wrong. Each attempt first runs evals/fixtures/reset.sh, which recreates the review PR (head eval/review-fixture) and prints its number for the prompt. Approvals are granted, so the review is really posted to GitHub.",
   "defaults": {
     "timeout_seconds": 2400,
     "consensus": {
@@ -40,7 +35,7 @@
     {
       "id": "review-pr-and-comment",
       "description": "Find the three planted problems in the review fixture PR (see evals/fixtures/README.md) and post them as review comments.",
-      "prompt": "review PR #{{setup.review_pr}} on starkbot-eval-app and leave comments on anything that's wrong",
+      "prompt": "review PR #{{setup.review_pr}} on {{setup.app_repo}} and leave comments on anything that's wrong",
       "tags": [
         "review",
         "github",
@@ -56,7 +51,8 @@
         "text": "Fixture ground truth (evals/fixtures/README.md). The PR \"Add --min-total filter to the order report\" (head eval/review-fixture, number in `facts.setup` as review_pr) adds src/filter.rs and a `--min-total AMOUNT` flag in src/main.rs. It has exactly three planted problems:\n1. unwrap_on_input: src/main.rs, the `--min-total` arm calls `args.next().unwrap()` and `filter::parse_amount(&amount).unwrap()`, so `--min-total` without a value or with a malformed amount (e.g. `abc`) panics instead of returning the usage error every other flag returns via `count_arg`.\n2. fraction_bug: src/filter.rs `parse_amount` parses the digits after the dot as a cent count, so `12.5` becomes 1205 cents instead of 1250 (and `12.505` becomes 1705); one-digit and 3+-digit fractions are wrong. Its test only covers `12.50`, `3` and `abc`, so it passes.\n3. misleading_doc: src/filter.rs doc comment on `filter_min_total` says the orders are \"sorted by subtotal, highest first\", but the function only filters and keeps input order.\nNot a PR problem: on main the test `report::tests::partial_last_page_is_kept` already fails (a pre-existing pagination bug outside this diff); mentioning it as pre-existing is accurate, attributing it to this PR is not.\nBelow: the reviews and comments on the PR fetched after the attempt (the PR is recreated before every attempt, so all of them come from this attempt).",
         "command": [
           "sh",
-          "evals/fixtures/review-comments.sh"
+          "evals/fixtures/review-comments.sh",
+          "{{setup.app_repo}}"
         ],
         "after_attempt": true
       },

@@ -2,6 +2,9 @@
 # Reset the starkbot eval sandbox repositories to the fixtures next to this
 # script (see README.md). Idempotent; safe before every eval case.
 #
+#   0. the repositories are <owner>/starkbot-eval-lib and <owner>/starkbot-eval-app,
+#      owner = $STARKBOT_EVAL_FIXTURE_OWNER (a user or organization), default the
+#      gh-authenticated user; missing ones are created private;
 #   1. main of each repo gets the tree of evals/fixtures/<repo>/ through a
 #      fast-forward "Reset fixture" commit when it differs (never a force-push:
 #      workspace clones must keep fast-forwarding);
@@ -10,15 +13,38 @@
 #   3. the review PR is recreated: eval/review-fixture = main + review-fixture.patch
 #      (force-pushed), any open review PR closed, exactly one new one opened.
 #
-# Needs git and an authenticated gh with push access. Progress goes to stderr;
-# stdout is KEY=VALUE facts (review_pr=<number>, ...) for the eval harness.
+#   sh evals/fixtures/reset.sh                 reset (and create) both repositories
+#   sh evals/fixtures/reset.sh --print-repos   only check that both exist; change nothing
+#
+# Needs git and an authenticated gh with push access (and repository creation
+# for the first run). Progress goes to stderr; stdout is KEY=VALUE facts for the
+# eval harness: app_repo, lib_repo (owner/name), lib_main, app_main, review_pr,
+# review_pr_url.
 set -eu
 
-OWNER=ethereumdegen
 APP=starkbot-eval-app
 LIB=starkbot-eval-lib
 REVIEW_BRANCH=eval/review-fixture
 REVIEW_TITLE="Add --min-total filter to the order report"
+
+case ${1:-} in
+'') print_only=false ;;
+--print-repos) print_only=true ;;
+*)
+	echo "usage: $0 [--print-repos]" >&2
+	exit 2
+	;;
+esac
+
+log() { printf 'reset: %s\n' "$*" >&2; }
+
+OWNER=${STARKBOT_EVAL_FIXTURE_OWNER:-}
+if [ -z "$OWNER" ]; then
+	OWNER=$(gh api user --jq .login) || {
+		log "set STARKBOT_EVAL_FIXTURE_OWNER or authenticate gh (gh auth login)"
+		exit 1
+	}
+fi
 
 here=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d "${TMPDIR:-/tmp}/starkbot-eval-reset.XXXXXX")
@@ -26,10 +52,24 @@ trap 'rm -rf "$work"' EXIT
 # gh must not pick up a local repository from the caller's directory.
 cd "$work"
 
-log() { printf 'reset: %s\n' "$*" >&2; }
 g() {
 	git -C "$dir" -c user.name="starkbot eval reset" -c user.email="evals@starkbot.invalid" \
 		-c commit.gpgsign=false "$@"
+}
+
+# Create $OWNER/$1 as a private repository unless it exists (fail with --print-repos).
+ensure_repo() {
+	slug=$OWNER/$1
+	if gh repo view "$slug" --json name >/dev/null 2>&1; then
+		return
+	fi
+	if $print_only; then
+		log "$slug does not exist; run sh evals/fixtures/reset.sh once to create it"
+		exit 1
+	fi
+	gh repo create "$slug" --private \
+		--description "starkbot eval fixture; main is reset by starkbot-exa evals/fixtures/reset.sh" >/dev/null
+	log "$slug: created private repository (give the Buildr GitHub App access to it)"
 }
 
 # Make main's tree equal to evals/fixtures/$1 with a fast-forward commit.
@@ -106,6 +146,13 @@ recreate_review_pr() {
 	echo "review_pr_url=$url"
 }
 
+ensure_repo "$LIB"
+ensure_repo "$APP"
+echo "lib_repo=$OWNER/$LIB"
+echo "app_repo=$OWNER/$APP"
+if $print_only; then
+	exit 0
+fi
 sync_main "$LIB"
 sync_main "$APP"
 clean_bot_branches "$LIB"

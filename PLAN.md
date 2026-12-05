@@ -121,7 +121,7 @@ CLI uses project-scoped keys/profiles and `STARKBOT_PROJECT_ID` (a bot's agent-c
 
 Tauri bundles the shared web UI and enforces an enumerated project HTTP/SSE/WebSocket allowlist. Native keys cannot mutate browser-only membership/invitation/credential endpoints or open an arbitrary local execution bridge. Packaging/signing/interactive desktop acceptance is independent of transport tests.
 
-The user's `spice-framework` is pinned to `v0.3.0`. Evaluations use real project APIs and independently observed remote evidence. `collaboration --live` targets an already authorized isolated project, gated by exact `STARKBOT_EVAL_ISOLATED_PROJECT == STARKBOT_PROJECT_ID`; it retains its own fixtures and makes no model calls. Capability and remote-coding evaluations are JSON suites (`check`, `suite`; e.g. `evals/suites/primary-bot-coding.json`) run against a bot's Agent Chat with Jev judges. Paid provision/build acceptance is separately explicit; no fabricated baseline or retry-until-pass.
+The user's `spice-framework` is pinned to `v0.3.0`. Evaluations use real project APIs and independently observed remote evidence. `collaboration --live` targets an already authorized isolated project, gated by exact `STARKBOT_EVAL_ISOLATED_PROJECT == STARKBOT_PROJECT_ID`; it retains its own fixtures and makes no model calls. Capability and remote-coding evaluations are JSON suites (`check`, `suite`; e.g. `evals/suites/chat-basics.json`) run against a bot's Agent Chat with Jev judges. Paid provision/build acceptance is separately explicit; no fabricated baseline or retry-until-pass.
 
 ## 9. Greenfield operation and deployment
 

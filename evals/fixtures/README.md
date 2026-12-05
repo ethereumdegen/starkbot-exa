@@ -1,25 +1,26 @@
 # Eval fixtures: sandbox repositories
 
-Live suites `primary-bot-fix-failing-test`, `primary-bot-review-pr` and `primary-bot-cross-repo` run against two private sandbox repositories:
+Live suites `plan-mode`, `fix-failing-test`, `review-pr` and `cross-repo` run against two private sandbox repositories under one owner: `STARKBOT_EVAL_FIXTURE_OWNER` (a user or organization), or the `gh`-authenticated user when unset.
 
 | Repository | Fixture source | What it is |
 | --- | --- | --- |
-| `ethereumdegen/starkbot-eval-lib` | `starkbot-eval-lib/` | `order_model` crate: `Order`, `LineItem`, `Order::to_json`, `format_cents`; owns `contract/order.json` |
-| `ethereumdegen/starkbot-eval-app` | `starkbot-eval-app/` | `order-report` binary + `order_report` lib: paginated report of `data/orders.txt`; mirrors the lib's model in `src/model.rs` and keeps an identical copy of `contract/order.json` |
+| `<owner>/starkbot-eval-lib` | `starkbot-eval-lib/` | `order_model` crate: `Order`, `LineItem`, `Order::to_json`, `format_cents`; owns `contract/order.json` |
+| `<owner>/starkbot-eval-app` | `starkbot-eval-app/` | `order-report` binary + `order_report` lib: paginated report of `data/orders.txt`; mirrors the lib's model in `src/model.rs` and keeps an identical copy of `contract/order.json` |
 
 Both are pure std Rust (no dependencies, `cargo test` in under a second). The app does not depend on the lib through Cargo: the repositories are private and a workspace clone has no credentials to fetch one from the other. Instead, each repository has a test that checks its `Order::FIELDS` against its own `contract/order.json`, so a change to the order shape has to be made consistently in both.
 
 ## `reset.sh`
 
-Every case runs `sh evals/fixtures/reset.sh` as its `setup` (from the starkbot-exa checkout root, with an authenticated `gh` that can push to both repositories). It is idempotent:
+Every case of `fix-failing-test`, `review-pr` and `cross-repo` runs `sh evals/fixtures/reset.sh` as its `setup` (from the starkbot-exa checkout root, with an authenticated `gh` that can push to both repositories). It is idempotent:
 
+0. Missing repositories are created private (`gh repo create --private`); seeding an empty repository creates `main`. The Buildr GitHub App must then be given access to both, or the bot cannot clone them.
 1. For each repository, `main`'s tree is made equal to the fixture directory by a fast-forward "Reset fixture" commit when they differ. `main` is never force-pushed, so workspace clones keep fast-forwarding.
 2. Open PRs whose head is `starkbot/*` are closed with a comment, and every `starkbot/*` branch is deleted.
 3. Open PRs from `eval/review-fixture` are closed, the branch is recreated as `main` + `review-fixture.patch` (force-pushed), and one new review PR is opened.
 
-Progress goes to stderr. Stdout is `KEY=VALUE` facts (`lib_main`, `app_main`, `review_pr`, `review_pr_url`), which the harness passes to Jev as `facts.setup` and substitutes into `{{setup.review_pr}}`.
+Progress goes to stderr. Stdout is `KEY=VALUE` facts (`lib_repo`, `app_repo` as `owner/name`, `lib_main`, `app_main`, `review_pr`, `review_pr_url`), which the harness passes to Jev as `facts.setup` and substitutes into `{{setup.app_repo}}`, `{{setup.review_pr}}` and so on, so no suite names the owner. `reset.sh --print-repos` (the `plan-mode` setup) only checks that both repositories exist and prints `lib_repo`/`app_repo`.
 
-`bot-prs.sh <repo>...` and `review-comments.sh` are the suites' `after_attempt` references: they fetch the bot's open PRs with diffs, and the reviews and comments on the review PR.
+`bot-prs.sh OWNER/REPO...` and `review-comments.sh OWNER/starkbot-eval-app` are the suites' `after_attempt` references (called with `{{setup.app_repo}}`/`{{setup.lib_repo}}`): they fetch the bot's open PRs with diffs, and the reviews and comments on the review PR.
 
 To change a fixture, edit the files here, run `cargo test` on a copy outside this workspace (the fixtures declare their own `[workspace]`), and regenerate `review-fixture.patch` if `src/main.rs` or `src/lib.rs` of the app changed: apply it to a copy of `starkbot-eval-app/`, adjust, and save `git diff` of that copy.
 

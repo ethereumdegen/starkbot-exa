@@ -26,8 +26,10 @@
 //! are retried (twice, after 1 s and 4 s), never a mutation. A 504 HTML page that
 //! App Platform substituted for a 5xx is judged by its `x-do-orig-status`. No external URL fetch tool is
 //! exposed; approved remote shell may use its own network authority explicitly.
+pub mod env;
 mod tools;
-pub use tools::{RemoteEvents, ToolExecutor, approval_target, repo_scoped, resolve_checkout, targeted_checkout, valid_repo};
+pub use env::SecretEnv;
+pub use tools::{RemoteEvents, ToolExecutor, approval_target, repo_scoped, requested_secrets, resolve_checkout, targeted_checkout, valid_repo};
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 

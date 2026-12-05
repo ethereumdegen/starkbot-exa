@@ -5,7 +5,7 @@ import { ErrorNotice } from './state';
 
 /** Run approvals: `propose_plan` gets a plan review card, everything else the exact-action approve/deny row
  *  (`adopt_checkout` with a summary of the uncommitted changes being adopted, `pull_request_review` with the
- *  review body and inline comments to be posted). */
+ *  review body and inline comments to be posted; a shell call injecting Secrets Store entries names them). */
 export function AgentApprovals({approvals, region, dialog, closeDialog, error, busy, canWrite, run, resolve, openPlan}: {
  approvals: Approval[]; region: RefObject<HTMLElement | null>; dialog: boolean; closeDialog: () => void; error: string; busy: boolean; canWrite: boolean;
  /** Runs a page-level action (busy state + error notice). */
@@ -19,12 +19,19 @@ export function AgentApprovals({approvals, region, dialog, closeDialog, error, b
    {approval.tool_call.name === 'adopt_checkout' ? <AdoptionSummary approval={approval}/> : approval.tool_call.name === 'pull_request_review' ? <ReviewSummary approval={approval}/> : <>
    <h3>{approval.status === 'pending' ? 'Approval needed' : `Action approval · ${approval.status}`}</h3>
    <p><strong>{approval.tool_call.name}</strong> · expires {date(approval.expires_at)}</p></>}
+   {secretNames(approval).length > 0 && <p className="agent-approval-secrets">Uses secrets: {secretNames(approval).join(', ')}</p>}
    {approval.tool_call.name === 'publish_repository' && <p>Approves publishing the workspace's <code>app</code> checkout to a new GitHub repository: Git initialization, staging and commit, creation of the repository and push of the exact source snapshot below. Private unless visibility explicitly says public; public makes this source visible to everyone. Provisioning consent does not approve publication.</p>}
    <details open={approval.status === 'pending'}><summary>Exact action details</summary><pre>{pretty(approval.tool_call.arguments)}</pre>{approval.tool_call.name === 'publish_repository' && <><p>Target checkout, workspace and owned publication branch</p><pre>{pretty(approval.binding)}</pre></>}</details>
    {approval.status === 'pending' && canWrite && <div className="inline-actions">{[true, false].map(approved => <button className={approved ? 'primary' : ''} key={String(approved)} disabled={busy} onClick={() => run(() => resolve(approval, {approved}))}>{approved ? 'Approve this exact action' : 'Deny'}</button>)}</div>}
    {approval.status === 'pending' && !canWrite && <p className="muted">A member with write access must resolve this approval.</p>}
   </section>)}
  </section>;
+}
+
+/** Secrets Store names a call injects as environment variables (`binding.secrets`, part of the approved digest). */
+function secretNames(approval: Approval): string[] {
+ const secrets = (approval.binding as {secrets?: {name?: unknown}[]} | null | undefined)?.secrets;
+ return Array.isArray(secrets) ? secrets.map(secret => secret?.name).filter((name): name is string => typeof name === 'string') : [];
 }
 
 /** A checkout with uncommitted changes this session asks to adopt: orphaned (no lease holder) or left by an idle session (`previous`). */

@@ -47,7 +47,7 @@ mod tests {
     /// `prompts.ron` parses and describes exactly the backend-owned tools.
     #[test]
     fn prompts_describe_exactly_the_backend_tools() {
-        let tools: BTreeSet<String> = [crate::skills::definition(), crate::worker::propose_plan_definition()]
+        let tools: BTreeSet<String> = [crate::skills::definition(), crate::worker::propose_plan_definition(), crate::secret_use::definition()]
             .into_iter().map(|tool| tool.name).collect();
         assert_eq!(PROMPTS.tools.keys().cloned().collect::<BTreeSet<_>>(), tools);
         assert!(PROMPTS.run_start.contains("{workspace}"));

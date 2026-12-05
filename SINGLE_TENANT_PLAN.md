@@ -32,7 +32,7 @@ Branch `single-tenant-sqlite`. Production (`main`, multi-tenant Postgres) is unt
 
 ## SQLite conventions (all code follows these)
 
-- **Pools:** one writer pool with exactly 1 connection and a read-only read pool (`db::Db`). Every transaction that writes starts with `BEGIN IMMEDIATE` on the writer pool (`Db::write`), so writes are serialized and never fail with a lock upgrade (`SQLITE_BUSY`). Reads that must see a consistent snapshot use one read transaction (`Db::read`). PRAGMAs: `journal_mode=WAL`, `synchronous=NORMAL`, `foreign_keys=ON`, `busy_timeout=5000`. Migrations (`backend/migrations/0001_single_tenant.sql`) run at boot on the writer.
+- **Pools:** one writer pool with exactly 1 connection and a read-only read pool (`db::Db`). Every transaction that writes starts with `BEGIN IMMEDIATE` on the writer pool (`Db::write`), so writes are serialized and never fail with a lock upgrade (`SQLITE_BUSY`). Reads that must see a consistent snapshot use one read transaction (`Db::read`). PRAGMAs: `journal_mode=WAL`, `synchronous=NORMAL`, `foreign_keys=ON`, `busy_timeout=5000`. Migrations (`backend/migrations/`: the fresh schema `0001_single_tenant.sql`, then additive ones such as `0002_secret_use_audit.sql`, never edited once released) run at boot on the writer.
 - **Never nest writers:** the writer has one connection, so opening a second write transaction, or calling futureauth (which uses the writer pool), while holding one waits until the 30 s acquire timeout.
 - **Short write transactions:** never hold the writer across network I/O (already a rule). The scheduler heartbeat must not be starved: keep each write transaction small.
 - **Row locks** (`FOR UPDATE`, `FOR SHARE`, `SKIP LOCKED`, advisory locks) disappear: the single writer serializes everything. Re-check invariants (fence token, status, version) inside the write transaction instead. `store::command_lock` and `collaboration::lock_resource` therefore have no SQLite equivalent; drop their calls.
@@ -174,6 +174,8 @@ Every user sees every bot. A bot's manager is an admin, or its creator while the
 | PUT / DELETE | `/api/v3/bots/{bot_id}/secrets/grant` | bot manager, browser | `{scope: metadata|use, expires_at?}` (one grant per vault and bot) / revoke |
 
 Instance stream events: `bot.created`, `bot.updated`.
+
+Agent use (`secret_use.rs`, migration `0002_secret_use_audit.sql`): a grant counts while unrevoked, unexpired and its vault owner is an enabled non-viewer. `secrets_list` (backend tool, Read; not in plan mode) lists granted names with `usable` (`use` scope, Buildr env name rule, unique across granted vaults). `bash`/`build`/`test`/`serve` take `secrets`; such a call always needs an exact approval (never policy or auto mode; refused in plan mode), whose binding carries `secrets: [{name, secret_id, key_version}]`. The dispatch checkpoint re-resolves, decrypts, writes one `secret_access_audit` row per entry (`operation='use'`, `call_id`, `approval_id`, `user_id` = approver) and adds the values to `RunRuntime`'s redaction config; `integrations::state_for_run` reloads them from the audit rows for a resumed run. Tool checkpoints are stored through `store::mask_secrets`. Values reach Buildr only as the request's `env`.
 
 ### Skills (`skills.rs`)
 

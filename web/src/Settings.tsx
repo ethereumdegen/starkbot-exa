@@ -88,10 +88,10 @@ function SessionManagement() {
 /** How to drive one bot's Agent Chat with an API key, plus the caller's keys. */
 export function BotApiKeys() {
   const {bot,base,root}=useBotScope();const origin=serverOrigin();
-  const env=`STARKBOT_URL=${origin}\nSTARKBOT_API_KEY=sbe_…   # the key shown once below`;
+  const env=`STARKBOT_URL=${origin}\nSTARKBOT_BOT_ID=${bot.id}\nSTARKBOT_API_KEY=sbe_…   # the key shown once below`;
   return <main className="workspace page settings-page"><header className="page-header"><div><div className="eyebrow">Bot API</div><h1>API keys</h1><p>Keys let scripts, the starkbot CLI and the eval harness use {bot.name}'s Agent Chat as you. They are yours, not the bot's: they work for every bot and never grant more than your role.</p></div><Link to={`${root}/agent`}>Back to Agent Chat</Link></header>
     <section className="settings-card"><h2>Use a key</h2><dl className="key-facts"><dt>Bot ID</dt><dd><code>{bot.id}</code></dd><dt>Agent Chat API base</dt><dd><code>{`${origin}${base}`}</code></dd></dl>
-      <p className="muted">Send <code>Authorization: Bearer &lt;key&gt;</code>. For evals, set the suite's <code>target.bot_id</code> to the bot ID and export:</p><pre>{env}</pre></section>
+      <p className="muted">Send <code>Authorization: Bearer &lt;key&gt;</code>. For evals, export these (<code>STARKBOT_BOT_ID</code> also takes the bot's exact name) and run, for example, <code>cargo run -p starkbot-evals -- suite evals/suites/chat-basics.json --live --output DIR</code>:</p><pre>{env}</pre></section>
     <ApiKeys/>
   </main>;
 }

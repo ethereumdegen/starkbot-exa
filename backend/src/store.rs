@@ -161,6 +161,25 @@ pub fn sanitize(value: &Value, config: &Config) -> Value {
         value
     }
 }
+/// `value` with every exact occurrence of a `secrets` entry in its strings replaced by
+/// `[REDACTED]`; nothing is truncated or reshaped, so durable recovery state (tool
+/// checkpoints) stays replayable while never holding a secret value.
+pub fn mask_secrets(value: &Value, secrets: &[String]) -> Value {
+    match value {
+        Value::String(s) => {
+            let mut out = s.clone();
+            for secret in secrets.iter().filter(|secret| !secret.is_empty()) {
+                if out.contains(secret.as_str()) {
+                    out = out.replace(secret.as_str(), "[REDACTED]");
+                }
+            }
+            Value::String(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(|item| mask_secrets(item, secrets)).collect()),
+        Value::Object(map) => Value::Object(map.iter().map(|(key, item)| (key.clone(), mask_secrets(item, secrets))).collect()),
+        other => other.clone(),
+    }
+}
 pub fn sanitize_call(call: &ToolCall, config: &Config) -> ToolCall {
     ToolCall {
         id: redact_text(&call.id, config),
@@ -785,7 +804,8 @@ pub async fn approval_binding(
         .bind(db::id(run_id))
         .fetch_one(&mut *tx)
         .await?;
-    let mut binding = json!({"bot_id":row.uuid("bot_id")?,"session_id":context.session_id,
+    let bot_id = row.uuid("bot_id")?;
+    let mut binding = json!({"bot_id":bot_id,"session_id":context.session_id,
         "workspace_id":context.workspace_id,
         "owned_publication_branch":format!("starkbot/{}",context.session_id),
         "user_id":row.opt_uuid("user_id")?,"user_version":row.try_get::<Option<i64>,_>("user_version")?,
@@ -798,6 +818,11 @@ pub async fn approval_binding(
     let target = starkbot_buildr::approval_target(call, context);
     if !target.is_null() {
         binding["target"] = target;
+    }
+    // The exact Secrets Store entries a shell call injects. Absent without `secrets`.
+    let secrets = starkbot_buildr::requested_secrets(call);
+    if !secrets.is_empty() {
+        binding["secrets"] = crate::secret_use::binding(tx, bot_id, &secrets).await?;
     }
     Ok(binding)
 }

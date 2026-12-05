@@ -6,6 +6,7 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     path::{Path, PathBuf},
     process::Command,
     sync::{Arc, Mutex},
@@ -61,6 +62,9 @@ pub struct SimState {
     /// More workspaces of the account in `GET /workspaces`, after the simulated one; their
     /// `GET /workspaces/{id}/repos` is not served (404).
     pub other_workspaces: Vec<Value>,
+    /// Return `env` values unredacted, as a Buildr that failed to redact them would,
+    /// so tests can prove the runtime's own redaction.
+    pub leak_env: bool,
 }
 
 /// A transient Buildr failure of one exec (as when the workspace exec fails upstream):
@@ -108,6 +112,7 @@ impl FakeBuildr {
             runs: Vec::new(),
             exec_faults: Vec::new(),
             other_workspaces: Vec::new(),
+            leak_env: false,
         }));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -261,19 +266,23 @@ async fn serve(mut socket: TcpStream, workspace: Uuid, state: Arc<Mutex<SimState
             "execution":{"async_builds":true,"per_run_timeouts":true,"restart_tracking":true},
             "entitlement":{"build_timeout_secs":600,"exec_timeout_secs":60},
         })),
-        ("POST", p) if p == format!("{base}/build") || p == format!("{base}/test") => {
-            let mut run = exec(&root, body["repo"].as_str().unwrap(), body["cmd"].as_str().unwrap());
-            let succeeded = run["exit_code"] == 0;
-            run["id"] = json!(Uuid::new_v4());
-            run["workspace_id"] = json!(workspace);
-            run["kind"] = json!(&p[base.len() + 1..]);
-            run["status"] = json!(if succeeded { "succeeded" } else { "failed" });
-            run["disposition"] = json!("process_exited");
-            run["tracking_state"] = json!("complete");
-            run["deadline_at"] = json!((chrono::Utc::now() + chrono::Duration::minutes(10)).to_rfc3339());
-            state.lock().unwrap().runs.push(run.clone());
-            Some(run)
-        }
+        ("POST", p) if p == format!("{base}/build") || p == format!("{base}/test") => match env(&body) {
+            Err(message) => return refuse(&mut socket, 400, &message).await,
+            Ok(env) => {
+                let mut run = exec(&root, body["repo"].as_str().unwrap(), body["cmd"].as_str().unwrap(), &env);
+                redact(&mut run, &env, state.lock().unwrap().leak_env);
+                let succeeded = run["exit_code"] == 0;
+                run["id"] = json!(Uuid::new_v4());
+                run["workspace_id"] = json!(workspace);
+                run["kind"] = json!(&p[base.len() + 1..]);
+                run["status"] = json!(if succeeded { "succeeded" } else { "failed" });
+                run["disposition"] = json!("process_exited");
+                run["tracking_state"] = json!("complete");
+                run["deadline_at"] = json!((chrono::Utc::now() + chrono::Duration::minutes(10)).to_rfc3339());
+                state.lock().unwrap().runs.push(run.clone());
+                Some(run)
+            }
+        },
         ("GET", p) if p.starts_with(&format!("{base}/runs/")) => {
             let id = &p[format!("{base}/runs/").len()..];
             state.lock().unwrap().runs.iter().find(|run| run["id"] == id).cloned()
@@ -326,6 +335,10 @@ async fn serve(mut socket: TcpStream, workspace: Uuid, state: Arc<Mutex<SimState
         }
         ("POST", p) if p == format!("{base}/exec") => {
             let (dir, cmd) = (body["repo"].as_str().unwrap(), body["cmd"].as_str().unwrap());
+            let env = match env(&body) {
+                Ok(env) => env,
+                Err(message) => return refuse(&mut socket, 400, &message).await,
+            };
             let op = exec_op(cmd);
             let not_ready = {
                 let s = state.lock().unwrap();
@@ -342,15 +355,13 @@ async fn serve(mut socket: TcpStream, workspace: Uuid, state: Arc<Mutex<SimState
             };
             if let Some((status, applied, message)) = failure {
                 if applied {
-                    exec(&root, dir, cmd);
+                    exec(&root, dir, cmd, &env);
                 }
-                let error = json!({"error":message}).to_string();
-                let _ = socket
-                    .write_all(format!("HTTP/1.1 {status} Failure\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{error}", error.len()).as_bytes())
-                    .await;
-                return;
+                return refuse(&mut socket, status, &message).await;
             }
-            Some(exec(&root, dir, cmd))
+            let mut output = exec(&root, dir, cmd, &env);
+            redact(&mut output, &env, state.lock().unwrap().leak_env);
+            Some(output)
         }
         ("POST", p) if p == format!("{base}/git") => {
             let dir = body["repo"].as_str().unwrap();
@@ -554,9 +565,37 @@ fn exec_op(cmd: &str) -> String {
     })
 }
 
+/// A JSON error response, as Buildr refuses a request.
+async fn refuse(socket: &mut TcpStream, status: u16, message: &str) {
+    let error = json!({"error":message}).to_string();
+    let _ = socket
+        .write_all(format!("HTTP/1.1 {status} Failure\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{error}", error.len()).as_bytes())
+        .await;
+}
+
+/// The request's `env` under Buildr's rules (the adapter's own [`crate::env`] checks),
+/// or the 400 message, which names the variable but never its value.
+fn env(body: &Value) -> Result<BTreeMap<String, String>, String> {
+    let env: BTreeMap<String, String> = match body.get("env") {
+        None => return Ok(BTreeMap::new()),
+        Some(value) => serde_json::from_value(value.clone()).map_err(|_| "env must be an object of strings".to_owned())?,
+    };
+    crate::env::SecretEnv::new(env.clone()).map_err(|error| error.to_string())?;
+    Ok(env)
+}
+
+/// Buildr replaces every env value in command output with `[redacted:NAME]`, longest first.
+fn redact(result: &mut Value, env: &BTreeMap<String, String>, leak: bool) {
+    let Some(output) = result["output"].as_str().filter(|_| !leak) else { return };
+    let mut values: Vec<(&String, &String)> = env.iter().collect();
+    values.sort_by_key(|(_, value)| std::cmp::Reverse(value.len()));
+    let redacted = values.into_iter().fold(output.to_owned(), |text, (name, value)| text.replace(value.as_str(), &format!("[redacted:{name}]")));
+    result["output"] = json!(redacted);
+}
+
 /// Helper commands run the real helper with only its cwd identity mapped; any
-/// other command runs in `/bin/sh` inside the local checkout directory.
-fn exec(root: &Path, dir: &str, cmd: &str) -> Value {
+/// other command runs in `/bin/sh` inside the local checkout directory with `env`.
+fn exec(root: &Path, dir: &str, cmd: &str, env: &BTreeMap<String, String>) -> Value {
     let local = root.join(dir);
     let output = if let Some(data) = helper_data(cmd) {
         let query: Value = serde_json::from_slice(&STANDARD.decode(data).unwrap()).unwrap();
@@ -579,6 +618,7 @@ fn exec(root: &Path, dir: &str, cmd: &str) -> Value {
             .args(["-c", cmd])
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
+            .envs(env)
             .current_dir(&local)
             .output()
             .unwrap()

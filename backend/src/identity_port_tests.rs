@@ -223,7 +223,7 @@ async fn restarting_on_the_same_data_dir_keeps_data_credentials_and_keys() {
     assert_eq!(ok(&f, "GET", "/api/v3/me", Auth::Key(&key), None).await["credential"]["scope"], "control", "the API key survives");
     let channel = ok(&f, "GET", &format!("/api/v3/channels/{GENERAL}"), Auth::Browser(&admin), None).await;
     assert_eq!(channel["messages"][0]["body"], "before restart");
-    assert_eq!(f.count("SELECT count(*) FROM _sqlx_migrations").await, 1, "nothing is re-applied");
+    assert_eq!(f.count("SELECT count(*) FROM _sqlx_migrations").await, crate::db::MIGRATOR.iter().count() as i64, "nothing is re-applied");
     assert_eq!(f.count("SELECT count(*) FROM channels WHERE is_default").await, 1, "the seed is not repeated");
     assert_eq!(f.count("SELECT count(*) FROM scheduler_lease").await, 1);
     // Sign-in works against futureauth's existing tables; the user is the same.

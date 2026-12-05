@@ -20,6 +20,7 @@ mod prompts;
 pub mod realtime;
 pub mod runtime;
 pub mod scheduler;
+pub mod secret_use;
 pub mod settle;
 pub mod skills;
 pub mod store;
@@ -200,6 +201,8 @@ mod lease_tests;
 mod checkout_lease_tests;
 #[cfg(test)]
 mod exec_tests;
+#[cfg(test)]
+mod secret_use_tests;
 #[cfg(test)]
 mod instance_tests;
 #[cfg(test)]

@@ -1,4 +1,4 @@
-use crate::{BuildrClient, IndeterminateError};
+use crate::{BuildrClient, IndeterminateError, SecretEnv};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -208,6 +208,9 @@ struct Edit {
 struct Command {
     cmd: String,
     repo: Option<String>,
+    /// Secrets Store names injected as environment variables (see [`crate::env`]).
+    #[serde(default)]
+    secrets: Vec<String>,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -215,6 +218,8 @@ struct BuildCommand {
     cmd: String,
     timeout_secs: Option<u64>,
     repo: Option<String>,
+    #[serde(default)]
+    secrets: Vec<String>,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -268,6 +273,8 @@ struct Serve {
     #[serde(default = "ready_timeout")]
     ready_timeout_secs: u64,
     repo: Option<String>,
+    #[serde(default)]
+    secrets: Vec<String>,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -503,6 +510,17 @@ pub fn approval_target(call: &ToolCall, context: &ToolContext) -> Value {
 pub fn repo_scoped(call: &ToolCall) -> bool {
     REPO_SCOPED.contains(&call.name.as_str())
         || (call.name == "skill" && call.arguments.get("repo").is_some_and(Value::is_string))
+}
+/// Secrets Store names a shell call (`bash`, `build`, `test`, `serve`) asks to inject as
+/// environment variables, sorted; empty for every other tool. [`ToolExecutor::permission`]
+/// validates them; anything unparsable is reported there, not here.
+pub fn requested_secrets(call: &ToolCall) -> Vec<String> {
+    if !matches!(call.name.as_str(), "bash" | "build" | "test" | "serve") {
+        return Vec::new();
+    }
+    let mut names: Vec<String> = call.arguments.get("secrets").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+    names.sort();
+    names
 }
 /// The recorded checkout a [`repo_scoped`] call acts in, if any. Unresolvable
 /// selectors are `None`; execution reports them.
@@ -1254,12 +1272,14 @@ impl ToolExecutor {
                 let a: Command = parse(call)?;
                 repo_selector(a.repo.as_deref())?;
                 command(&a.cmd)?;
+                crate::env::check_names(&a.secrets)?;
                 Permission::Shell
             }
             "build" | "test" => {
                 let a: BuildCommand = parse(call)?;
                 repo_selector(a.repo.as_deref())?;
                 command(&a.cmd)?;
+                crate::env::check_names(&a.secrets)?;
                 if a.timeout_secs
                     .is_some_and(|seconds| seconds == 0 || seconds > 86400)
                 {
@@ -1364,6 +1384,7 @@ impl ToolExecutor {
                 let a: Serve = parse(call)?;
                 repo_selector(a.repo.as_deref())?;
                 command(&a.cmd)?;
+                crate::env::check_names(&a.secrets)?;
                 if a.port == 0 || a.ready_timeout_secs == 0 || a.ready_timeout_secs > 90 {
                     bail!("serve port/timeout out of range");
                 }
@@ -1470,10 +1491,13 @@ impl ToolExecutor {
         })
     }
 
+    /// Runs one tool call. `env` holds the decrypted secrets of a shell call's `secrets`
+    /// (exactly those names, or empty); it reaches Buildr only in the request body.
     pub async fn execute(
         &self,
         call: &ToolCall,
         context: &ToolContext,
+        env: &SecretEnv,
         cancel: &CancellationToken,
         sink: &dyn RemoteEvents,
     ) -> Result<ToolResult> {
@@ -1542,6 +1566,11 @@ impl ToolExecutor {
                 call.name
             ))
             .into());
+        }
+        // A fresh dispatch carries exactly the secrets the call names, resolved and
+        // approved by the runtime; the recoveries above never need them.
+        if !requested_secrets(call).iter().map(String::as_str).eq(env.names()) {
+            bail!("the secrets supplied for this call differ from the ones it requests; nothing was dispatched");
         }
         if cancel.is_cancelled() {
             return Ok(cancelled(None));
@@ -1799,7 +1828,7 @@ impl ToolExecutor {
                     .request(
                         "POST",
                         &format!("{base}/exec"),
-                        Some(&json!({"cmd":a.cmd,"repo":dir})),
+                        Some(&with_env(json!({"cmd":a.cmd,"repo":dir}), env)),
                     )
                     .await?
             }
@@ -1808,7 +1837,7 @@ impl ToolExecutor {
                 watched = self.shell_guard(id, context, a.repo.as_deref(), call, sink).await?;
                 let (dir, _) = self.leased_dir(id, context, a.repo.as_deref(), call, cancel, sink).await?;
                 self.dispatching(call, Some(id), cancel, sink).await?;
-                let mut request = json!({"cmd":a.cmd,"repo":dir,"wait_secs":0});
+                let mut request = with_env(json!({"cmd":a.cmd,"repo":dir,"wait_secs":0}), env);
                 if let Some(seconds) = a.timeout_secs {
                     request["timeout_secs"] = seconds.into();
                 }
@@ -1988,7 +2017,7 @@ impl ToolExecutor {
                 watched = self.shell_guard(id, context, a.repo.as_deref(), call, sink).await?;
                 let (dir, _) = self.leased_dir(id, context, a.repo.as_deref(), call, cancel, sink).await?;
                 self.dispatching(call, Some(id), cancel, sink).await?;
-                self.client.request("POST", &format!("{base}/serve"), Some(&json!({"cmd":a.cmd,"port":a.port,"ready_timeout_secs":a.ready_timeout_secs,"repo":dir}))).await?
+                self.client.request("POST", &format!("{base}/serve"), Some(&with_env(json!({"cmd":a.cmd,"port":a.port,"ready_timeout_secs":a.ready_timeout_secs,"repo":dir}), env))).await?
             }
             "serve_stop" => {
                 self.client
@@ -2496,6 +2525,13 @@ pub(crate) fn python_command(script: &str, encoded_data: &str) -> String {
         "/usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/python3 -I -S -c 'import base64;exec(base64.b64decode(\"{script}\"))' '{encoded_data}'"
     )
 }
+/// A shell request body with Buildr's `env` object when secrets are injected.
+fn with_env(mut body: Value, env: &SecretEnv) -> Value {
+    if !env.is_empty() {
+        body["env"] = serde_json::to_value(env).expect("a string map serializes");
+    }
+    body
+}
 fn cancelled(job: Option<Uuid>) -> ToolResult {
     ToolResult {
         content: json!({"cancelled":true,"remote_cancelled":false,"message":if job.is_some() { "Stopped observing; remote job may still be running. Buildr exposes no cancellation endpoint." } else { "Cancelled before dispatch; no remote operation started." }}),
@@ -2558,6 +2594,9 @@ impl ToolExecutor {
         let hash = json!({"type":"string","description":"Full lowercase SHA256 returned by read; 'missing' only when creating a new file."});
         let path = json!({"type":"string","description":"Checkout-relative path; no absolute paths, parent traversal, symlinks, or .git."});
         let repo = json!({"type":"string","description":"Checkout to act in: owner/name or its dir from repo_clone/repo_list (app = the workspace's own directory). Optional when the workspace has exactly one cloned repository, or none (then app). Mutating a checkout (write, edit, bash, build, test, serve, git commit/pull/push) takes its working-tree lease, refused while another session holds it with uncommitted changes."});
+        let secrets = json!({"type":"array","maxItems":crate::env::MAX_ENTRIES,"uniqueItems":true,
+            "items":{"type":"string","pattern":"^[A-Z_][A-Z0-9_]{0,63}$"},
+            "description":"Names from secrets_list to inject as environment variables of the same name. Any call with secrets waits for the user's exact approval; values never reach you and are redacted from output."});
         Vec::from([
             definition("github_installations", json!({}), &[]),
             definition("github_repos", json!({"query":string}), &[]),
@@ -2580,9 +2619,9 @@ impl ToolExecutor {
             definition("grep", json!({"pattern":string,"path":path,"literal":{"type":"boolean","enum":[true]},"limit":{"type":"integer","minimum":1,"maximum":200},"repo":repo}), &["pattern"]),
             definition("write", json!({"path":path,"content":string,"expected_sha256":hash,"repo":repo}), &["path", "content"]),
             definition("edit", json!({"path":path,"expected_sha256":hash,"old":string,"new":string,"repo":repo}), &["path", "expected_sha256", "old", "new"]),
-            definition("bash", json!({"cmd":string,"repo":repo}), &["cmd"]),
-            definition("build", json!({"cmd":string,"timeout_secs":{"type":"integer","minimum":1,"maximum":86400},"repo":repo}), &["cmd"]),
-            definition("test", json!({"cmd":string,"timeout_secs":{"type":"integer","minimum":1,"maximum":86400},"repo":repo}), &["cmd"]),
+            definition("bash", json!({"cmd":string,"repo":repo,"secrets":secrets}), &["cmd"]),
+            definition("build", json!({"cmd":string,"timeout_secs":{"type":"integer","minimum":1,"maximum":86400},"repo":repo,"secrets":secrets}), &["cmd"]),
+            definition("test", json!({"cmd":string,"timeout_secs":{"type":"integer","minimum":1,"maximum":86400},"repo":repo,"secrets":secrets}), &["cmd"]),
             definition("git", json!({"op":{"type":"string","enum":["status","diff","log","show","commit","pull","push"]},"message":string,"branch":string,
                 "limit":{"type":"integer","minimum":1,"maximum":50},"rev":{"type":"string","description":"Revision for show, e.g. HEAD, HEAD~1 or a SHA."},"repo":repo}), &["op"]),
             definition("pull_request", json!({"repo":repo,"title":{"type":"string","description":"One-line title."},"body":{"type":"string","description":"Markdown description: what changed and why."},
@@ -2595,7 +2634,7 @@ impl ToolExecutor {
                     "line":{"type":"integer","minimum":1,"description":"Line number in the head (new) version of the file, inside the diff."},
                     "body":{"type":"string","description":"Specific, actionable comment on that line."}},
                     "required":["path","line","body"],"additionalProperties":false}}}), &["repo", "number", "body"]),
-            definition("serve", json!({"cmd":string,"port":{"type":"integer","minimum":1,"maximum":65535},"ready_timeout_secs":{"type":"integer","minimum":1,"maximum":90},"repo":repo}), &["cmd"]),
+            definition("serve", json!({"cmd":string,"port":{"type":"integer","minimum":1,"maximum":65535},"ready_timeout_secs":{"type":"integer","minimum":1,"maximum":90},"repo":repo,"secrets":secrets}), &["cmd"]),
             definition("serve_stop", json!({}), &[]),
             definition("serve_logs", json!({}), &[]),
             definition("preview", json!({}), &[]),
