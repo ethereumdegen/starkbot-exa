@@ -40,7 +40,8 @@ use uuid::Uuid;
 const MAX_RESPONSE: usize = 1024 * 1024;
 /// Delays before retrying an effect-free request that Buildr answered 502/503/504 (a
 /// transient gateway or workspace exec failure). Mutations are never retried here.
-const READ_RETRY_DELAYS: [Duration; 2] = [Duration::from_millis(500), Duration::from_millis(1500)];
+/// Spans ~5 s: live 502 bursts from the workspace exec path lasted ~3 s.
+const READ_RETRY_DELAYS: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(4)];
 
 #[derive(Debug, thiserror::Error)]
 #[error("remote outcome is indeterminate: {0}; do not replay this mutation without reconciliation")]

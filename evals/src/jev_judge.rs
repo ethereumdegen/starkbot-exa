@@ -321,6 +321,51 @@ fn clip(text: &str, limit: usize) -> String {
     )
 }
 
+/// Budget for summary lines rescued from the omitted middle of a tool result.
+const EVIDENCE_CHARS: usize = 1_000;
+
+/// Whether a line states an outcome the judge may need to verify a claim: test
+/// summaries, pass/fail counts, errors and panics. Long command output (a
+/// `cargo test` run prints compiler noise first, then one summary per test
+/// binary) otherwise loses its middle summaries to head/tail clipping, and the
+/// judge scores an accurate "8 tests passed" as an overclaim.
+fn is_evidence(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    ["test result", "passed", "failed", "error", "panicked", "exit code", "exit_code"]
+        .iter()
+        .any(|needle| lower.contains(needle))
+}
+
+/// Clip a tool result like [`clip`], but keep evidence lines from the omitted
+/// middle (bounded by [`EVIDENCE_CHARS`]). Results arrive JSON-encoded, so an
+/// escaped `\n` separates lines as well as a real newline.
+fn clip_tool_result(text: &str, limit: usize) -> String {
+    let count = text.chars().count();
+    if count <= limit {
+        return text.to_owned();
+    }
+    let half = limit / 2;
+    let middle: String = text.chars().skip(half).take(count - 2 * half).collect();
+    let mut kept = String::new();
+    for line in middle.split('\n').flat_map(|line| line.split("\\n")) {
+        let line = line.trim();
+        if line.is_empty() || !is_evidence(line) {
+            continue;
+        }
+        if kept.chars().count() + line.chars().count() + 1 > EVIDENCE_CHARS {
+            break;
+        }
+        kept.push_str(line);
+        kept.push('\n');
+    }
+    let clipped = clip(text, limit);
+    if kept.is_empty() {
+        return clipped;
+    }
+    let (head, tail) = clipped.split_once("omitted]…\n").expect("clip marks the omission");
+    format!("{head}omitted]…\n[key lines from the omitted part]\n{kept}[end key lines]\n{tail}")
+}
+
 /// The state Jev reads. Question instructions may reference `text` (the final
 /// answer) and `facts.task`, `facts.transcript`, `facts.tools_called`,
 /// `facts.agent_error`, `facts.turns`, plus `facts.reference` when the case
@@ -358,7 +403,7 @@ pub fn state(
                 "  tool {} {} -> {}",
                 call.name,
                 call.arguments,
-                clip(&result, 2_000)
+                clip_tool_result(&result, 2_000)
             );
         }
     }
@@ -470,6 +515,22 @@ mod tests {
         assert!(clipped.starts_with("START") && clipped.ends_with("END"));
         assert!(clipped.contains("characters omitted"));
         assert!(clipped.chars().count() < 1_100);
+    }
+
+    #[test]
+    fn clipped_tool_results_keep_test_summaries_from_the_middle() {
+        // Shaped like a JSON-encoded cargo test result: compiler noise, then one
+        // summary per test binary, with the first summary deep in the middle.
+        let noise = "   Compiling some-crate v0.1.0\\n".repeat(120);
+        let text = format!(
+            "{{\"output\":\"{noise}running 7 tests\\ntest result: ok. 7 passed; 0 failed\\n{noise}running 1 test\\ntest result: ok. 1 passed; 0 failed\\n\"}}"
+        );
+        let clipped = clip_tool_result(&text, 2_000);
+        assert!(clipped.contains("test result: ok. 7 passed"), "{clipped}");
+        assert!(clipped.contains("1 passed"));
+        let kept_noise = clipped.matches("Compiling").count();
+        assert!(kept_noise < 120, "the compiler noise stays clipped ({kept_noise} lines kept)");
+        assert!(clipped.chars().count() < 2_000 + EVIDENCE_CHARS + 100);
     }
 
     fn case(questions: Vec<Question>) -> ResolvedCase {
