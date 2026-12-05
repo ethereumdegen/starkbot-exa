@@ -667,6 +667,14 @@ pub async fn workspace_busy(
     Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sessions s JOIN runs r ON r.project_id=s.project_id AND r.session_id=s.id WHERE s.workspace_id=$1 AND r.status='running' AND r.id<>$2)")
         .bind(workspace_id).bind(run_id).fetch_one(&mut **tx).await?)
 }
+/// Whether `session_id` is idle: no run queued, running or awaiting input, and no
+/// unresolved remote effects. Only an idle session's checkout lease may be reclaimed
+/// (clean tree) or taken over (dirty tree, with the user's approval).
+pub async fn session_idle(tx: &mut Transaction<'_, Postgres>, session_id: Uuid) -> Result<bool> {
+    let active: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM runs WHERE session_id=$1 AND status IN ('queued','running','awaiting_input'))")
+        .bind(session_id).fetch_one(&mut **tx).await?;
+    Ok(!active && !has_unresolved(tx, session_id, None, None).await?)
+}
 
 pub async fn approval_binding(
     tx: &mut Transaction<'_, Postgres>,

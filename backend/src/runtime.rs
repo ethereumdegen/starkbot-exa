@@ -130,11 +130,13 @@ impl RunRuntime {
         let mut tx = self.fence.transaction().await?;
         store::tool_context(&mut tx, self.session.id, self.fence.run_id).await
     }
-    /// Orphaned-checkout adoption: a lease-taking call whose target checkout has a free
-    /// lease but a dirty tree (changes nobody owns, e.g. restored by a stale workspace
-    /// checkpoint) waits for the user's exact approval to adopt them. Never granted by
-    /// policy. Approval is re-verified in the fenced transaction (lease still free,
-    /// fingerprint unchanged) before the lease is taken for this session.
+    /// Orphaned-checkout adoption: a lease-taking call whose target checkout has a dirty
+    /// tree whose lease is free (changes nobody owns, e.g. restored by a stale workspace
+    /// checkpoint) or held by an idle session (no active run, no unresolved effects)
+    /// waits for the user's exact approval to adopt them. Never granted by policy.
+    /// Approval is re-verified in the fenced transaction (same holder, still idle,
+    /// fingerprint unchanged) before the lease is compare-and-set to this session. A
+    /// lease of an active session is never adopted (the executor refuses, naming it).
     async fn adoption_gate(&self, call: &ToolCall, context: &ToolContext, permission: &Permission, digest: &str) -> Result<Adoption> {
         let (Some(executor), Some(workspace)) = (self.state.executor.as_ref(), context.workspace_id) else {
             return Ok(Adoption::Proceed);
@@ -142,9 +144,7 @@ impl RunRuntime {
         let Some(checkout) = ToolExecutor::lease_target(call, context) else { return Ok(Adoption::Proceed) };
         let Some(label) = checkout.repo.clone() else { return Ok(Adoption::Proceed) };
         let held_by_me = checkout.lease_session_id == Some(self.session.id);
-        if checkout.lease_session_id.is_some() && !held_by_me {
-            return Ok(Adoption::Proceed);
-        }
+        let previous = checkout.lease_session_id.filter(|_| !held_by_me);
         let run = self.fence.run_id;
         let adopt_id = format!("{}:adopt", call.id);
         let approval = {
@@ -166,11 +166,17 @@ impl RunRuntime {
             if transition || store::has_unresolved(&mut tx, self.session.id, Some(run), Some(&call.id)).await? {
                 return Ok(Adoption::Proceed);
             }
+            if let Some(holder) = previous
+                && !store::session_idle(&mut tx, holder).await?
+            {
+                return Ok(Adoption::Proceed);
+            }
             sqlx::query("SELECT * FROM approvals WHERE run_id=$1 AND call_id=$2")
                 .bind(run).bind(&adopt_id).fetch_optional(&mut *tx).await?
         };
+        let from = previous.map(|holder| format!(" from session {holder}")).unwrap_or_default();
         let declined = |reason: &str| ToolResult::error(format!(
-            "{reason} The uncommitted changes in checkout {label} (dir {}) stay as they are and this call was not executed. Do not work around it; tell the user the checkout needs their decision (approve adopting the changes, or have them committed or discarded).",
+            "{reason} The uncommitted changes{from} in checkout {label} (dir {}) stay as they are and this call was not executed. Do not work around it; tell the user the checkout needs their decision (approve adopting the changes, or have them committed or discarded).",
             checkout.dir
         ));
         let Some(row) = approval else {
@@ -186,7 +192,7 @@ impl RunRuntime {
                 "repo":label,"dir":checkout.dir,"workspace_id":workspace,
                 "branch":changes["branch"].as_str().map(|branch| store::truncate(branch, 255)),
                 "files":files,"files_total":changes["files_total"].as_u64().unwrap_or(files.len() as u64),
-                "fingerprint":changes["fingerprint"],"for_call":{"id":call.id,"name":call.name},
+                "fingerprint":changes["fingerprint"],"for_call":{"id":call.id,"name":call.name},"previous":previous,
             })};
             let mut tx = self.fence.transaction().await?;
             if !store::run_authorized(&mut tx, run).await? {
@@ -206,10 +212,16 @@ impl RunRuntime {
                 .bind(id).bind(run).bind(&adoption.id).bind(serde_json::to_value(&adoption)?).bind(approval_digest).bind(binding).execute(&mut *tx).await?;
             store::append_event(&mut tx, run, "approval_requested", store::sanitize(&json!({"approval_id":id,"tool_call":adoption,"permission":adoption_permission}), &self.state.config)).await?;
             tx.commit().await?;
-            return Ok(Adoption::Stop(ToolAction::AwaitingInput(format!(
-                "Awaiting the user's approval to adopt {} uncommitted change(s) in checkout {label} that no session owns; the call continues after approval.",
-                adoption.arguments["files_total"]
-            ))));
+            return Ok(Adoption::Stop(ToolAction::AwaitingInput(match previous {
+                Some(holder) => format!(
+                    "Awaiting the user's approval to take over {} uncommitted change(s) in checkout {label} from idle session {holder}; the call continues after approval.",
+                    adoption.arguments["files_total"]
+                ),
+                None => format!(
+                    "Awaiting the user's approval to adopt {} uncommitted change(s) in checkout {label} that no session owns; the call continues after approval.",
+                    adoption.arguments["files_total"]
+                ),
+            })));
         };
         let approval_id: Uuid = row.try_get("id")?;
         let status: String = row.try_get("status")?;
@@ -251,11 +263,18 @@ impl RunRuntime {
             .bind(approval_id).fetch_optional(&mut *tx).await?;
         let bound: Option<Uuid> = sqlx::query_scalar("SELECT workspace_id FROM sessions WHERE id=$1 FOR UPDATE")
             .bind(self.session.id).fetch_one(&mut *tx).await?;
+        // The holder the user approved taking over (none for an orphaned tree).
+        let approved_previous: Option<Uuid> = serde_json::from_value(adoption.arguments["previous"].clone()).unwrap_or(None);
         let lease: Option<Option<Uuid>> = sqlx::query_scalar("SELECT lease_session_id FROM workspace_checkouts WHERE workspace_id=$1 AND dir=$2 AND repo=$3 FOR UPDATE")
             .bind(workspace).bind(&checkout.dir).bind(&label).fetch_optional(&mut *tx).await?;
+        let holder_idle = match approved_previous {
+            Some(holder) => store::session_idle(&mut tx, holder).await?,
+            None => true,
+        };
         let unchanged = still_approved.as_deref() == Some("approved")
             && bound == Some(workspace)
-            && lease == Some(None)
+            && lease == Some(approved_previous)
+            && holder_idle
             && changes["clean"] == false
             && changes["fingerprint"] == adoption.arguments["fingerprint"]
             && !store::workspace_busy(&mut tx, workspace, run).await?;
@@ -263,19 +282,19 @@ impl RunRuntime {
             drop(tx);
             return self.refuse_adoption(call, &adoption.id, approval_id, "checkout changed since approval", changed()).await;
         }
-        sqlx::query("UPDATE workspace_checkouts SET lease_session_id=$3 WHERE workspace_id=$1 AND dir=$2 AND lease_session_id IS NULL")
-            .bind(workspace).bind(&checkout.dir).bind(self.session.id).execute(&mut *tx).await?;
+        sqlx::query("UPDATE workspace_checkouts SET lease_session_id=$3 WHERE workspace_id=$1 AND dir=$2 AND lease_session_id IS NOT DISTINCT FROM $4")
+            .bind(workspace).bind(&checkout.dir).bind(self.session.id).bind(approved_previous).execute(&mut *tx).await?;
         sqlx::query("UPDATE approvals SET status='consumed' WHERE id=$1").bind(approval_id).execute(&mut *tx).await?;
         let files = adoption.arguments["files"].clone();
         let notice = json!({
             "adopted":true,"repo":label,"dir":checkout.dir,"files":files,"files_total":adoption.arguments["files_total"],
-            "notice":format!("With the user's approval this session now holds checkout {label} (dir {}) together with pre-existing uncommitted changes it did not make (listed in files). Review them (git diff, read) before committing: commit them deliberately if they belong to the task, or discard them with bash `git checkout -- <paths>` (deleting untracked files) if they do not.", checkout.dir),
+            "notice":format!("With the user's approval this session now holds checkout {label} (dir {}) together with pre-existing uncommitted changes it did not make{} (listed in files). Review them (git diff, read) before committing: commit them deliberately if they belong to the task, or discard them with bash `git checkout -- <paths>` (deleting untracked files) if they do not.", checkout.dir, approved_previous.map(|holder| format!(", left by session {holder}")).unwrap_or_default()),
         });
         sqlx::query("UPDATE tool_invocations SET state='completed',result=$3 WHERE run_id=$1 AND call_id=$2")
             .bind(run).bind(&adoption.id).bind(serde_json::to_value(ToolResult::success(notice.clone()))?).execute(&mut *tx).await?;
         store::append_event(&mut tx, run, "checkout_adopted", json!({
             "tool_call_id":call.id,"approval_id":approval_id,"workspace_id":workspace,"repo":label,"dir":checkout.dir,
-            "files":files,"files_total":adoption.arguments["files_total"],"fingerprint":adoption.arguments["fingerprint"],"previous":null,
+            "files":files,"files_total":adoption.arguments["files_total"],"fingerprint":adoption.arguments["fingerprint"],"previous":approved_previous,
         })).await?;
         tx.commit().await?;
         Ok(Adoption::Adopted(notice))
@@ -1203,9 +1222,10 @@ impl RemoteEvents for ToolSink<'_> {
             bail!("another session's run is active in this workspace; retry after it finishes");
         }
         if let Some(holder) = checkout.lease_session_id.filter(|holder| *holder != runtime.session.id) {
-            // A clean tree alone is not enough while the holder's remote job may still write.
-            if store::has_unresolved(&mut tx, holder, None, None).await? {
-                bail!("session {holder}, which holds the lease of checkout {}, has unresolved remote effects; reconcile them first", checkout.dir);
+            // A clean tree alone is not enough while the holder is active: its run may
+            // still write, or its remote job may.
+            if !store::session_idle(&mut tx, holder).await? {
+                bail!("session {holder}, which holds the lease of checkout {}, is active (a run queued, running or awaiting input, or unresolved remote effects); retry after it finishes", checkout.dir);
             }
             // A checkout without git history (the unpublished app, including during its
             // publication) cannot be proven clean: its lease never transfers.
@@ -1223,6 +1243,32 @@ impl RemoteEvents for ToolSink<'_> {
             json!({"tool_call_id":self.call_id,"workspace_id":workspace_id,"repo":checkout.repo,"dir":checkout.dir,"previous_session_id":checkout.lease_session_id})).await?;
         tx.commit().await?;
         Ok(())
+    }
+    async fn lease_holder_idle(&self, holder: Uuid) -> Result<bool> {
+        let mut tx = self.runtime.fence.transaction().await?;
+        store::session_idle(&mut tx, holder).await
+    }
+    async fn release_idle_lease(&self, workspace_id: Uuid, checkout: &Checkout) -> Result<bool> {
+        let runtime = self.runtime;
+        let Some(holder) = checkout.lease_session_id.filter(|holder| *holder != runtime.session.id) else { return Ok(false) };
+        if checkout.repo.is_none() {
+            return Ok(false);
+        }
+        let mut tx = runtime.fence.transaction().await?;
+        let bound: Option<Uuid> = sqlx::query_scalar("SELECT workspace_id FROM sessions WHERE id=$1")
+            .bind(runtime.session.id).fetch_one(&mut *tx).await?;
+        let current: Option<Option<Uuid>> = sqlx::query_scalar("SELECT lease_session_id FROM workspace_checkouts WHERE workspace_id=$1 AND dir=$2 AND repo=$3 FOR UPDATE")
+            .bind(workspace_id).bind(&checkout.dir).bind(&checkout.repo).fetch_optional(&mut *tx).await?;
+        // Idleness is re-checked under the lease row lock, just before the release.
+        if bound != Some(workspace_id) || current != Some(Some(holder)) || !store::session_idle(&mut tx, holder).await? {
+            return Ok(false);
+        }
+        sqlx::query("UPDATE workspace_checkouts SET lease_session_id=NULL WHERE workspace_id=$1 AND dir=$2 AND lease_session_id=$3")
+            .bind(workspace_id).bind(&checkout.dir).bind(holder).execute(&mut *tx).await?;
+        store::append_event(&mut tx, runtime.fence.run_id, "checkout_lease_reclaimed",
+            json!({"tool_call_id":self.call_id,"workspace_id":workspace_id,"repo":checkout.repo,"dir":checkout.dir,"previous":holder})).await?;
+        tx.commit().await?;
+        Ok(true)
     }
     async fn checkpoint_state(&self) -> Result<Option<Value>> {
         let mut tx = self.runtime.fence.transaction().await?;

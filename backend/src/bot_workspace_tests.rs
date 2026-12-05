@@ -178,9 +178,11 @@ async fn bot_sessions_share_one_workspace_with_working_tree_leases_and_per_sessi
     // B reads A's checkout as it is, uncommitted work included, without taking the lease.
     let read=completed(&runtime,"read","read",json!({"repo":"ethereumdegen/reclipr","path":"NOTES.md"})).await;
     assert_eq!(read.content["content"],"A notes\n","{:?}",read.content);
-    // B cannot mutate while A holds a dirty lease; the refusal names A.
-    let refused=completed(&runtime,"write","write",json!({"repo":"reclipr","path":"B.md","content":"B\n"})).await;
-    assert!(refused.is_error&&refused.content["error"].as_str().unwrap().contains(&a.to_string()),"{:?}",refused.content);
+    // A is idle but left a dirty tree: B cannot mutate it without the user's approval
+    // to take A's uncommitted changes over; the request names A.
+    let write=ToolCall{id:"write".into(),name:"write".into(),arguments:json!({"repo":"reclipr","path":"B.md","content":"B\n"})};
+    let waiting=runtime.tool(&write,&CancellationToken::new()).await.unwrap();
+    assert!(matches!(&waiting,ToolAction::AwaitingInput(reason) if reason.contains(&a.to_string())),"B's write must await taking over A's changes");
     assert!(!fake.dir("reclipr").join("B.md").exists());
     assert_eq!(lease(&f,workspace).await,Some(a));
     // A repository already checked out is never cloned or recorded again.

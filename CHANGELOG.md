@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Idle session leases no longer block the workspace
+
+- A session is idle when it has no queued, running or awaiting-input run and no unresolved remote effects. Shell (`bash`/`build`/`test`/`serve`) that meets an idle session's lease on a clean git checkout releases it (fenced compare-and-set, idleness re-checked under the lock, `checkout_lease_reclaimed {repo, dir, previous}`) and runs; the holder's commits stay on its branch. Previously a finished session blocked shell for every other session until an explicit release-workspace.
+- A dirty checkout held by an idle session (e.g. an eval that stopped mid-fix) can be taken over with the existing adoption approval, now titled "Take over uncommitted changes from session <id> in <repo>"; approval re-verifies the holder is still idle and the fingerprint unchanged, then `checkout_adopted` records `previous: <holder>`. Shell blocked by such a checkout says to make a mutating call there to request the take-over. Clean-tree lease transfers now also require an idle holder, so a session awaiting input keeps its lease. Active holders and the `app` checkout keep their rules. Leases are not released at run completion (that would need a remote check there); the lazy path covers it.
+- "No workspace bound" errors now say what to do: with a bot workspace, call `workspace_create`, which attaches without approval; without one, provisioning needs approval. The old text made a model stop believing it needed approval to attach.
+
 ### Evals: fix-a-test, PR review and cross-repo suites
 
 - New suites `primary-bot-fix-failing-test`, `primary-bot-review-pr` and `primary-bot-cross-repo` run against the private sandbox repositories `ethereumdegen/starkbot-eval-app` and `ethereumdegen/starkbot-eval-lib`, with Jev questions for root cause vs. weakened tests, test runs, push/PR, each planted review problem, posted and actionable comments, invented issues, contract consistency across both repositories, grounding and overclaiming.

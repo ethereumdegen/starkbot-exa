@@ -159,7 +159,7 @@ async fn declined_adoption_changes_nothing_and_explains_why() {
 
 #[tokio::test]
 #[ignore="requires isolated PostgreSQL TEST_DATABASE_URL with CREATEDB/CREATEROLE"]
-async fn a_lease_held_by_another_session_is_refused_without_an_adoption_request() {
+async fn a_lease_held_by_an_active_session_is_refused_without_an_adoption_request() {
     let mut f=Fixture::new().await;let fake=FakeBuildr::start().await;
     let holder=f.session().await;
     let session=granted_session(&mut f,&fake).await;
@@ -167,11 +167,116 @@ async fn a_lease_held_by_another_session_is_refused_without_an_adoption_request(
     orphaned_checkout(&runtime,&fake).await;
     sqlx::query("UPDATE workspace_checkouts SET lease_session_id=$2 WHERE workspace_id=$1 AND dir='reclipr'")
         .bind(fake.workspace).bind(holder).execute(&f.pool).await.unwrap();
-    let refused=result(act(&runtime,&write_notes()).await);
-    assert!(refused.is_error);
-    assert!(refused.content["error"].as_str().unwrap().contains(&holder.to_string()),"{:?}",refused.content);
+    let holder_run=Uuid::new_v4();f.running_run(holder,holder_run,1).await;
+    for (index,status) in ["running","awaiting_input"].into_iter().enumerate() {
+        sqlx::query("UPDATE runs SET status=$2 WHERE id=$1").bind(holder_run).bind(status).execute(&f.pool).await.unwrap();
+        let refused=result(act(&runtime,&call(&format!("w{index}"),"write",json!({"repo":"reclipr","path":"NOTES.md","content":"x\n"}))).await);
+        assert!(refused.is_error);
+        assert!(refused.content["error"].as_str().unwrap().contains(&holder.to_string()),"{:?}",refused.content);
+        let shell=result(act(&runtime,&call(&format!("b{index}"),"bash",json!({"repo":"app","cmd":"ls"}))).await);
+        assert!(shell.is_error&&shell.content["error"].as_str().unwrap().contains(&holder.to_string()),"{status}: {:?}",shell.content);
+    }
     let approvals:i64=sqlx::query_scalar("SELECT count(*) FROM approvals WHERE run_id=$1").bind(run).fetch_one(&f.pool).await.unwrap();
     assert_eq!(approvals,0);
     assert_eq!(lease(&f,&fake).await,Some(holder));
+    let reclaimed:i64=sqlx::query_scalar("SELECT count(*) FROM events WHERE run_id=$1 AND kind='checkout_lease_reclaimed'").bind(run).fetch_one(&f.pool).await.unwrap();
+    assert_eq!(reclaimed,0);
+    drop(fake);f.cleanup().await;
+}
+
+/// An idle holder (no queued, running or awaiting-input run, no unresolved effects).
+async fn idle_holder(f:&Fixture,fake:&FakeBuildr,holder:Uuid,dir:&str) {
+    sqlx::query("UPDATE workspace_checkouts SET lease_session_id=$2 WHERE workspace_id=$1 AND dir=$3")
+        .bind(fake.workspace).bind(holder).bind(dir).execute(&f.pool).await.unwrap();
+    let finished=Uuid::new_v4();f.running_run(holder,finished,1).await;
+    sqlx::query("UPDATE runs SET status='succeeded' WHERE id=$1").bind(finished).execute(&f.pool).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore="requires isolated PostgreSQL TEST_DATABASE_URL with CREATEDB/CREATEROLE"]
+async fn an_idle_holders_clean_lease_no_longer_blocks_shell_and_is_reclaimed() {
+    let mut f=Fixture::new().await;let fake=FakeBuildr::start().await;
+    let holder=f.session().await;
+    let session=granted_session(&mut f,&fake).await;
+    let(runtime,run)=runtime(&f,session).await;
+    let cloned=result(act(&runtime,&call("clone","repo_clone",json!({"repo":"ethereumdegen/reclipr"}))).await);
+    assert!(!cloned.is_error,"{:?}",cloned.content);
+    idle_holder(&f,&fake,holder,"reclipr").await;
+    let ran=result(act(&runtime,&call("b1","bash",json!({"repo":"app","cmd":"ls"}))).await);
+    assert!(!ran.is_error,"{:?}",ran.content);
+    assert_eq!(lease(&f,&fake).await,None,"the idle clean lease was released");
+    let event:serde_json::Value=sqlx::query_scalar("SELECT data FROM events WHERE run_id=$1 AND kind='checkout_lease_reclaimed'").bind(run).fetch_one(&f.pool).await.unwrap();
+    assert_eq!(event["previous"],json!(holder));assert_eq!(event["dir"],"reclipr");assert_eq!(event["repo"],"ethereumdegen/reclipr");
+    // A clean lease held by an idle session also transfers to a mutating call there.
+    idle_holder(&f,&fake,holder,"reclipr").await;
+    let wrote=result(act(&runtime,&write_notes()).await);
+    assert!(!wrote.is_error,"{:?}",wrote.content);
+    assert_eq!(lease(&f,&fake).await,Some(session));
+    drop(fake);f.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore="requires isolated PostgreSQL TEST_DATABASE_URL with CREATEDB/CREATEROLE"]
+async fn an_idle_holders_dirty_checkout_is_taken_over_only_with_approval() {
+    let mut f=Fixture::new().await;let fake=FakeBuildr::start().await;
+    let holder=f.session().await;
+    let session=granted_session(&mut f,&fake).await;
+    let(runtime,run)=runtime(&f,session).await;
+    orphaned_checkout(&runtime,&fake).await;
+    idle_holder(&f,&fake,holder,"reclipr").await;
+    // Shell elsewhere explains how to proceed instead of blocking silently.
+    let shell=result(act(&runtime,&call("b1","bash",json!({"repo":"app","cmd":"ls"}))).await);
+    let message=shell.content["error"].as_str().unwrap();
+    assert!(shell.is_error&&message.contains("idle session")&&message.contains("take them over"),"{message}");
+    assert!(matches!(act(&runtime,&write_notes()).await,ToolAction::AwaitingInput(reason) if reason.contains("take over")&&reason.contains(&holder.to_string())));
+    let request=requested(&f,run).await;
+    assert_eq!(request["previous"],json!(holder));
+    assert_eq!(lease(&f,&fake).await,Some(holder));
+    resolve(&f,run,true).await;
+    let wrote=result(act(&runtime,&write_notes()).await);
+    assert!(!wrote.is_error,"{:?}",wrote.content);
+    assert!(wrote.content["adopted_checkout"]["notice"].as_str().unwrap().contains(&holder.to_string()));
+    assert_eq!(lease(&f,&fake).await,Some(session));
+    let event:serde_json::Value=sqlx::query_scalar("SELECT data FROM events WHERE run_id=$1 AND kind='checkout_adopted'").bind(run).fetch_one(&f.pool).await.unwrap();
+    assert_eq!(event["previous"],json!(holder));
+    drop(fake);f.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore="requires isolated PostgreSQL TEST_DATABASE_URL with CREATEDB/CREATEROLE"]
+async fn taking_over_an_idle_holders_checkout_refuses_after_fingerprint_drift() {
+    let mut f=Fixture::new().await;let fake=FakeBuildr::start().await;
+    let holder=f.session().await;
+    let session=granted_session(&mut f,&fake).await;
+    let(runtime,run)=runtime(&f,session).await;
+    orphaned_checkout(&runtime,&fake).await;
+    idle_holder(&f,&fake,holder,"reclipr").await;
+    assert!(matches!(act(&runtime,&write_notes()).await,ToolAction::AwaitingInput(_)));
+    std::fs::write(fake.dir("reclipr").join("stale.txt"),"changed after the request\n").unwrap();
+    resolve(&f,run,true).await;
+    let refused=result(act(&runtime,&write_notes()).await);
+    assert!(refused.is_error&&refused.content["error"].as_str().unwrap().contains("changed since you approved"),"{:?}",refused.content);
+    assert_eq!(lease(&f,&fake).await,Some(holder),"the previous holder keeps its lease");
+    drop(fake);f.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore="requires isolated PostgreSQL TEST_DATABASE_URL with CREATEDB/CREATEROLE"]
+async fn an_idle_sessions_app_lease_keeps_its_rules() {
+    let mut f=Fixture::new().await;let fake=FakeBuildr::start().await;
+    let holder=f.session().await;
+    let session=granted_session(&mut f,&fake).await;
+    let(runtime,run)=runtime(&f,session).await;
+    let cloned=result(act(&runtime,&call("clone","repo_clone",json!({"repo":"ethereumdegen/reclipr"}))).await);
+    assert!(!cloned.is_error,"{:?}",cloned.content);
+    idle_holder(&f,&fake,holder,"app").await;
+    let shell=result(act(&runtime,&call("b1","bash",json!({"repo":"reclipr","cmd":"ls"}))).await);
+    assert!(shell.is_error&&shell.content["error"].as_str().unwrap().contains(&holder.to_string()),"{:?}",shell.content);
+    let write=result(act(&runtime,&call("w2","write",json!({"repo":"app","path":"x.txt","content":"x\n"}))).await);
+    assert!(write.is_error&&write.content["error"].as_str().unwrap().contains("no git history"),"{:?}",write.content);
+    let app:Option<Uuid>=sqlx::query_scalar("SELECT lease_session_id FROM workspace_checkouts WHERE workspace_id=$1 AND dir='app'").bind(fake.workspace).fetch_one(&f.pool).await.unwrap();
+    assert_eq!(app,Some(holder));
+    let approvals:i64=sqlx::query_scalar("SELECT count(*) FROM approvals WHERE run_id=$1").bind(run).fetch_one(&f.pool).await.unwrap();
+    assert_eq!(approvals,0);
     drop(fake);f.cleanup().await;
 }

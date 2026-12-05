@@ -51,6 +51,17 @@ pub trait RemoteEvents: Send + Sync {
     async fn take_checkout_lease(&self, _workspace_id: Uuid, _checkout: &Checkout) -> Result<()> {
         bail!("checkout leases are not supported by this runtime")
     }
+    /// Whether `holder` is idle (no queued, running or awaiting-input run and no
+    /// unresolved remote effects). Conservatively not idle without durable state.
+    async fn lease_holder_idle(&self, _holder: Uuid) -> Result<bool> {
+        Ok(false)
+    }
+    /// Release `checkout`'s lease held by an idle other session (its tree verified clean
+    /// by the caller), compare-and-set holder → none with idleness re-checked under the
+    /// lock, recording `checkout_lease_reclaimed`. `false` when the holder is (now) active.
+    async fn release_idle_lease(&self, _workspace_id: Uuid, _checkout: &Checkout) -> Result<bool> {
+        Ok(false)
+    }
 }
 
 #[derive(Clone)]
@@ -455,6 +466,18 @@ pub fn targeted_checkout<'a>(call: &ToolCall, context: &'a ToolContext) -> Optio
     let requested = call.arguments.get("repo").and_then(Value::as_str);
     resolve_checkout(requested, context).ok()
 }
+/// The workspace this run uses. When none is bound the error says what to do: attaching
+/// to the bot's existing workspace needs no approval; provisioning a new one does.
+pub(crate) fn bound_workspace(context: &ToolContext) -> Result<Uuid> {
+    context.workspace_id.ok_or_else(|| match context.bot_workspace {
+        Some(_) => anyhow::anyhow!(
+            "no workspace attached yet: call workspace_create first; it attaches to this bot's existing workspace without approval or new compute"
+        ),
+        None => anyhow::anyhow!(
+            "no workspace bound and this bot has none: workspace_create provisions one, which requires provisioning approval"
+        ),
+    })
+}
 /// A branch name taken from repository state (untrusted): bounded, no whitespace or
 /// control characters and no option-like prefix, matching the database constraint.
 fn safe_branch(value: &Value) -> Option<String> {
@@ -593,7 +616,7 @@ impl ToolExecutor {
     /// Read-only owner diff, disabling configured command-execution hooks.
     /// `repo` selects a session checkout exactly like the model tools.
     pub async fn diff(&self, context: &ToolContext, repo: Option<&str>) -> Result<ToolResult> {
-        let id = context.workspace_id.context("no workspace bound")?;
+        let id = bound_workspace(context)?;
         let (dir, checkout) = self.target_dir(id, context, repo).await?;
         if checkout.repo.is_none() {
             return Ok(ToolResult::success(json!({
@@ -629,7 +652,7 @@ impl ToolExecutor {
         self.internal_helper(context, repo, "skill_read", json!({"dir":dir,"path":path})).await
     }
     async fn internal_helper(&self, context: &ToolContext, repo: Option<&str>, op: &str, args: Value) -> Result<std::result::Result<Value, String>> {
-        let id = context.workspace_id.context("no workspace bound")?;
+        let id = bound_workspace(context)?;
         let (dir, _) = self.target_dir(id, context, repo).await?;
         let cmd = helper_command(&dir, op, &args)?;
         let response = self.client
@@ -697,21 +720,38 @@ impl ToolExecutor {
         sink: &dyn RemoteEvents,
     ) -> Result<(String, &'a Checkout)> {
         let checkout = resolve_checkout(repo, context)?;
-        // Shell reaches every directory of the shared workspace, so it must not run
-        // while another session holds the lease of any other checkout (app included).
-        if matches!(call.name.as_str(), "bash" | "build" | "test" | "serve")
-            && let Some(leased) = context.checkouts.iter().find(|c| {
+        // Shell reaches every directory of the shared workspace, so it must not run while
+        // another active session holds the lease of any other checkout (app included). An
+        // idle holder's lease on a verified clean git checkout is reclaimed (released)
+        // instead: its commits stay on its branch, so nothing is lost.
+        if matches!(call.name.as_str(), "bash" | "build" | "test" | "serve") {
+            for leased in context.checkouts.iter().filter(|c| {
                 c.lease_session_id.is_some_and(|holder| holder != context.session_id)
                     && c.dir != checkout.dir
-            })
-        {
-            bail!(
-                "{} can reach every checkout of this shared workspace, and checkout {} (dir {}) is leased by session {}; it is refused until that lease is released (release-workspace) or, for a checkout with git history, taken over (a write, edit or git commit there takes it once its tree is clean)",
-                call.name,
-                leased.label(),
-                leased.dir,
-                leased.lease_session_id.unwrap_or_default()
-            );
+            }) {
+                let holder = leased.lease_session_id.unwrap_or_default();
+                if leased.repo.is_some() && sink.lease_holder_idle(holder).await? {
+                    if self.client.checkout_tree(id, leased).await?["clean"] == true {
+                        if sink.release_idle_lease(id, leased).await? {
+                            continue;
+                        }
+                    } else {
+                        bail!(
+                            "{} can reach every checkout of this shared workspace, and checkout {} (dir {}) holds uncommitted changes of idle session {holder}; first make a mutating call there (e.g. write or git commit with repo {}) to ask the user to take them over, then commit or discard them",
+                            call.name,
+                            leased.label(),
+                            leased.dir,
+                            leased.label()
+                        );
+                    }
+                }
+                bail!(
+                    "{} can reach every checkout of this shared workspace, and checkout {} (dir {}) is leased by session {holder}, which is active or (for the unpublished app checkout) has no git history to verify clean; it is refused until that session finishes or releases the workspace (release-workspace)",
+                    call.name,
+                    leased.label(),
+                    leased.dir
+                );
+            }
         }
         let holding = checkout.lease_session_id == Some(context.session_id);
         let Some(label) = checkout.repo.as_deref() else {
@@ -734,7 +774,7 @@ impl ToolExecutor {
         if !holding && !clean {
             match checkout.lease_session_id {
                 Some(holder) => bail!(
-                    "checkout {label} (dir {}) has uncommitted changes from session {holder}, which holds its working-tree lease; mutating tools are refused until that session commits or discards them (read tools still see the current tree)",
+                    "checkout {label} (dir {}) has uncommitted changes from session {holder}, which holds its working-tree lease; mutating tools are refused while that session is active (once it is idle, repeating the call asks the user to take the changes over) or until it commits or discards them (read tools still see the current tree)",
                     checkout.dir
                 ),
                 None => bail!(
@@ -1268,9 +1308,7 @@ impl ToolExecutor {
                 .finish(call, Some(id), ToolResult::success(ws), sink)
                 .await;
         }
-        let id = context
-            .workspace_id
-            .context("no workspace bound; workspace_create requires provisioning approval")?;
+        let id = bound_workspace(context)?;
         let base = format!("/api/v1/workspaces/{id}");
         // Workspace IDs and repository selectors never come from model arguments.
         let mutating = permission != Permission::Read;

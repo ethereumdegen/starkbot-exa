@@ -27,14 +27,15 @@ export function AgentApprovals({approvals, region, dialog, closeDialog, error, b
  </section>;
 }
 
-/** An orphaned checkout (uncommitted changes, no lease holder) this session asks to adopt. */
+/** A checkout with uncommitted changes this session asks to adopt: orphaned (no lease holder) or left by an idle session (`previous`). */
 function AdoptionSummary({approval}: {approval: Approval}) {
- const args = approval.tool_call.arguments as {repo?: string; dir?: string; branch?: string | null; files?: {status: string; path: string}[]; files_total?: number; for_call?: {name?: string}};
+ const args = approval.tool_call.arguments as {repo?: string; dir?: string; branch?: string | null; files?: {status: string; path: string}[]; files_total?: number; for_call?: {name?: string}; previous?: string | null};
  const files = Array.isArray(args.files) ? args.files : [];
  const total = typeof args.files_total === 'number' ? args.files_total : files.length;
+ const title = args.previous ? `Take over uncommitted changes from session ${args.previous} in ${args.repo ?? args.dir}` : `Adopt uncommitted changes in ${args.repo ?? args.dir}`;
  return <>
-  <h3>{approval.status === 'pending' ? `Adopt uncommitted changes in ${args.repo ?? args.dir}` : `Adopt uncommitted changes in ${args.repo ?? args.dir} · ${approval.status}`}</h3>
-  <p>Checkout <code>{args.dir}</code>{args.branch ? <> on <code>{args.branch}</code></> : null} has {total} uncommitted change{total === 1 ? '' : 's'} that no session owns (for example restored by a workspace checkpoint). Approving lets this session take the checkout{args.for_call?.name ? <> to run <strong>{args.for_call.name}</strong></> : null}; the agent must then review these changes and either commit them deliberately or discard them. Denying leaves them untouched. Expires {date(approval.expires_at)}.</p>
+  <h3>{approval.status === 'pending' ? title : `${title} · ${approval.status}`}</h3>
+  <p>Checkout <code>{args.dir}</code>{args.branch ? <> on <code>{args.branch}</code></> : null} has {total} uncommitted change{total === 1 ? '' : 's'} {args.previous ? <>left by idle session <code>{args.previous}</code>, which holds its lease</> : 'that no session owns (for example restored by a workspace checkpoint)'}. Approving lets this session take the checkout{args.for_call?.name ? <> to run <strong>{args.for_call.name}</strong></> : null}; the agent must then review these changes and either commit them deliberately or discard them. Denying leaves them untouched. Expires {date(approval.expires_at)}.</p>
   <ul className="agent-adoption-files">{files.map(file => <li key={file.path}><code>{file.status}</code> {file.path}</li>)}{total > files.length && <li className="muted">…and {total - files.length} more</li>}</ul>
  </>;
 }

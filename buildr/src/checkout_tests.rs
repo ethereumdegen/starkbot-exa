@@ -892,3 +892,21 @@ async fn pull_request_review_is_publish_gated_bound_to_its_comments_and_posts_th
     assert!(off.content["error"].as_str().unwrap().contains("src/lib.rs:40"), "{:?}", off.content);
     assert_eq!(fake.state.lock().unwrap().reviews.len(), 1);
 }
+
+#[tokio::test]
+async fn unbound_workspace_errors_say_whether_attaching_needs_approval() {
+    let fake = FakeBuildr::start().await;
+    let executor = executor(&fake);
+    let sink = Sink::default();
+    let mut unattached = session(None, vec![]);
+    unattached.bot_workspace = Some(fake.workspace);
+    for name in ["read", "pull_request_read"] {
+        let arguments = if name == "read" { json!({"path":"README.md"}) } else { json!({"repo":"ethereumdegen/reclipr","number":1}) };
+        let attach = run(&executor, &tool(name, arguments.clone()), &unattached, &sink).await.unwrap_err().to_string();
+        assert!(attach.contains("call workspace_create first") && attach.contains("without approval"), "{name}: {attach}");
+        assert!(!attach.contains("requires provisioning approval"), "{attach}");
+        let provision = run(&executor, &tool(name, arguments), &session(None, vec![]), &sink).await.unwrap_err().to_string();
+        assert!(provision.contains("requires provisioning approval"), "{name}: {provision}");
+    }
+    assert!(fake.state.lock().unwrap().requests.is_empty(), "no Buildr request without a workspace");
+}
