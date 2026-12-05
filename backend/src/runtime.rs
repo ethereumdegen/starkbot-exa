@@ -864,7 +864,7 @@ impl Runtime for RunRuntime {
             && !backend_tool
             && !matches!(
                 call.name.as_str(),
-                "publish_repository" | "github_installations" | "github_repos" | "repo_list" | "workspace_status" | "workspace_wake" | "buildr_limits"
+                "publish_repository" | "github_installations" | "github_repos" | "buildr_workspaces" | "repo_list" | "workspace_status" | "workspace_wake" | "buildr_limits"
             )
         {
             tx.commit().await?;

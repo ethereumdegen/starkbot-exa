@@ -152,7 +152,7 @@ pub(crate) fn tools_for_run(
     }
     tools
 }
-const PLAN_TOOLS: [&str; 18] = [
+const PLAN_TOOLS: [&str; 19] = [
     "read",
     "glob",
     "grep",
@@ -162,6 +162,7 @@ const PLAN_TOOLS: [&str; 18] = [
     "serve_logs",
     "github_installations",
     "github_repos",
+    "buildr_workspaces",
     "repo_list",
     "browser",
     "workspace_create",

@@ -5,12 +5,22 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use starkbot_core::{Checkout, Permission, ToolCall, ToolContext, ToolDefinition, ToolResult};
-use std::time::Duration;
+use std::{collections::BTreeMap, sync::LazyLock, time::Duration};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 #[path = "publication.rs"]
 mod publication;
 
+/// Descriptions of the Buildr tools, `buildr/prompts.ron`
+/// (docs/adr/0001-prompts-live-in-ron-files.md).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Prompts {
+    pub(crate) tools: BTreeMap<String, String>,
+}
+pub(crate) static PROMPTS: LazyLock<Prompts> = LazyLock::new(|| {
+    ron::from_str(include_str!("../prompts.ron")).expect("buildr/prompts.ron is valid")
+});
 const HELPER: &str = include_str!("helper.py");
 const MAX_CONTENT: usize = 128 * 1024;
 const MAX_COMMAND: usize = 16000;
@@ -1084,6 +1094,40 @@ impl ToolExecutor {
             "message":format!("This session had no branch in {label}, so the checkout was moved to the freshly fetched origin/{base} (detached HEAD); your first commit creates your session branch from it."),
         })).await
     }
+    /// Every workspace of the connected Buildr account (newest first, at most
+    /// `MAX_LISTED_WORKSPACES`) with its checkouts, read from Buildr's records only: no
+    /// workspace is attached, woken or provisioned. A workspace whose checkouts cannot be
+    /// read carries `repos_error` instead of `repos`.
+    async fn buildr_workspaces(&self, context: &ToolContext) -> Result<Value> {
+        const MAX_LISTED_WORKSPACES: usize = 25;
+        let listing = self.client.request("GET", "/api/v1/workspaces", None).await?;
+        let all = listing.as_array().context("invalid Buildr workspaces response")?;
+        let bot_workspace = context.bot_workspace.map(|id| id.to_string());
+        let mut workspaces = Vec::new();
+        for workspace in all.iter().take(MAX_LISTED_WORKSPACES) {
+            let id = workspace["id"].as_str().context("invalid Buildr workspace id")?;
+            let mut entry = json!({
+                "id": id, "name": workspace["name"], "status": workspace["status"],
+                "created_at": workspace["created_at"], "last_active_at": workspace["last_active_at"],
+                "this_bot": bot_workspace.as_deref() == Some(id),
+            });
+            match self.client.request("GET", &format!("/api/v1/workspaces/{id}/repos"), None).await {
+                Ok(repos) => {
+                    let repos = repos.as_array().context("invalid Buildr workspace repos response")?;
+                    entry["repos"] = repos.iter().map(|repo| json!({
+                        "dir": repo["dir"], "repo": repo["repo_full_name"],
+                        "branch": repo["branch"], "default": repo["is_default"],
+                    })).collect();
+                }
+                Err(error) => entry["repos_error"] = json!(format!("{error:#}")),
+            }
+            workspaces.push(entry);
+        }
+        Ok(json!({
+            "workspaces": workspaces, "total": all.len(),
+            "truncated": all.len() > MAX_LISTED_WORKSPACES,
+        }))
+    }
     /// The permission `call` needs in its resolved `context`, used for the policy and
     /// exact-action approval decision. `workspace_create` attaching to the bot's existing
     /// workspace (decided by `context.bot_workspace`, never by arguments) provisions and
@@ -1102,7 +1146,7 @@ impl ToolExecutor {
     /// Shell is intentionally broad: code can use the workspace's network and secrets.
     pub fn permission(call: &ToolCall) -> Result<Permission> {
         Ok(match call.name.as_str() {
-            "github_installations" | "repo_list" => {
+            "github_installations" | "repo_list" | "buildr_workspaces" => {
                 let _: Empty = parse(call)?;
                 Permission::Read
             }
@@ -1510,6 +1554,10 @@ impl ToolExecutor {
             let a: GithubRepos = parse(call)?;
             let listing = self.client.request("GET", "/api/v1/github/repos", None).await?;
             let result = github_repos(&listing, a.query.as_deref())?;
+            return self.finish(call, context.workspace_id, ToolResult::success(result), sink).await;
+        }
+        if call.name == "buildr_workspaces" {
+            let result = self.buildr_workspaces(context).await?;
             return self.finish(call, context.workspace_id, ToolResult::success(result), sink).await;
         }
         if call.name == "repo_list" {
@@ -2498,15 +2546,11 @@ fn bounded_value(mut value: Value) -> Value {
 
 impl ToolExecutor {
     pub fn definitions() -> Vec<ToolDefinition> {
-        fn definition(
-            name: &str,
-            description: &str,
-            properties: Value,
-            required: &[&str],
-        ) -> ToolDefinition {
+        /// `description` comes from `buildr/prompts.ron`.
+        fn definition(name: &str, properties: Value, required: &[&str]) -> ToolDefinition {
             ToolDefinition {
                 name: name.into(),
-                description: description.into(),
+                description: PROMPTS.tools.get(name).unwrap_or_else(|| panic!("buildr/prompts.ron describes no tool {name}")).clone(),
                 parameters: json!({"type":"object","properties":properties,"required":required,"additionalProperties":false}),
             }
         }
@@ -2514,205 +2558,68 @@ impl ToolExecutor {
         let hash = json!({"type":"string","description":"Full lowercase SHA256 returned by read; 'missing' only when creating a new file."});
         let path = json!({"type":"string","description":"Checkout-relative path; no absolute paths, parent traversal, symlinks, or .git."});
         let repo = json!({"type":"string","description":"Checkout to act in: owner/name or its dir from repo_clone/repo_list (app = the workspace's own directory). Optional when the workspace has exactly one cloned repository, or none (then app). Mutating a checkout (write, edit, bash, build, test, serve, git commit/pull/push) takes its working-tree lease, refused while another session holds it with uncommitted changes."});
-        vec![
-            definition("github_installations",
-                "Discover connected GitHub installation destinations and grants. Read-only; no workspace required. Choose the user's exact installation; repository_creation:write must be granted and accepted, not assumed.",
-                json!({}), &[]),
-            definition("github_repos",
-                "List GitHub repositories reachable through the user's connected installations (full_name, private, installation_id, account_login, default_branch), optionally filtered by a case-insensitive substring of full_name. Read-only; no workspace required. Use it to resolve a name like \"my reclipr\" to owner/name; per-installation errors are reported, not hidden.",
-                json!({"query":string}), &[]),
-            definition("repo_clone",
-                "Clone an existing GitHub repository (owner/name) into the bot's bound, ready workspace as a new checkout, verify its origin, and report its directory and HEAD commit. Requires Write approval. A repository already checked out in the workspace (by any session sharing it) is only verified and returned, preserving changes. Never repeat after an indeterminate outcome.",
-                json!({"repo":{"type":"string","description":"GitHub owner/name, e.g. from github_repos."}}), &["repo"]),
-            definition("repo_list",
-                "List the bound workspace's checkouts (repo = remote owner/name, null for the unpublished app directory; dir; this session's branch; default_branch; lease_session_id = session holding the working-tree lease). They include checkouts the bot's other sessions cloned. Read-only.",
-                json!({}), &[]),
-            definition("publication_snapshot",
-                "Inspect the exact candidate publication manifest (filenames, modes, SHA256 and snapshot digest) of the workspace's unpublished app checkout using Git ignore rules, without initializing Git. Review .gitignore first. Refresh after any source change; never fabricate the returned digest.",
-                json!({"repo":{"type":"string","description":"The unpublished checkout to inspect: app."}}), &["repo"]),
-            definition("publish_repository",
-                "Publish the workspace's unpublished app checkout in place to a NEW GitHub repository. Always requires exact-action approval covering shell + write + publication; provisioning is not consent. Takes the checkout's working-tree lease and uses this session's owned starkbot/<session-id> branch. Default private; public must be explicitly requested. Prepares one durable commit, uses stable idempotency, verifies upstream SHA, then records the new remote on the checkout (it becomes an ordinary checkout with session branches). For partial/blocked outcomes fix the reported dependency and repeat EXACT arguments to resume. Only authoritative status=failed, phase=preflight, repository_id=null permits a newly approved destination while preserving expected_snapshot and commit_message. Unknown creation never qualifies. Never clone/init/push manually.",
-                json!({"repo":{"type":"string","description":"The unpublished checkout to publish: app."},
-                    "installation_id":{"type":"integer","minimum":1},"name":string,
-                    "visibility":{"type":"string","enum":["private","public"],"default":"private"},
-                    "description":string,"commit_message":string,
-                    "expected_snapshot":{"type":"string","description":"Exact snapshot SHA256 from publication_snapshot, bound into approval."}}),
-                &["repo","installation_id","name","commit_message","expected_snapshot"]),
-            definition(
-                "buildr_limits",
-                "Read authenticated Buildr execution limits and protocol/resource-selection capabilities before provisioning or long builds. Does not provision or wake a workspace; no billing identifiers are exposed.",
-                json!({}),
-                &[],
-            ),
-            definition(
-                "workspace_create",
-                "Attach this session to its bot's persistent workspace, shared by the bot's Agent Chat sessions (no new compute and no approval; a hibernated one stays hibernated until workspace_wake), returning its status and checkouts; only when the bot has none for this Buildr connection is one provisioned (costs compute, needs provisioning authority), with its own app directory as an unpublished checkout. Binds durably. Poll workspace_status until ready, then repo_clone an existing repository or work in app.",
-                json!({"name":string}),
-                &[],
-            ),
-            definition(
-                "workspace_status",
-                "Get the bound workspace lifecycle/status. Queued/provisioning workspaces are polled up to ten minutes without more model turns; cancellation only stops observation. Never provisions or wakes.",
-                json!({}),
-                &[],
-            ),
-            definition(
-                "workspace_wake",
-                "Wake the bot's shared workspace. Requires provisioning permission and may incur compute cost.",
-                json!({}),
-                &[],
-            ),
-            definition(
-                "workspace_hibernate",
-                "Hibernate the bot's shared workspace for all its sessions, stopping running apps and revoking public exposure.",
-                json!({}),
-                &[],
-            ),
-            definition(
-                "read",
-                "Read UTF-8 remote file lines with full-content SHA256 for guarded edits; path '.' lists root. Files over 8 MiB are refused. Output is bounded.",
-                json!({"path":path,"offset":{"type":"integer","minimum":1},"limit":{"type":"integer","minimum":1,"maximum":1000},"repo":repo}),
-                &["path"],
-            ),
-            definition(
-                "glob",
-                "Find remote checkout files using a glob. Does not follow symlinks; skips .git/node_modules/target/.next. Scan capped at 20000 files.",
-                json!({"pattern":string,"limit":{"type":"integer","minimum":1,"maximum":1000},"repo":repo}),
-                &[],
-            ),
-            definition(
-                "grep",
-                "Search literal text remotely; returns bounded matching lines, never downloads a repository. UTF-8 files only; excludes generated directories. Scan capped at 32 MiB/20000 files.",
-                json!({"pattern":string,"path":path,"literal":{"type":"boolean","enum":[true]},"limit":{"type":"integer","minimum":1,"maximum":200},"repo":repo}),
-                &["pattern"],
-            ),
-            definition(
-                "write",
-                "Atomically create or replace a UTF-8 file. Existing file requires expected_sha256 from read; absent hash means only create if missing. Parents must already exist. Cooperating edits lock and compare content hash.",
-                json!({"path":path,"content":string,"expected_sha256":hash,"repo":repo}),
-                &["path", "content"],
-            ),
-            definition(
-                "edit",
-                "Guarded atomic unique literal replacement in a remote file. Requires full-content SHA256 from read; stale hash or zero/multiple old matches is an error.",
-                json!({"path":path,"expected_sha256":hash,"old":string,"new":string,"repo":repo}),
-                &["path", "expected_sha256", "old", "new"],
-            ),
-            definition(
-                "bash",
-                "Run arbitrary shell only on the remote bound checkout. Requires Shell approval, which grants remote filesystem/network authority (not sandboxed). For long commands use build or test.",
-                json!({"cmd":string,"repo":repo}),
-                &["cmd"],
-            ),
-            definition(
-                "build",
-                "Run a remote build with durable deadline and restart-resilient tracking. Read buildr_limits first; optional timeout_secs must fit the account plan. Shell permission required. Cancellation stops observing, not the remote job.",
-                json!({"cmd":string,"timeout_secs":{"type":"integer","minimum":1,"maximum":86400},"repo":repo}),
-                &["cmd"],
-            ),
-            definition(
-                "test",
-                "Run remote tests with a durable deadline and observed exit. Read buildr_limits first; optional timeout_secs must fit the account plan. Shell permission required. Cancellation does not kill the remote job.",
-                json!({"cmd":string,"timeout_secs":{"type":"integer","minimum":1,"maximum":86400},"repo":repo}),
-                &["cmd"],
-            ),
-            definition(
-                "git",
-                "Typed remote git operation on a checkout. status/diff/log/show are read-only and never create branches (log: recent commits, limit 1..50, default 10; show: one revision's metadata, --stat and patch, default HEAD, output bounded). commit/pull require Shell (hooks can execute); push requires Publish. In a cloned checkout the first commit creates the session branch starkbot/<session-id>; push only ever pushes that branch.",
-                json!({"op":{"type":"string","enum":["status","diff","log","show","commit","pull","push"]},"message":string,"branch":string,
-                    "limit":{"type":"integer","minimum":1,"maximum":50},"rev":{"type":"string","description":"Revision for show, e.g. HEAD, HEAD~1 or a SHA."},"repo":repo}),
-                &["op"],
-            ),
-            definition(
-                "pull_request",
-                "Open a GitHub pull request proposing this session's branch starkbot/<session-id> of a cloned checkout (head is always that branch). Requires Publish (exact-action approval unless granted): it creates a public artifact. Commit and git push first; it is refused before the branch exists or while commits are unpushed. base defaults to the repository's default branch. Idempotent upstream: if an open pull request for the same head and base exists it is returned with created=false, so retrying after an unclear outcome is safe. Report the returned html_url.",
-                json!({"repo":repo,"title":{"type":"string","description":"One-line title."},"body":{"type":"string","description":"Markdown description: what changed and why."},
-                    "base":{"type":"string","description":"Branch to merge into; defaults to the repository's default branch."},"draft":{"type":"boolean"}}),
-                &["repo", "title"],
-            ),
-            definition(
-                "pull_request_read",
-                "Read a GitHub pull request of any repository the user's installations reach (owner/name as listed by github_repos; it need not be cloned) through the bound workspace: title, body, state, draft/merged, author, head/base ref and SHA, changed files with unified-diff patches, and the newest 50 conversation and inline review comments (path/line null for conversation comments). Read-only: no approval, never takes a working-tree lease. When truncated is true, some patches or text were capped (see note); read the rest from a checkout (repo_clone, then git show/diff or read).",
-                json!({"repo":{"type":"string","description":"GitHub owner/name, e.g. from github_repos."},"number":{"type":"integer","minimum":1}}),
-                &["repo", "number"],
-            ),
-            definition(
-                "pull_request_review",
-                "Post one review on a GitHub pull request as a plain comment (never approves or requests changes): a Markdown body (summary, and what you verified) plus optional inline comments, each on a line of the head version that is part of the diff (line = new-file line number of a '+' or context line in the patch from pull_request_read). Requires Publish (exact-action approval unless granted): the review is public. At most 30 inline comments. A comment outside the diff is refused naming its path:line and nothing is posted; fix or drop it and call again. Not idempotent: never repeat after an unclear outcome. Report the returned url.",
-                json!({"repo":{"type":"string","description":"GitHub owner/name of the pull request's repository."},"number":{"type":"integer","minimum":1},
-                    "body":{"type":"string","description":"Review summary in Markdown, including what was verified."},
-                    "comments":{"type":"array","maxItems":30,"items":{"type":"object","properties":{
-                        "path":{"type":"string","description":"Repository-relative file path as listed in the pull request's files."},
-                        "line":{"type":"integer","minimum":1,"description":"Line number in the head (new) version of the file, inside the diff."},
-                        "body":{"type":"string","description":"Specific, actionable comment on that line."}},
-                        "required":["path","line","body"],"additionalProperties":false}}}),
-                &["repo", "number", "body"],
-            ),
-            definition(
-                "serve",
-                "Start a remote app server with a private owner preview. Arbitrary cmd requires Shell. Never makes a public exposure; bind the app to 0.0.0.0.",
-                json!({"cmd":string,"port":{"type":"integer","minimum":1,"maximum":65535},"ready_timeout_secs":{"type":"integer","minimum":1,"maximum":90},"repo":repo}),
-                &["cmd"],
-            ),
-            definition(
-                "serve_stop",
-                "Stop the bound remote app server.",
-                json!({}),
-                &[],
-            ),
-            definition(
-                "serve_logs",
-                "Read bounded remote app-server logs.",
-                json!({}),
-                &[],
-            ),
-            definition(
-                "preview",
-                "Mint an expiring authenticated owner preview link. This is not public exposure.",
-                json!({}),
-                &[],
-            ),
-            definition(
-                "fetch",
-                "Fetch a path only from the bound workspace app, never a host or external URL. Requires Write: an arbitrary app GET may mutate. Does not prove a SPA rendered.",
-                json!({"path":{"type":"string","description":"Absolute same-app path such as / or /api/health; not a URL."}}),
-                &[],
-            ),
-            definition(
-                "expose",
-                "Open the app to anyone with the address or revoke exposure. PublicPreview approval required, including revocation. Prefer authenticated preview.",
-                json!({"public":{"type":"boolean"}}),
-                &["public"],
-            ),
-            definition(
-                "render",
-                "Inspect the actual served app in a remote browser. Workspace app path only. Requires Write/browser time. The result includes a `screenshot` path to the PNG (null when the server has no object storage). Screenshots can contain page secrets.",
-                json!({"path":string,"preset":{"type":"string","enum":["phone","desktop"]},"selectors":{"type":"array","items":{"type":"string"},"maxItems":20},"full_page":{"type":"boolean"},"wait":{"oneOf":[{"type":"string","enum":["load","idle"]},{"type":"object","properties":{"selector":{"type":"string"}},"required":["selector"],"additionalProperties":false}]}}),
-                &[],
-            ),
-            definition(
-                "browser",
-                "Stateful remote browser on the workspace app only. open consumes browser time (Write), list is Read, close is Write; act requires Publish because UI actions may submit/publish data. No JavaScript eval or external URL navigation. Keep session_id to act/close; expired sessions fail truthfully. Results include a `screenshot` path to the PNG.",
-                json!({
-                    "op":{"type":"string","enum":["open","act","list","close"]},"session_id":{"type":"string","format":"uuid"},"path":string,
-                    "keep_alive_secs":{"type":"integer","minimum":1,"maximum":600},"preset":{"type":"string","enum":["phone","desktop"]},
-                    "selectors":{"type":"array","items":{"type":"string"},"maxItems":20},"full_page":{"type":"boolean"},
-                    "wait":{"oneOf":[{"type":"string","enum":["load","idle"]},{"type":"object","properties":{"selector":{"type":"string"}},"required":["selector"],"additionalProperties":false}]},
-                    "actions":{"type":"array","maxItems":25,"items":{"oneOf":[
-                        {"type":"object","properties":{"click":{"type":"string"}},"required":["click"],"additionalProperties":false},
-                        {"type":"object","properties":{"type":{"type":"object","properties":{"selector":{"type":"string"},"text":{"type":"string"},"append":{"type":"boolean"}},"required":["selector","text"],"additionalProperties":false}},"required":["type"],"additionalProperties":false},
-                        {"type":"object","properties":{"press":{"type":"string"}},"required":["press"],"additionalProperties":false},
-                        {"type":"object","properties":{"hover":{"type":"string"}},"required":["hover"],"additionalProperties":false},
-                        {"type":"object","properties":{"scroll":{"type":"string"}},"required":["scroll"],"additionalProperties":false},
-                        {"type":"object","properties":{"select":{"type":"object","properties":{"selector":{"type":"string"},"value":{"type":"string"}},"required":["selector","value"],"additionalProperties":false}},"required":["select"],"additionalProperties":false},
-                        {"type":"object","properties":{"navigate":{"type":"string"}},"required":["navigate"],"additionalProperties":false},
-                        {"type":"object","properties":{"wait":{"oneOf":[{"type":"string","enum":["idle","load"]},{"type":"object","properties":{"ms":{"type":"integer","minimum":0,"maximum":10000}},"required":["ms"],"additionalProperties":false},{"type":"object","properties":{"selector":{"type":"string"}},"required":["selector"],"additionalProperties":false}]}},"required":["wait"],"additionalProperties":false},
-                        {"type":"object","properties":{"back":{"type":"boolean"}},"required":["back"],"additionalProperties":false}
-                    ]}}
-                }),
-                &["op"],
-            ),
-        ]
+        Vec::from([
+            definition("github_installations", json!({}), &[]),
+            definition("github_repos", json!({"query":string}), &[]),
+            definition("buildr_workspaces", json!({}), &[]),
+            definition("repo_clone", json!({"repo":{"type":"string","description":"GitHub owner/name, e.g. from github_repos."}}), &["repo"]),
+            definition("repo_list", json!({}), &[]),
+            definition("publication_snapshot", json!({"repo":{"type":"string","description":"The unpublished checkout to inspect: app."}}), &["repo"]),
+            definition("publish_repository", json!({"repo":{"type":"string","description":"The unpublished checkout to publish: app."},
+                "installation_id":{"type":"integer","minimum":1},"name":string,
+                "visibility":{"type":"string","enum":["private","public"],"default":"private"},
+                "description":string,"commit_message":string,
+                "expected_snapshot":{"type":"string","description":"Exact snapshot SHA256 from publication_snapshot, bound into approval."}}), &["repo","installation_id","name","commit_message","expected_snapshot"]),
+            definition("buildr_limits", json!({}), &[]),
+            definition("workspace_create", json!({"name":string}), &[]),
+            definition("workspace_status", json!({}), &[]),
+            definition("workspace_wake", json!({}), &[]),
+            definition("workspace_hibernate", json!({}), &[]),
+            definition("read", json!({"path":path,"offset":{"type":"integer","minimum":1},"limit":{"type":"integer","minimum":1,"maximum":1000},"repo":repo}), &["path"]),
+            definition("glob", json!({"pattern":string,"limit":{"type":"integer","minimum":1,"maximum":1000},"repo":repo}), &[]),
+            definition("grep", json!({"pattern":string,"path":path,"literal":{"type":"boolean","enum":[true]},"limit":{"type":"integer","minimum":1,"maximum":200},"repo":repo}), &["pattern"]),
+            definition("write", json!({"path":path,"content":string,"expected_sha256":hash,"repo":repo}), &["path", "content"]),
+            definition("edit", json!({"path":path,"expected_sha256":hash,"old":string,"new":string,"repo":repo}), &["path", "expected_sha256", "old", "new"]),
+            definition("bash", json!({"cmd":string,"repo":repo}), &["cmd"]),
+            definition("build", json!({"cmd":string,"timeout_secs":{"type":"integer","minimum":1,"maximum":86400},"repo":repo}), &["cmd"]),
+            definition("test", json!({"cmd":string,"timeout_secs":{"type":"integer","minimum":1,"maximum":86400},"repo":repo}), &["cmd"]),
+            definition("git", json!({"op":{"type":"string","enum":["status","diff","log","show","commit","pull","push"]},"message":string,"branch":string,
+                "limit":{"type":"integer","minimum":1,"maximum":50},"rev":{"type":"string","description":"Revision for show, e.g. HEAD, HEAD~1 or a SHA."},"repo":repo}), &["op"]),
+            definition("pull_request", json!({"repo":repo,"title":{"type":"string","description":"One-line title."},"body":{"type":"string","description":"Markdown description: what changed and why."},
+                "base":{"type":"string","description":"Branch to merge into; defaults to the repository's default branch."},"draft":{"type":"boolean"}}), &["repo", "title"]),
+            definition("pull_request_read", json!({"repo":{"type":"string","description":"GitHub owner/name, e.g. from github_repos."},"number":{"type":"integer","minimum":1}}), &["repo", "number"]),
+            definition("pull_request_review", json!({"repo":{"type":"string","description":"GitHub owner/name of the pull request's repository."},"number":{"type":"integer","minimum":1},
+                "body":{"type":"string","description":"Review summary in Markdown, including what was verified."},
+                "comments":{"type":"array","maxItems":30,"items":{"type":"object","properties":{
+                    "path":{"type":"string","description":"Repository-relative file path as listed in the pull request's files."},
+                    "line":{"type":"integer","minimum":1,"description":"Line number in the head (new) version of the file, inside the diff."},
+                    "body":{"type":"string","description":"Specific, actionable comment on that line."}},
+                    "required":["path","line","body"],"additionalProperties":false}}}), &["repo", "number", "body"]),
+            definition("serve", json!({"cmd":string,"port":{"type":"integer","minimum":1,"maximum":65535},"ready_timeout_secs":{"type":"integer","minimum":1,"maximum":90},"repo":repo}), &["cmd"]),
+            definition("serve_stop", json!({}), &[]),
+            definition("serve_logs", json!({}), &[]),
+            definition("preview", json!({}), &[]),
+            definition("fetch", json!({"path":{"type":"string","description":"Absolute same-app path such as / or /api/health; not a URL."}}), &[]),
+            definition("expose", json!({"public":{"type":"boolean"}}), &["public"]),
+            definition("render", json!({"path":string,"preset":{"type":"string","enum":["phone","desktop"]},"selectors":{"type":"array","items":{"type":"string"},"maxItems":20},"full_page":{"type":"boolean"},"wait":{"oneOf":[{"type":"string","enum":["load","idle"]},{"type":"object","properties":{"selector":{"type":"string"}},"required":["selector"],"additionalProperties":false}]}}), &[]),
+            definition("browser", json!({
+                "op":{"type":"string","enum":["open","act","list","close"]},"session_id":{"type":"string","format":"uuid"},"path":string,
+                "keep_alive_secs":{"type":"integer","minimum":1,"maximum":600},"preset":{"type":"string","enum":["phone","desktop"]},
+                "selectors":{"type":"array","items":{"type":"string"},"maxItems":20},"full_page":{"type":"boolean"},
+                "wait":{"oneOf":[{"type":"string","enum":["load","idle"]},{"type":"object","properties":{"selector":{"type":"string"}},"required":["selector"],"additionalProperties":false}]},
+                "actions":{"type":"array","maxItems":25,"items":{"oneOf":[
+                    {"type":"object","properties":{"click":{"type":"string"}},"required":["click"],"additionalProperties":false},
+                    {"type":"object","properties":{"type":{"type":"object","properties":{"selector":{"type":"string"},"text":{"type":"string"},"append":{"type":"boolean"}},"required":["selector","text"],"additionalProperties":false}},"required":["type"],"additionalProperties":false},
+                    {"type":"object","properties":{"press":{"type":"string"}},"required":["press"],"additionalProperties":false},
+                    {"type":"object","properties":{"hover":{"type":"string"}},"required":["hover"],"additionalProperties":false},
+                    {"type":"object","properties":{"scroll":{"type":"string"}},"required":["scroll"],"additionalProperties":false},
+                    {"type":"object","properties":{"select":{"type":"object","properties":{"selector":{"type":"string"},"value":{"type":"string"}},"required":["selector","value"],"additionalProperties":false}},"required":["select"],"additionalProperties":false},
+                    {"type":"object","properties":{"navigate":{"type":"string"}},"required":["navigate"],"additionalProperties":false},
+                    {"type":"object","properties":{"wait":{"oneOf":[{"type":"string","enum":["idle","load"]},{"type":"object","properties":{"ms":{"type":"integer","minimum":0,"maximum":10000}},"required":["ms"],"additionalProperties":false},{"type":"object","properties":{"selector":{"type":"string"}},"required":["selector"],"additionalProperties":false}]}},"required":["wait"],"additionalProperties":false},
+                    {"type":"object","properties":{"back":{"type":"boolean"}},"required":["back"],"additionalProperties":false}
+                ]}}
+            }), &["op"]),
+        ])
     }
 }
 

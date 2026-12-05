@@ -65,6 +65,13 @@ fn helper(root: &Path, op: &str, args: Value) -> Value {
     serde_json::from_slice(&result.stdout).unwrap()
 }
 
+/// `prompts.ron` parses and describes exactly the Buildr tools.
+#[test]
+fn prompts_describe_exactly_the_buildr_tools() {
+    let tools: std::collections::BTreeSet<String> = ToolExecutor::definitions().into_iter().map(|tool| tool.name).collect();
+    assert_eq!(super::tools::PROMPTS.tools.keys().cloned().collect::<std::collections::BTreeSet<_>>(), tools);
+}
+
 #[test]
 fn paths_and_unknown_fields_are_rejected_before_approval() {
     for path in [

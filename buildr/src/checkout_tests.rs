@@ -142,6 +142,43 @@ async fn github_repos_filters_case_insensitively_bounds_and_reports_installation
     assert!(ToolExecutor::permission(&tool("github_repos", json!({"owner":"x"}))).is_err());
 }
 
+#[tokio::test]
+async fn buildr_workspaces_lists_every_workspace_with_its_repos_without_touching_any() {
+    let fake = FakeBuildr::start().await;
+    let other = Uuid::new_v4();
+    {
+        let mut s = fake.state.lock().unwrap();
+        s.status = "hibernated".into();
+        s.repos = vec![
+            json!({"id":Uuid::new_v4(),"workspace_id":fake.workspace,"dir":"app","repo_full_name":null,"branch":null,"is_default":true,"installation_id":null}),
+            json!({"id":Uuid::new_v4(),"workspace_id":fake.workspace,"dir":"reclipr","repo_full_name":"ethereumdegen/reclipr","branch":"main","is_default":false,"installation_id":2}),
+        ];
+        s.other_workspaces = vec![json!({"id":other,"name":"scratch","status":"ready","created_at":"2026-11-01T00:00:00Z","last_active_at":null,"sprite_name":"internal"})];
+    }
+    let executor = executor(&fake);
+    let sink = Sink::default();
+    // Unbound session; the bot's workspace is known but not attached.
+    let context = ToolContext { bot_workspace: Some(fake.workspace), ..session(None, vec![]) };
+    let listed = run(&executor, &tool("buildr_workspaces", json!({})), &context, &sink).await.unwrap();
+    assert!(!listed.is_error, "{:?}", listed.content);
+    assert_eq!(listed.content["total"], 2);
+    assert_eq!(listed.content["truncated"], false);
+    let [bot, scratch] = listed.content["workspaces"].as_array().unwrap().as_slice() else { panic!("{:?}", listed.content) };
+    assert_eq!((bot["id"].clone(), bot["status"].clone(), bot["this_bot"].clone()), (json!(fake.workspace), json!("hibernated"), json!(true)));
+    assert_eq!(bot["repos"], json!([
+        {"dir":"app","repo":null,"branch":null,"default":true},
+        {"dir":"reclipr","repo":"ethereumdegen/reclipr","branch":"main","default":false}]));
+    assert!(bot.get("sprite_name").is_none(), "Buildr internals are not passed on");
+    assert_eq!((scratch["name"].clone(), scratch["this_bot"].clone()), (json!("scratch"), json!(false)));
+    assert!(scratch.get("repos").is_none() && scratch["repos_error"].as_str().unwrap().contains("404"), "{scratch}");
+    // Only reads: nothing attached, woken or provisioned.
+    let methods: Vec<String> = fake.state.lock().unwrap().requests.iter().map(|(method, _, _)| method.clone()).collect();
+    assert!(methods.iter().all(|method| method == "GET"), "{methods:?}");
+    assert_eq!(fake.state.lock().unwrap().status, "hibernated");
+    assert_eq!(ToolExecutor::permission(&tool("buildr_workspaces", json!({}))).unwrap(), Permission::Read);
+    assert!(ToolExecutor::permission(&tool("buildr_workspaces", json!({"id":"x"}))).is_err());
+}
+
 #[test]
 fn repo_clone_validates_owner_name_and_requires_write() {
     assert_eq!(ToolExecutor::permission(&tool("repo_clone", json!({"repo":"ethereumdegen/reclipr"}))).unwrap(), Permission::Write);
