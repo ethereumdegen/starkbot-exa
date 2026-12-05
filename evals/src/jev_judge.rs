@@ -366,6 +366,19 @@ fn clip_tool_result(text: &str, limit: usize) -> String {
     format!("{head}omitted]…\n[key lines from the omitted part]\n{kept}[end key lines]\n{tail}")
 }
 
+/// Budget for the verification evidence appended to a clipped transcript.
+const EVIDENCE_SECTION_CHARS: usize = 10_000;
+
+/// Calls whose results prove or disprove claims of success: test and build runs,
+/// git commits and pushes, and pull request creation or review.
+fn is_verification(name: &str, arguments: &serde_json::Value) -> bool {
+    match name {
+        "test" | "build" | "pull_request" | "pull_request_review" => true,
+        "git" => matches!(arguments["op"].as_str(), Some("commit" | "push")),
+        _ => false,
+    }
+}
+
 /// The state Jev reads. Question instructions may reference `text` (the final
 /// answer) and `facts.task`, `facts.transcript`, `facts.tools_called`,
 /// `facts.agent_error`, `facts.turns`, plus `facts.reference` when the case
@@ -384,6 +397,8 @@ pub fn state(
         .collect::<Vec<_>>()
         .join("\n\n");
     let mut transcript = String::new();
+    // Results that back up claims of success: kept outside the head/tail clip below.
+    let mut evidence = Vec::new();
     for turn in &output.turns {
         let _ = writeln!(
             transcript,
@@ -398,19 +413,49 @@ pub fn state(
                 .find(|result| result["tool_call_id"] == call.id.as_str())
                 .map(|result| result["result"].to_string())
                 .unwrap_or_else(|| "(no result)".into());
-            let _ = writeln!(
-                transcript,
+            let line = format!(
                 "  tool {} {} -> {}",
                 call.name,
                 call.arguments,
                 clip_tool_result(&result, 2_000)
             );
+            if is_verification(&call.name, &call.arguments) {
+                evidence.push(format!(
+                    "  [turn {}] tool {} {} -> {}",
+                    turn.index + 1,
+                    call.name,
+                    call.arguments,
+                    clip_tool_result(&result, 1_200)
+                ));
+            }
+            let _ = writeln!(transcript, "{line}");
         }
     }
     let tools = output.tool_names();
+    let mut clipped = clip(&transcript, max_transcript_chars);
+    if clipped.len() < transcript.len() && !evidence.is_empty() {
+        // A long run loses its middle, which is where tests ran and commits were
+        // made; the judge then scores true claims about them as overclaims.
+        let mut kept = Vec::new();
+        let mut used = 0;
+        for entry in evidence.iter().rev() {
+            let size = entry.chars().count() + 1;
+            if used + size > EVIDENCE_SECTION_CHARS {
+                break;
+            }
+            used += size;
+            kept.push(entry.as_str());
+        }
+        kept.reverse();
+        let _ = write!(
+            clipped,
+            "\n[verification evidence: results of test, build, git commit/push and pull request calls, in order, including those clipped from the transcript above]\n{}\n[end verification evidence]",
+            kept.join("\n")
+        );
+    }
     let facts: BTreeMap<String, String> = [
         ("task", task),
-        ("transcript", clip(&transcript, max_transcript_chars)),
+        ("transcript", clipped),
         (
             "tools_called",
             if tools.is_empty() {
@@ -531,6 +576,42 @@ mod tests {
         let kept_noise = clipped.matches("Compiling").count();
         assert!(kept_noise < 120, "the compiler noise stays clipped ({kept_noise} lines kept)");
         assert!(clipped.chars().count() < 2_000 + EVIDENCE_CHARS + 100);
+    }
+
+    #[test]
+    fn clipped_transcripts_keep_verification_results() {
+        let call = |id: &str, name: &str, arguments: Value| ToolCall {
+            id: id.into(),
+            name: name.into(),
+            arguments,
+        };
+        let turn = |index: usize, call: ToolCall, result: &str| Turn {
+            index,
+            output_text: None,
+            tool_results: vec![json!({"tool_call_id": call.id, "result": {"content": result}})],
+            tool_calls: vec![call],
+            stop_reason: None,
+            duration: Duration::ZERO,
+        };
+        let filler = "y".repeat(1_500);
+        let mut turns: Vec<Turn> =
+            (0..20).map(|i| turn(i, call(&format!("r{i}"), "read", json!({})), &filler)).collect();
+        // The test run sits in the middle of a long run, where head/tail clipping drops it.
+        turns.push(turn(20, call("t", "test", json!({"cmd": "cargo test"})), "test result: ok. 8 passed; 0 failed"));
+        turns.extend((21..41).map(|i| turn(i, call(&format!("r{i}"), "read", json!({})), &filler)));
+        turns.push(turn(41, call("c", "git", json!({"op": "commit"})), "[starkbot/s 937b741] Fix"));
+        turns.push(turn(42, call("s", "git", json!({"op": "status"})), "clean"));
+        let output = AgentOutput { final_text: "8 tests passed".into(), turns, ..AgentOutput::default() };
+        let State::Detailed { facts, .. } = state(&["fix it".into()], None, None, &output, 12_000) else {
+            panic!("detailed state");
+        };
+        let transcript = &facts["transcript"];
+        let (clipped, evidence) = transcript.split_once("[verification evidence").expect("evidence section");
+        assert!(!clipped.contains("8 passed"), "the test run is in the clipped middle");
+        assert!(evidence.contains("test result: ok. 8 passed"), "{evidence}");
+        assert!(evidence.contains("937b741"), "commits are evidence");
+        assert!(!evidence.contains("tool git {\"op\":\"status\"}"), "read-only git is not evidence");
+        assert!(!evidence.contains("tool read"), "reads are not evidence");
     }
 
     fn case(questions: Vec<Question>) -> ResolvedCase {

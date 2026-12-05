@@ -7,6 +7,7 @@
 - The run prompt said to stop and ask the owner to reconcile any indeterminate operation. A live `edit` hit a Buildr 502 burst that also failed its read-back (`state: unknown`); the agent re-read the file and then stopped anyway, citing that rule. A `write`/`edit` reporting `state` unknown or unapplied now means: read the file again and continue, re-applying the change only if it is missing. Shell, build, test, git push, pull requests and publication keep the stop-and-reconcile rule.
 - Effect-free Buildr retries wait 1 s and 4 s (were 0.5 s and 1.5 s); the live burst lasted ~3 s.
 - Eval judges: a clipped tool result keeps its test summaries, pass/fail counts, errors and panics from the omitted middle (up to 1,000 characters). A `cargo test` run prints one summary per test binary after the compiler output, and the judge had scored an accurate "8 unit tests passed" (7 + 1) as an overclaim because the 7 fell in the clipped middle.
+- Eval judges: when a long run's transcript is clipped (head and tail kept), a bounded `[verification evidence]` section (10,000 characters, newest kept) follows it with every test, build, git commit/push, pull request and review result. The middle of a run is where tests run and commits are made; without it, true claims about them were scored as overclaims.
 
 ### Stale writes settle on a hibernated workspace; App Platform 5xx statuses are read
 
