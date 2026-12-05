@@ -221,3 +221,5 @@ mod collaboration_port_tests;
 mod realtime_port_tests;
 #[cfg(test)]
 mod identity_port_tests;
+#[cfg(test)]
+mod recovery_tests;

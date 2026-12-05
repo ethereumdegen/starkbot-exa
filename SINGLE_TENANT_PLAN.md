@@ -2,7 +2,7 @@
 
 Branch `single-tenant-sqlite`. Production (`main`, multi-tenant Postgres) is untouched until we switch.
 
-**Keeping up with `main`:** merge `origin/main` into this branch at every phase boundary (last: `6da3a05`, through `72bfc17`). Files rewritten here (backend modules, schema, auth) take this branch's side and get upstream's changes ported by meaning, not text; everything else merges normally.
+**Keeping up with `main`:** merge `origin/main` into this branch at every phase boundary (last: `eb01c54` and `4636b62`, through `4636b62`: re-issued uncertain pull requests, Resolve, Release lease; the Postgres function from upstream migration `0016` became the view in `0003_unresolved_operations.sql`, upstream's `recovery_tests.rs` became the SQLite `recovery_tests.rs`). Files rewritten here (backend modules, schema, auth) take this branch's side and get upstream's changes ported by meaning, not text; everything else merges normally.
 
 ## Decisions
 
@@ -32,7 +32,7 @@ Branch `single-tenant-sqlite`. Production (`main`, multi-tenant Postgres) is unt
 
 ## SQLite conventions (all code follows these)
 
-- **Pools:** one writer pool with exactly 1 connection and a read-only read pool (`db::Db`). Every transaction that writes starts with `BEGIN IMMEDIATE` on the writer pool (`Db::write`), so writes are serialized and never fail with a lock upgrade (`SQLITE_BUSY`). Reads that must see a consistent snapshot use one read transaction (`Db::read`). PRAGMAs: `journal_mode=WAL`, `synchronous=NORMAL`, `foreign_keys=ON`, `busy_timeout=5000`. Migrations (`backend/migrations/`: the fresh schema `0001_single_tenant.sql`, then additive ones such as `0002_secret_use_audit.sql`, never edited once released) run at boot on the writer.
+- **Pools:** one writer pool with exactly 1 connection and a read-only read pool (`db::Db`). Every transaction that writes starts with `BEGIN IMMEDIATE` on the writer pool (`Db::write`), so writes are serialized and never fail with a lock upgrade (`SQLITE_BUSY`). Reads that must see a consistent snapshot use one read transaction (`Db::read`). PRAGMAs: `journal_mode=WAL`, `synchronous=NORMAL`, `foreign_keys=ON`, `busy_timeout=5000`. Migrations (`backend/migrations/`: the fresh schema `0001_single_tenant.sql`, then additive ones such as `0002_secret_use_audit.sql` and `0003_unresolved_operations.sql`, never edited once released) run at boot on the writer.
 - **Never nest writers:** the writer has one connection, so opening a second write transaction, or calling futureauth (which uses the writer pool), while holding one waits until the 30 s acquire timeout.
 - **Short write transactions:** never hold the writer across network I/O (already a rule). The scheduler heartbeat must not be starved: keep each write transaction small.
 - **Row locks** (`FOR UPDATE`, `FOR SHARE`, `SKIP LOCKED`, advisory locks) disappear: the single writer serializes everything. Re-check invariants (fence token, status, version) inside the write transaction instead. `store::command_lock` and `collaboration::lock_resource` therefore have no SQLite equivalent; drop their calls.
@@ -207,17 +207,20 @@ A bot's sessions and runs, reached only through that bot (another bot's id → 4
 | GET / POST | `…/{session_id}/inputs` | viewer / member | pending inputs (≤32) / queue one → 202 (`session.input_queued` on the `bot` and `session` streams) |
 | DELETE | `…/{session_id}/inputs/{input_id}` | member | withdraw → 204 (`session.input_deleted`) |
 | GET | `…/{session_id}/diff` | viewer | `?repo=`; read-only Buildr `git diff` of a checkout |
-| GET | `…/{session_id}/checkouts` | viewer | the bound workspace's checkouts with this session's branch and lease holders |
+| GET | `…/{session_id}/checkouts` | viewer | the bound workspace's checkouts with this session's branch and lease holders (`lease: {session_id, holder: active|unreconciled|idle, run_id?}`; a holder paused awaiting input on unresolved operations is `unreconciled`) |
+| GET | `…/{session_id}/unresolved` | viewer | the session's unresolved operations (≤100, oldest first): `{run_id, run_status, tool_call_id, tool, arguments (redacted), detail?, created_at}` from the `unresolved_invocations` view, runs not queued or running |
 | GET / PUT | `…/{session_id}/todo` | viewer / member | `{phases, revision}` / `{phases, expected_revision}` (no active run; compare-and-set; the edit joins the transcript as a reminder) |
 | GET | `…/{session_id}/plans` | viewer | `propose_plan` reviews, newest first (≤100) |
 | POST | `…/{session_id}/release-workspace` | member | detach (no active run, publication or unresolved effect); releases only leases whose tree Buildr verifies clean; audited `workspace_released` |
-| GET | `/api/v3/bots/{bot_id}/workspace` | viewer | the bot workspace (checkouts, branches, lease holders, attached sessions, live status through the owning connection) or `null` |
+| GET | `/api/v3/bots/{bot_id}/workspace` | viewer | the bot workspace (checkouts with branches and `lease` holder state, attached sessions, live status through the owning connection, `can_release_leases`) or `null` |
+| POST | `/api/v3/bots/{bot_id}/workspace/release-lease` | control authority and (admin role or the bot's creator); same rule as upstream | `{dir, session_id}` → `{workspace_id, repo, dir, previous_session_id, cancelled_run_ids, stopping_run_ids, abandoned, dirty, message}`: cancels the holder's queued/awaiting runs (running ones get `cancel_requested`), settles its unresolved operations as abandoned (`remote_unknown_settled`, `operation_abandoned`), clears the lease (`checkout_lease_released` event + audit); tree checked clean/dirty through the owning connection before the write transaction; never touches files. 403 / 404 unknown bot or dir / 409 no workspace, lease moved, or `app` with an unfinished publication |
 | GET | `…/{run_id}` | viewer | |
 | GET | `…/{run_id}/trace` | viewer | `?after=<event id>&limit=` (≤1000) |
 | GET | `…/{run_id}/events` | viewer | SSE (`Last-Event-ID`/`after`); ends after a terminal or awaiting-input replay or when the credential no longer holds unchanged |
 | POST | `…/{run_id}/steer` | member | `{message, command_id?}` → 202; resumes an awaiting-input run without pending approval or indeterminate call; ≤32 pending |
 | POST | `…/{run_id}/cancel` | member | queued/awaiting-input → `cancelled` now (interrupted tool calls completed, `run_end`); running → `cancel_requested` |
-| POST | `…/{run_id}/reconcile` | member | paused/ended runs only; observes known Buildr jobs and reads back unconfirmed writes (`settle::{stale, observe, record}`, `Scope::Run`) before the write transaction; never resumes; audited `remote_jobs_reconciled` |
+| POST | `…/{run_id}/reconcile` | member | paused/ended runs only; observes known Buildr jobs, reads back unconfirmed writes and re-issues an unresolved `pull_request` once (`settle::{stale, observe, record}`, `Scope::Run`) before the write transaction; a run paused on a pull request so settled is queued again when nothing else is unresolved (`automatically_resumed`); audited `remote_jobs_reconciled` |
+| POST | `…/{run_id}/resolve` | member | `{tool_call_id, outcome: not_applied|applied}` on a paused/ended run: `store::settle_invocation` completes the call (`remote_not_started` error / `remote_finished` attestation), replaces the context result, `operation_resolved` event + audit; queues the session's paused run (no pending approval) once nothing is unresolved; 409 running/queued or nothing to settle |
 | GET | `…/{run_id}/approvals` | viewer | `?after=<approval id>&limit=`; pending past expiry reads `expired` |
 | POST | `/api/v3/bots/{bot_id}/approvals/{approval_id}/resolve` | member | `{approved, note?}` on an awaiting-input run: digest re-checked against the current binding, initiating authority re-checked when approving; writes `status`, `resolved_by`, `approver_user_version`, `approver_credential_id/kind`, `note`; approved `propose_plan` leaves plan mode; a denial records an error tool result; the run is requeued and the worker woken |
 
@@ -254,7 +257,7 @@ Phase B (done): every module is back in the tree and on SQLite.
 | `integrations.rs` | **Ported (phase B).** Routes in "API v3 routes". |
 | `bots.rs` | **Ported (phase B).** Routes in "API v3 routes"; no projects, memberships or agent-project fields in responses. |
 | `skills.rs` | **Ported (phase B).** Routes in "API v3 routes"; the per-session skills route moved here from `api.rs`. |
-| `settle.rs` | **Ported (phase B).** |
+| `settle.rs` | **Ported (phase B).** Upstream `eb01c54`: `Observed::{File, PullRequest}`; an unresolved `pull_request` is re-issued once (`ToolExecutor::reissue_pull_request`; lease checks only while the instance budget allows and `store::run_authorized`), recorded through `store::settle_invocation`. |
 | `evals.rs` | **Ported (phase B).** Routes in "API v3 routes" (Evals). |
 | `bin/admin-key.rs` | **Deleted (phase B).** It provisioned the Postgres runtime role and administered project keys. Headless bootstrap is `ADMIN_EMAILS` (first sign-in is admin); keys come from `POST /api/v3/keys` or device login; backups from `web backup` / `GET /api/v3/admin/backup` (`backup.rs`). `web` is the only binary. |
 | `AppState` fields | Re-added: `realtime` hub, `buildr`/`executor` (always `None` on the instance state; set per run from its pinned connection), `wake`, `scheduler_done`. `config_errors` is gone. |
@@ -423,3 +426,16 @@ New files `run_port_tests.rs` (RN), `agent_chat_port_tests.rs` (AC), `instance_p
 | eval_run: `silent_running_runs_are_abandoned_and_refuse_late_updates` | ported: IN `silent_eval_runs_are_abandoned_after_ten_minutes_and_refuse_late_updates` |
 | eval_run: `eval_runs_are_isolated_per_project` | dropped: tenancy/RLS. Analogue: another bot's path never reaches a run (IN, first eval test) |
 | eval_run: `eval_run_results_are_limited_to_four_mebibytes` | covered: API `eval_runs_belong_to_a_bot_and_stale_runs_are_abandoned` (512 KiB accepted, PUT 413); ported: IN `eval_results_are_limited_to_four_mebibytes_by_the_api_and_the_table` (POST 413, table CHECK) |
+
+### Recovery (upstream `eb01c54`)
+
+New file `recovery_tests.rs` (RC), on the `Exec` fixture and `lib::routes`.
+
+| Upstream test | Fate |
+| --- | --- |
+| recovery: `an_uncertain_pull_request_is_reissued_once_and_settles_in_the_run` | ported: RC same name |
+| recovery: `a_pull_request_uncertain_twice_pauses_and_reconcile_reissues_it_and_resumes_the_run` | ported: RC same name (HTTP `…/runs/{run_id}/reconcile`, `…/sessions/{session_id}/unresolved` with a read key) |
+| recovery: `a_holder_paused_on_unresolved_operations_is_listed_unreconciled_and_named_in_refusals` | ported: RC same name (`…/checkouts`, `repo_list`, `/api/v3/bots/{bot_id}/workspace`) |
+| recovery: `a_member_resolves_an_unresolved_operation_and_the_paused_run_resumes` | ported: RC same name (viewer and read key 403; another bot's path 404) |
+| recovery: `the_bots_owner_or_an_admin_force_releases_a_stuck_sessions_lease` | ported: RC same name (bot creator instead of owner; read key 403, unknown bot 404) |
+| reconcile: `an_unresolved_remote_build_job_stays_unreconciled_and_blocking` (new wording) | covered: EX same name and WP `a_remote_build_job_on_a_hibernated_workspace_is_not_settled_by_hibernation` assert "use Resolve on its run", "Release lease", "not Buildr's" |

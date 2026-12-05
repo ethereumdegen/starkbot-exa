@@ -42,16 +42,19 @@ pub fn router() -> Router<AppState> {
         .route(&format!("{SESSION}/inputs/{{input_id}}"), delete(delete_input))
         .route(&format!("{SESSION}/diff"), get(diff))
         .route(&format!("{SESSION}/checkouts"), get(checkouts))
+        .route(&format!("{SESSION}/unresolved"), get(unresolved))
         .route(&format!("{SESSION}/todo"), get(todo).put(update_todo))
         .route(&format!("{SESSION}/plans"), get(plans))
         .route(&format!("{SESSION}/release-workspace"), post(release_workspace))
         .route("/api/v3/bots/{bot_id}/workspace", get(bot_workspace))
+        .route("/api/v3/bots/{bot_id}/workspace/release-lease", post(release_lease))
         .route(RUN, get(run))
         .route(&format!("{RUN}/trace"), get(trace))
         .route(&format!("{RUN}/events"), get(events))
         .route(&format!("{RUN}/steer"), post(steer))
         .route(&format!("{RUN}/cancel"), post(cancel))
         .route(&format!("{RUN}/reconcile"), post(reconcile))
+        .route(&format!("{RUN}/resolve"), post(resolve_operation))
         .route(&format!("{RUN}/approvals"), get(approvals))
         .route("/api/v3/bots/{bot_id}/approvals/{approval_id}/resolve", post(resolve))
 }
@@ -60,14 +63,16 @@ pub fn router() -> Router<AppState> {
 #[openapi(
     paths(
         create_session, sessions, session, update_session, read_state, read_session, mark_session_read,
-        session_runs, messages, send, inputs, queue_input, delete_input, diff, checkouts, todo, update_todo,
-        plans, release_workspace, bot_workspace, run, trace, events, steer, cancel, reconcile, approvals, resolve
+        session_runs, messages, send, inputs, queue_input, delete_input, diff, checkouts, unresolved, todo, update_todo,
+        plans, release_workspace, bot_workspace, release_lease, run, trace, events, steer, cancel, reconcile,
+        resolve_operation, approvals, resolve
     ),
     components(schemas(
         Session, Checkout, LeaseHolder, BotWorkspace, BotWorkspaceCheckout, AttachedSession, SessionMode,
         CreateSession, Policy, Input, Accepted, PendingInput, SessionReadState, UpdateSession, SessionTodo,
         UpdateTodo, SessionPlan, MarkSessionRead, Run, RunStatus, Usage, Event, Message, ToolCall, Approval,
-        ResolveApproval, ErrorBody, ErrorDetail
+        ResolveApproval, UnresolvedOperation, ResolveOperation, OperationOutcome, ReleaseLease, LeaseRelease,
+        AbandonedOperation, ErrorBody, ErrorDetail
     ))
 )]
 pub struct AgentChatDoc;
@@ -1089,6 +1094,9 @@ pub struct BotWorkspace {
     pub checkouts: Vec<BotWorkspaceCheckout>,
     /// Sessions currently attached (most recently active first, at most 100).
     pub sessions: Vec<AttachedSession>,
+    /// Whether the caller may force-release checkout leases (an admin, or the bot's
+    /// creator, with control authority): `POST .../workspace/release-lease`.
+    pub can_release_leases: bool,
 }
 #[derive(serde::Serialize, utoipa::ToSchema)]
 pub struct BotWorkspaceCheckout {
@@ -1100,6 +1108,8 @@ pub struct BotWorkspaceCheckout {
     /// Session holding the working-tree lease (it may have uncommitted changes).
     pub lease_session_id: Option<Uuid>,
     pub lease_session_title: Option<String>,
+    /// The holder's state (`active`, `unreconciled` with the run to resolve, or `idle`).
+    pub lease: Option<LeaseHolder>,
     /// Per-session branches `starkbot/<session-id>` created in this checkout.
     pub branches: Vec<String>,
 }
@@ -1116,6 +1126,7 @@ fn workspace_checkout(row: &SqliteRow) -> ApiResult<BotWorkspaceCheckout> {
         created_by_session: row.uuid("created_by_session")?,
         lease_session_id: row.opt_uuid("lease_session_id")?,
         lease_session_title: row.try_get("lease_session_title")?,
+        lease: None,
         branches: serde_json::from_value(row.try_get("branches")?)?,
     })
 }
@@ -1136,7 +1147,7 @@ pub async fn bot_workspace(
         return Ok(Json(None));
     };
     let workspace_id = row.uuid("workspace_id")?;
-    let checkouts = sqlx::query(
+    let mut checkouts = sqlx::query(
         "SELECT w.repo,w.dir,w.default_branch,w.created_by_session,w.lease_session_id,s.title AS lease_session_title,
           (SELECT json_group_array(branch) FROM (SELECT b.branch FROM checkout_branches b WHERE b.workspace_id=w.workspace_id AND b.dir=w.dir ORDER BY b.created_at,b.branch)) AS branches
           FROM workspace_checkouts w LEFT JOIN sessions s ON s.id=w.lease_session_id WHERE w.workspace_id=$1 ORDER BY w.created_at,w.dir",
@@ -1147,6 +1158,12 @@ pub async fn bot_workspace(
     .iter()
     .map(workspace_checkout)
     .collect::<ApiResult<Vec<_>>>()?;
+    for checkout in &mut checkouts {
+        if let Some(holder) = checkout.lease_session_id {
+            checkout.lease = Some(store::lease_holder(&mut tx, holder).await.map_err(failed("could not read lease holders"))?);
+        }
+    }
+    let can_release_leases = lease_authority(&mut tx, &principal, bot_id).await?;
     let sessions = sqlx::query("SELECT id,title FROM sessions WHERE workspace_id=$1 ORDER BY updated_at DESC,id LIMIT 100")
         .bind(db::id(workspace_id))
         .fetch_all(&mut *tx)
@@ -1178,7 +1195,235 @@ pub async fn bot_workspace(
         status_error,
         checkouts,
         sessions,
+        can_release_leases,
     })))
+}
+
+#[derive(Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseLease {
+    /// The checkout's directory in the bot's workspace.
+    pub dir: String,
+    /// The holder the caller saw: refused (409) when the lease moved since.
+    pub session_id: Uuid,
+}
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct AbandonedOperation {
+    pub run_id: Uuid,
+    pub tool_call_id: String,
+    pub tool: String,
+}
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct LeaseRelease {
+    pub workspace_id: Uuid,
+    pub repo: Option<String>,
+    pub dir: String,
+    pub previous_session_id: Uuid,
+    /// The holder's runs cancelled (they were queued or awaiting input).
+    pub cancelled_run_ids: Vec<Uuid>,
+    /// The holder's running runs: cancellation was requested; they stop at their next step.
+    pub stopping_run_ids: Vec<Uuid>,
+    /// The holder's unresolved operations, settled as abandoned by the user.
+    pub abandoned: Vec<AbandonedOperation>,
+    /// Whether the tree holds uncommitted changes (`null`: it could not be checked).
+    pub dirty: Option<bool>,
+    pub message: String,
+}
+/// Whether `principal` may force-release `bot_id`'s checkout leases: with control
+/// authority, an admin or the bot's creator. `not_found` when the bot does not exist.
+async fn lease_authority(c: &mut SqliteConnection, principal: &Principal, bot_id: Uuid) -> ApiResult<bool> {
+    let row = sqlx::query("SELECT created_by FROM bots WHERE id=$1")
+        .bind(db::id(bot_id))
+        .fetch_optional(&mut *c)
+        .await?
+        .ok_or_else(ApiError::not_found)?;
+    Ok(principal.control().is_ok() && (principal.role == "admin" || row.opt_uuid("created_by")? == Some(principal.user_id)))
+}
+/// The checkout `dir` of the bot's workspace whose lease `holder` holds; 409 when the
+/// bot has no workspace or the lease moved, 404 for an unknown checkout.
+async fn leased_checkout(c: &mut SqliteConnection, bot_id: Uuid, dir: &str, holder: Uuid) -> ApiResult<(Uuid, (Uuid, i64), Checkout)> {
+    let bot = sqlx::query("SELECT workspace_id,integration_id,integration_version FROM bot_workspaces WHERE bot_id=$1")
+        .bind(db::id(bot_id))
+        .fetch_optional(&mut *c)
+        .await?
+        .ok_or_else(|| ApiError::conflict("this bot has no workspace"))?;
+    let workspace = bot.uuid("workspace_id")?;
+    let row = sqlx::query("SELECT repo,dir,default_branch,lease_session_id FROM workspace_checkouts WHERE workspace_id=$1 AND dir=$2")
+        .bind(db::id(workspace))
+        .bind(dir)
+        .fetch_optional(&mut *c)
+        .await?
+        .ok_or_else(ApiError::not_found)?;
+    let checkout = Checkout {
+        repo: row.try_get("repo")?,
+        dir: row.try_get("dir")?,
+        branch: None,
+        default_branch: row.try_get("default_branch")?,
+        lease_session_id: row.opt_uuid("lease_session_id")?,
+        lease: None,
+    };
+    if checkout.lease_session_id != Some(holder) {
+        return Err(ApiError::conflict("the checkout's lease is no longer held by that session; refresh and retry"));
+    }
+    Ok((workspace, (bot.uuid("integration_id")?, bot.try_get("integration_version")?), checkout))
+}
+/// The bot's manager (an admin, or its creator, with control authority) force-releases a
+/// checkout's working-tree lease held by a stuck session: the holder's queued, awaiting
+/// or running runs are cancelled (cancel semantics), its unresolved operations are
+/// settled as abandoned by the user (`operation_abandoned` events naming them), and the
+/// lease is cleared. Files are never touched: a dirty tree's uncommitted changes become
+/// an orphaned checkout, which the next session to change it must adopt with the user's
+/// approval.
+#[utoipa::path(post,path="/api/v3/bots/{bot_id}/workspace/release-lease",request_body=ReleaseLease,params(("bot_id"=Uuid,Path)),responses((status=200,body=LeaseRelease),(status=403,body=ErrorBody),(status=404,body=ErrorBody),(status=409,body=ErrorBody)),tag="Agent Chat",security(("cookie"=[]),("bearer"=[])))]
+pub async fn release_lease(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path(BotPath { bot_id }): Path<BotPath>,
+    Json(input): Json<ReleaseLease>,
+) -> ApiResult<Json<LeaseRelease>> {
+    let holder = input.session_id;
+    // Read the checkout and check authority first; the tree is inspected before the
+    // transaction that releases it (no transaction is held over network I/O).
+    let (workspace, owner, checkout) = {
+        let mut tx = principal.read(&state).await?;
+        if !lease_authority(&mut tx, &principal, bot_id).await? {
+            return Err(ApiError::forbidden());
+        }
+        let found = leased_checkout(&mut tx, bot_id, &input.dir, holder).await?;
+        tx.commit().await?;
+        found
+    };
+    let dirty = match &checkout.repo {
+        // The unpublished app checkout has no git history to tell.
+        None => None,
+        Some(_) => match crate::integrations::instance_buildr(&state).await {
+            Ok(Some((connection, client))) if connection == owner => client.checkout_clean(workspace, &checkout).await.ok().map(|clean| !clean),
+            _ => None,
+        },
+    };
+    let mut tx = principal.write(&state).await?;
+    if !lease_authority(&mut tx, &principal, bot_id).await? {
+        return Err(ApiError::forbidden());
+    }
+    if leased_checkout(&mut tx, bot_id, &checkout.dir, holder).await?.0 != workspace {
+        return Err(ApiError::conflict("the bot's workspace changed; refresh and retry"));
+    }
+    if checkout.repo.is_none() {
+        let publishing: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM session_publications WHERE session_id=$1 AND json_extract(state,'$.stage')<>'succeeded')")
+            .bind(db::id(holder))
+            .fetch_one(&mut *tx)
+            .await?;
+        if publishing {
+            return Err(ApiError::conflict(
+                "the holder's publication of this app checkout is unfinished; resume or reconcile that publication before releasing its lease",
+            ));
+        }
+    }
+    let user = principal.user_id;
+    // Existing cancel semantics: queued and awaiting runs end now, running ones are asked to stop.
+    let active = sqlx::query("SELECT id,status,remote_job FROM runs WHERE session_id=$1 AND status IN ('queued','running','awaiting_input') ORDER BY created_at,id")
+        .bind(db::id(holder))
+        .fetch_all(&mut *tx)
+        .await?;
+    let (mut cancelled, mut stopping) = (Vec::new(), Vec::new());
+    for row in &active {
+        let run = row.uuid("id")?;
+        let running = row.try_get::<String, _>("status")? == "running";
+        sqlx::query("UPDATE runs SET cancel_requested=1,cancelled_by=$2,status=CASE WHEN status IN ('queued','awaiting_input') THEN 'cancelled' ELSE status END WHERE id=$1")
+            .bind(db::id(run))
+            .bind(db::id(user))
+            .execute(&mut *tx)
+            .await?;
+        store::sync_run_status(&mut tx, run).await.map_err(failed("could not record the run status"))?;
+        store::append_event(&mut tx, run, "cancel_requested", json!({"user_id":user,"reason":"checkout_lease_released","dir":checkout.dir,
+            "message":"Provider/new tool execution will stop; existing remote jobs may still be running","remote_job":row.try_get::<Option<Value>, _>("remote_job")?}))
+            .await
+            .map_err(failed("could not persist cancellation"))?;
+        if running {
+            stopping.push(run);
+        } else {
+            store::append_event(&mut tx, run, "run_end", json!({"status":"cancelled"}))
+                .await
+                .map_err(failed("could not persist cancellation"))?;
+            cancelled.push(run);
+        }
+    }
+    if !cancelled.is_empty() {
+        store::repair_terminal_tools(&mut tx, holder)
+            .await
+            .map_err(failed("could not persist interrupted tool results"))?;
+    }
+    let label = checkout.label().to_owned();
+    let unresolved = sqlx::query(
+        "SELECT run_id,call FROM unresolved_invocations WHERE session_id=$1 AND run_status NOT IN ('queued','running') ORDER BY created_at,call_id LIMIT 1024",
+    )
+    .bind(db::id(holder))
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut abandoned = Vec::with_capacity(unresolved.len());
+    for row in unresolved {
+        let run = row.uuid("run_id")?;
+        let call: ToolCall = serde_json::from_value(row.try_get("call")?)?;
+        let result = ToolResult {
+            content: json!({"error":format!("This {} call's outcome was never confirmed, and the user force-released this session's lease of checkout {label}, abandoning it: whether it applied is unknown. Nothing of this session is in flight any more; inspect its effect before relying on it.", call.name),"outcome":"abandoned","abandoned_by_user":user}),
+            is_error: true,
+            remote_job_id: None,
+            disposition: Some("remote_unknown_settled".into()),
+        };
+        if store::settle_invocation(&mut tx, run, &call.id, &result, json!({"by":"lease_release","user_id":user,"dir":checkout.dir}))
+            .await
+            .map_err(failed("could not persist abandoned operations"))?
+        {
+            store::append_event(&mut tx, run, "operation_abandoned", json!({"tool_call_id":call.id,"tool":call.name,"user_id":user,"reason":"checkout_lease_released","dir":checkout.dir}))
+                .await
+                .map_err(failed("could not persist abandoned operations"))?;
+            abandoned.push(AbandonedOperation { run_id: run, tool_call_id: call.id, tool: call.name });
+        }
+    }
+    sqlx::query("UPDATE workspace_checkouts SET lease_session_id=NULL WHERE workspace_id=$1 AND dir=$2 AND lease_session_id=$3")
+        .bind(db::id(workspace))
+        .bind(&checkout.dir)
+        .bind(db::id(holder))
+        .execute(&mut *tx)
+        .await?;
+    let message = match dirty {
+        Some(true) => format!(
+            "Released the lease of {label}. Its tree still holds the previous holder's uncommitted changes, untouched: they are now an orphaned checkout, so the next session that changes it asks the user's approval to adopt them."
+        ),
+        Some(false) => format!("Released the lease of {label}. Its tree is clean; the next session that changes it takes the lease."),
+        None if checkout.repo.is_none() => format!(
+            "Released the lease of {label}. It has no git history, so whether it holds the previous holder's changes cannot be told; they were left untouched."
+        ),
+        None => format!(
+            "Released the lease of {label}. Whether its tree holds uncommitted changes could not be checked; nothing was touched, and if it does, the next session that changes it asks the user's approval to adopt them."
+        ),
+    };
+    let data = json!({"bot_id":bot_id,"workspace_id":workspace,"repo":checkout.repo,"dir":checkout.dir,"previous_session_id":holder,"cancelled_run_ids":cancelled,
+        "stopping_run_ids":stopping,"abandoned_call_ids":abandoned.iter().map(|a| &a.tool_call_id).collect::<Vec<_>>(),"dirty":dirty});
+    audit(&mut tx, &principal, "checkout_lease_released", holder, &data).await?;
+    let newest = sqlx::query("SELECT id FROM runs WHERE session_id=$1 ORDER BY created_at DESC,id DESC LIMIT 1")
+        .bind(db::id(holder))
+        .fetch_optional(&mut *tx)
+        .await?
+        .map(|row| row.uuid("id"))
+        .transpose()?;
+    if let Some(run) = newest {
+        store::append_event(&mut tx, run, "checkout_lease_released", json!({"user_id":user,"workspace_id":workspace,"repo":checkout.repo,"dir":checkout.dir,"dirty":dirty}))
+            .await
+            .map_err(failed("could not persist the lease release"))?;
+    }
+    tx.commit().await?;
+    Ok(Json(LeaseRelease {
+        workspace_id: workspace,
+        repo: checkout.repo,
+        dir: checkout.dir,
+        previous_session_id: holder,
+        cancelled_run_ids: cancelled,
+        stopping_run_ids: stopping,
+        abandoned,
+        dirty,
+        message,
+    }))
 }
 
 /// Detach the session from the bot's shared workspace (control authority, no active run,
@@ -1298,7 +1543,9 @@ pub async fn release_workspace(
 
 /// Settle a paused or ended run's unresolved remote effects from independent evidence
 /// (control authority): known Buildr jobs are observed, unconfirmed file writes are read
-/// back. Nothing is replayed and the run is not resumed.
+/// back, and an unresolved `pull_request` is re-issued once (Buildr returns the open pull
+/// request for the same head and base, never a duplicate). Nothing else is replayed; a
+/// run paused on a pull request settled here resumes once nothing is left unresolved.
 #[utoipa::path(post,path="/api/v3/bots/{bot_id}/runs/{run_id}/reconcile",params(("bot_id"=Uuid,Path),("run_id"=Uuid,Path)),responses((status=200,body=Run),(status=403,body=ErrorBody),(status=409,body=ErrorBody),(status=502,body=ErrorBody),(status=503,body=ErrorBody)),tag="Agent Chat",security(("cookie"=[]),("bearer"=[])))]
 pub async fn reconcile(
     State(state): State<AppState>,
@@ -1324,9 +1571,11 @@ pub async fn reconcile(
     .await?;
     // Unresolved write/edit calls of an ended run have no job; they settle by reading
     // their files back (never re-dispatched), in the session's bound workspace only.
+    // An unresolved pull_request (its run paused or ended) settles by re-issuing it once:
+    // Buildr returns the open pull request for the same head and base, never a duplicate.
     let stale = crate::settle::stale(&mut read_tx, &crate::settle::Scope::Run(id))
         .await
-        .map_err(failed("could not inspect unresolved file mutations"))?;
+        .map_err(failed("could not inspect unresolved remote operations"))?;
     read_tx.commit().await?;
     let mut observed = Vec::with_capacity(stale.len());
     // A hibernated workspace needs no read-back (nor wake): its file mutations settle
@@ -1335,11 +1584,12 @@ pub async fn reconcile(
         let client = state
             .buildr
             .as_ref()
-            .ok_or_else(|| ApiError::unavailable("Buildr is required to read unresolved file mutations back"))?;
-        let file = match crate::settle::observe(&starkbot_buildr::ToolExecutor::new(client.clone()), &item).await {
-            Ok(file) => file,
-            // Its checkout can no longer be told: it stays unresolved (remaining_uncertainty).
-            Err(_) if item.checkout.is_none() => continue,
+            .ok_or_else(|| ApiError::unavailable("Buildr is required to settle unresolved remote operations"))?;
+        let outcome = match crate::settle::observe(&starkbot_buildr::ToolExecutor::new(client.clone()), &item).await {
+            Ok(outcome) => outcome,
+            // Its checkout can no longer be told, or the re-issued pull request's answer
+            // was uncertain too: it stays unresolved (remaining_uncertainty).
+            Err(_) if item.checkout.is_none() || item.call.name == "pull_request" => continue,
             Err(e) => {
                 return Err(ApiError::new(
                     StatusCode::BAD_GATEWAY,
@@ -1348,7 +1598,7 @@ pub async fn reconcile(
                 ));
             }
         };
-        observed.push((item, file));
+        observed.push((item, outcome));
     }
     let mut evidence = Vec::with_capacity(rows.len());
     // All remote checks happen before the write transaction; its commit rechecks binding/state.
@@ -1487,26 +1737,195 @@ pub async fn reconcile(
     }
     // After the context write above: each settlement re-reads and updates the context.
     let mut settled = Vec::with_capacity(observed.len());
-    for (item, file) in &observed {
+    let mut reissued = false;
+    for (item, outcome) in &observed {
         let by = json!({"by":"reconcile","user_id":principal.user_id});
-        if crate::settle::record(&mut tx, item, file, by)
+        if crate::settle::record(&mut tx, item, outcome, by)
             .await
-            .map_err(failed("could not persist settled file mutations"))?
+            .map_err(failed("could not persist settled remote operations"))?
             .is_some()
         {
             settled.push(item.call.id.clone());
+            reissued |= item.call.name == "pull_request";
         }
     }
     let remaining = store::has_unresolved(&mut tx, session.id, None, None)
         .await
         .map_err(failed("could not inspect remaining process uncertainty"))?;
-    let data = json!({"resolved_call_ids":resolved,"settled_call_ids":settled,"remaining_uncertainty":remaining,"automatically_resumed":false});
+    // A run paused on a pull_request now settled continues like after an approval: the
+    // call returns its settled result when the run resumes.
+    let resumed = reissued && !remaining && resume_paused_run(&mut tx, session.id).await?.is_some();
+    let data = json!({"resolved_call_ids":resolved,"settled_call_ids":settled,"remaining_uncertainty":remaining,"automatically_resumed":resumed});
     audit(&mut tx, &principal, "remote_jobs_reconciled", id, &data).await?;
     store::append_event(&mut tx, id, "reconciliation", data)
         .await
         .map_err(failed("could not persist reconciliation summary"))?;
     let run = reload_run(&mut tx, id).await?;
     tx.commit().await?;
+    if resumed {
+        state.wake.notify_one();
+    }
+    Ok(Json(run))
+}
+/// Queue `session_id`'s run paused awaiting input again when it has no pending approval
+/// (the session's unresolved operations were just settled, so nothing holds it), like
+/// resolving an approval. Returns the queued run.
+async fn resume_paused_run(c: &mut SqliteConnection, session_id: Uuid) -> ApiResult<Option<Uuid>> {
+    let run = sqlx::query(
+        "UPDATE runs SET status='queued',error=NULL WHERE session_id=$1 AND status='awaiting_input' AND NOT cancel_requested
+          AND NOT EXISTS(SELECT 1 FROM approvals a WHERE a.run_id=runs.id AND a.status='pending') RETURNING id",
+    )
+    .bind(db::id(session_id))
+    .fetch_optional(&mut *c)
+    .await?
+    .map(|row| row.uuid("id"))
+    .transpose()?;
+    if let Some(run) = run {
+        store::sync_run_status(c, run).await.map_err(failed("could not record the run status"))?;
+    }
+    Ok(run)
+}
+
+/// One unresolved remote operation of a session: a dispatched tool call whose outcome
+/// was never confirmed, in a run that is not queued or running (so nothing has it in
+/// flight). While any exists the session runs no new tools and holds its leases.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct UnresolvedOperation {
+    pub run_id: Uuid,
+    pub run_status: RunStatus,
+    pub tool_call_id: String,
+    pub tool: String,
+    /// The call's arguments (credentials redacted).
+    pub arguments: Value,
+    /// Why its outcome is unknown, when recorded (the unknown result or the run's error).
+    pub detail: Option<String>,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+/// The session's unresolved remote operations, oldest first (at most 100).
+#[utoipa::path(get,path="/api/v3/bots/{bot_id}/sessions/{session_id}/unresolved",params(("bot_id"=Uuid,Path),("session_id"=Uuid,Path)),responses((status=200,body=[UnresolvedOperation]),(status=404,body=ErrorBody)),tag="Agent Chat",security(("cookie"=[]),("bearer"=[])))]
+pub async fn unresolved(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path(SessionPath { bot_id, session_id: id }): Path<SessionPath>,
+) -> ApiResult<Json<Vec<UnresolvedOperation>>> {
+    let mut tx = principal.read(&state).await?;
+    let session = session_in(&mut tx, bot_id, id).await?;
+    let rows = sqlx::query(
+        "SELECT run_id,run_status,run_error,call,result,created_at FROM unresolved_invocations
+          WHERE session_id=$1 AND run_status NOT IN ('queued','running') ORDER BY created_at,call_id LIMIT 100",
+    )
+    .bind(db::id(session.id))
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    let mut operations = Vec::with_capacity(rows.len());
+    for row in rows {
+        let call: ToolCall = serde_json::from_value(row.try_get("call")?)?;
+        let call = store::sanitize_call(&call, &state.config);
+        let result: Option<Value> = row.try_get("result")?;
+        let detail = result
+            .as_ref()
+            .and_then(|r| r["content"]["error"].as_str().map(str::to_owned))
+            .or(row.try_get::<Option<String>, _>("run_error")?)
+            .map(|text| store::truncate(&store::redact_text(&text, &state.config), 2000));
+        operations.push(UnresolvedOperation {
+            run_id: row.uuid("run_id")?,
+            run_status: serde_json::from_value(json!(row.try_get::<String, _>("run_status")?))?,
+            tool_call_id: call.id,
+            tool: call.name,
+            arguments: call.arguments,
+            detail,
+            created_at: row.time("created_at")?,
+        });
+    }
+    Ok(Json(operations))
+}
+
+/// What the user attests about an unresolved operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum OperationOutcome {
+    /// It did not happen.
+    NotApplied,
+    /// It happened.
+    Applied,
+}
+#[derive(Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ResolveOperation {
+    pub tool_call_id: String,
+    pub outcome: OperationOutcome,
+}
+/// A member with control authority settles one unresolved operation of a paused or
+/// ended run from their own knowledge: the call completes with a result saying what the
+/// user confirmed (`not_applied`: an error result, nothing re-sent; `applied`: success
+/// by attestation), recorded as `operation_resolved` naming them. Its session no longer
+/// counts it as unresolved; a paused run of the session resumes once nothing is.
+#[utoipa::path(post,path="/api/v3/bots/{bot_id}/runs/{run_id}/resolve",request_body=ResolveOperation,params(("bot_id"=Uuid,Path),("run_id"=Uuid,Path)),responses((status=200,body=Run,description="The run (queued again when it was paused and nothing else is unresolved in its session)"),(status=400,body=ErrorBody),(status=403,body=ErrorBody),(status=404,body=ErrorBody),(status=409,body=ErrorBody)),tag="Agent Chat",security(("cookie"=[]),("bearer"=[])))]
+pub async fn resolve_operation(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path(RunPath { bot_id, run_id: id }): Path<RunPath>,
+    Json(input): Json<ResolveOperation>,
+) -> ApiResult<Json<Run>> {
+    principal.control()?;
+    if input.tool_call_id.is_empty() || input.tool_call_id.len() > 256 {
+        return Err(ApiError::bad("tool_call_id must contain 1..256 bytes"));
+    }
+    let mut tx = principal.write(&state).await?;
+    let run = run_in(&mut tx, bot_id, id).await?;
+    if matches!(run.status, RunStatus::Running | RunStatus::Queued) {
+        return Err(ApiError::conflict("pause or cancel the run before resolving its operations"));
+    }
+    let unsettled = || ApiError::conflict("this run has no such unresolved operation (it may already be settled)");
+    let call: Value = sqlx::query_scalar("SELECT call FROM unresolved_invocations WHERE run_id=$1 AND call_id=$2")
+        .bind(db::id(id))
+        .bind(&input.tool_call_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(unsettled)?;
+    let call: ToolCall = serde_json::from_value(call)?;
+    let user = principal.user_id;
+    let (result, outcome) = match input.outcome {
+        OperationOutcome::NotApplied => (
+            ToolResult {
+                content: json!({"error":format!("This {} call's outcome was never confirmed; the user checked and confirmed it did not happen (not applied). Nothing was re-sent: if it is still needed, call it again.", call.name),"outcome":"not_applied","resolved_by_user":user}),
+                is_error: true,
+                remote_job_id: None,
+                disposition: Some("remote_not_started".into()),
+            },
+            "not_applied",
+        ),
+        OperationOutcome::Applied => (
+            ToolResult {
+                content: json!({"message":format!("This {} call's outcome was never confirmed; the user attested that it happened (applied). Its result details were never received: verify its effect before relying on specifics.", call.name),"outcome":"applied","resolved_by_user":user}),
+                is_error: false,
+                remote_job_id: None,
+                disposition: Some("remote_finished".into()),
+            },
+            "applied",
+        ),
+    };
+    if !store::settle_invocation(&mut tx, id, &call.id, &result, json!({"by":"user","user_id":user,"outcome":outcome}))
+        .await
+        .map_err(failed("could not persist the resolution"))?
+    {
+        return Err(unsettled());
+    }
+    let remaining = store::has_unresolved(&mut tx, run.session_id, None, None)
+        .await
+        .map_err(failed("could not inspect remaining unresolved operations"))?;
+    let resumed = if remaining { None } else { resume_paused_run(&mut tx, run.session_id).await? };
+    let event = json!({"tool_call_id":call.id,"tool":call.name,"outcome":outcome,"user_id":user,"remaining_uncertainty":remaining,"resumed_run_id":resumed});
+    store::append_event(&mut tx, id, "operation_resolved", event.clone())
+        .await
+        .map_err(failed("could not persist the resolution"))?;
+    audit(&mut tx, &principal, "operation_resolved", id, &event).await?;
+    let run = reload_run(&mut tx, id).await?;
+    tx.commit().await?;
+    if resumed.is_some() {
+        state.wake.notify_one();
+    }
     Ok(Json(run))
 }
 

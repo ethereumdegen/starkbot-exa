@@ -415,6 +415,42 @@ fn pull_request_ref(repo: &str, number: u64) -> Result<()> {
     }
     Ok(())
 }
+/// Buildr's pull-request request for `a` in `checkout` (head is always `branch`, this
+/// session's own) and the base it names: the requested one, else the checkout's
+/// recorded default branch (Buildr defaults to the repository's when neither is known).
+fn pull_request_request(a: &PullRequest, checkout: &Checkout, branch: &str) -> (Value, Option<String>) {
+    let base = a.base.clone().or_else(|| checkout.default_branch.clone());
+    (json!({"title":a.title.trim(),"body":a.body,"head":branch,"base":base,"draft":a.draft,"repo":checkout.dir}), base)
+}
+/// A definite refusal of a pull request (GitHub's reason, or Buildr's): an ordinary error
+/// result. `uncertain` names an earlier request whose outcome was unknown.
+fn pull_request_refused(refused: &crate::RemoteError, uncertain: Option<&str>) -> ToolResult {
+    let mut content = json!({"error":format!("Buildr/GitHub refused the pull request (HTTP {}): {}", refused.status, refused.message),"status":refused.status});
+    if let Some(uncertain) = uncertain {
+        content["uncertain"] = json!(format!("The earlier request's outcome was unknown ({uncertain}); re-issuing the same request was refused instead of returning an open pull request for this branch and base (Buildr returns one when it exists), so the earlier request most likely opened none."));
+    }
+    ToolResult { content, is_error: true, remote_job_id: None, disposition: None }
+}
+/// The result of an opened (or returned, `created: false`) pull request. `uncertain`
+/// names an earlier request whose outcome was unknown and that this answer settles;
+/// `reconciled` marks an answer obtained after the run paused.
+fn pull_request_result(pr: &Value, label: &str, branch: &str, base: Option<&str>, uncertain: Option<&str>, reconciled: bool) -> Value {
+    let existed = pr["created"] == false;
+    let message = match uncertain {
+        None if existed => "An open pull request for this branch already existed; it was returned, not duplicated.".to_owned(),
+        None => "Pull request opened.".to_owned(),
+        Some(uncertain) if existed => format!("The earlier request's outcome was unknown ({uncertain}); re-issuing the same request returned the open pull request for this branch and base (Buildr never opens a duplicate), so it is open."),
+        Some(uncertain) => format!("The earlier request's outcome was unknown ({uncertain}); re-issuing the same request opened the pull request."),
+    };
+    let mut result = json!({
+        "number":pr["number"],"html_url":pr["html_url"],"state":pr["state"],"title":pr["title"],
+        "created":pr["created"],"repo":label,"head":branch,"base":pr["base"].as_str().or(base),"message":message,
+    });
+    if reconciled {
+        result["reconciled"] = json!(true);
+    }
+    result
+}
 /// Tools that act inside one checkout and accept the `repo` selector (optional except
 /// for publication and pull requests, which always name their checkout).
 const REPO_SCOPED: [&str; 13] = [
@@ -535,7 +571,8 @@ pub fn targeted_checkout<'a>(call: &ToolCall, context: &'a ToolContext) -> Optio
 /// idle holders of git checkouts never block (clean trees are reclaimed on use,
 /// uncommitted changes can be taken over with the user's approval, and they never
 /// block shell elsewhere); an idle holder of the unpublished `app` checkout, active
-/// holders and unreconciled holders (until the user reconciles the named run) block.
+/// holders and unreconciled holders (until the user resolves the named run) block.
+/// Blocking lines say where the user unblocks them in Starkbot.
 fn lease_guidance(checkouts: &[Checkout]) -> Option<String> {
     let held = |state: &str, git: Option<bool>| {
         checkouts
@@ -554,8 +591,8 @@ fn lease_guidance(checkouts: &[Checkout]) -> Option<String> {
         .filter_map(|c| {
             let lease = c.lease.as_ref().filter(|lease| lease.holder == "unreconciled")?;
             Some(match lease.run_id {
-                Some(run) => format!("{} (run {run})", c.label()),
-                None => c.label().to_owned(),
+                Some(run) => format!("{} (session {}, run {run})", c.label(), lease.session_id),
+                None => format!("{} (session {})", c.label(), lease.session_id),
             })
         })
         .collect::<Vec<_>>()
@@ -568,22 +605,28 @@ fn lease_guidance(checkouts: &[Checkout]) -> Option<String> {
         lines.push(format!("The unpublished app checkout is held by an idle session ({idle_app}): it has no git history, so its changes can neither be taken over nor detected, and mutation there and shell anywhere stay refused until that session releases the workspace (release-workspace)."));
     }
     if !active.is_empty() {
-        lines.push(format!("Active holders block: checkouts held by active sessions ({active}) refuse mutation there, and shell anywhere, until those sessions finish."));
+        lines.push(format!("Active holders block: checkouts held by active sessions ({active}) refuse mutation there, and shell anywhere, until those sessions finish; {RELEASE_IN_STARKBOT}."));
     }
     if !unreconciled.is_empty() {
-        lines.push(format!("Checkouts held by sessions with unreconciled remote effects ({unreconciled}) refuse mutation there, and shell anywhere: those sessions are not working and will not finish on their own, so do not wait; tell the user to reconcile the named run (Reconcile on the run, or `starkbot reconcile <run>`), then retry."));
+        lines.push(format!("Checkouts held by sessions awaiting reconciliation of unresolved remote operations ({unreconciled}) refuse mutation there, and shell anywhere: those sessions are not working and will not finish on their own, so do not wait; {RESOLVE_IN_STARKBOT}, then retry."));
     }
     (!lines.is_empty()).then(|| lines.join(" "))
 }
+/// Where the user unblocks a holder awaiting reconciliation, in Starkbot (never Buildr:
+/// leases are Starkbot's).
+const RESOLVE_IN_STARKBOT: &str = "tell the user to open that session in Starkbot and use Resolve on its run (marking each unresolved operation as happened or not), or to have the bot's owner or an admin use Release lease on that checkout on the bot's page in Starkbot (leases are Starkbot's, not Buildr's: never send the user to Buildr for this)";
+/// Where the bot's owner or an admin frees a lease of a stuck active holder, in Starkbot.
+const RELEASE_IN_STARKBOT: &str = "if that session is stuck, the bot's owner or an admin can use Release lease on that checkout on the bot's page in Starkbot (leases are Starkbot's, not Buildr's: never send the user to Buildr for this)";
 /// How a refusal names the non-idle session holding `leased`: an active session, or
-/// one whose unreconciled run the user must reconcile (as the listing reports it).
+/// one awaiting reconciliation of its unresolved operations (as the listing reports
+/// it), with where the user unblocks it in Starkbot.
 fn busy_holder(leased: &Checkout, holder: Uuid) -> String {
     match leased.lease.as_ref().filter(|lease| lease.holder == "unreconciled") {
         Some(lease) => format!(
-            "session {holder}, which is not working but has unreconciled remote effects{}; ask the user to reconcile that run, then retry (waiting will not help)",
+            "session {holder}, which is not working but awaits reconciliation of unresolved remote operations{}; waiting will not help: {RESOLVE_IN_STARKBOT}, then retry",
             lease.run_id.map(|run| format!(" in run {run}")).unwrap_or_default()
         ),
-        None => format!("active session {holder}; it is refused until that session finishes or releases the workspace (release-workspace)"),
+        None => format!("active session {holder}; it is refused until that session finishes or releases the workspace (release-workspace); {RELEASE_IN_STARKBOT}"),
     }
 }
 /// The workspace this run uses. When none is bound the error says what to do: attaching
@@ -976,7 +1019,7 @@ impl ToolExecutor {
                     busy_holder(checkout, holder)
                 ),
                 Some(holder) => bail!(
-                    "checkout {label} (dir {}) has uncommitted changes from session {holder}, which holds its working-tree lease; mutating tools are refused while that session is active (once it is idle, repeating the call asks the user to take the changes over) or until it commits or discards them (read tools still see the current tree)",
+                    "checkout {label} (dir {}) has uncommitted changes from session {holder}, which holds its working-tree lease; mutating tools are refused while that session is active (once it is idle, repeating the call asks the user to take the changes over) or until it commits or discards them (read tools still see the current tree); {RELEASE_IN_STARKBOT}",
                     checkout.dir
                 ),
                 None => bail!(
@@ -1934,47 +1977,80 @@ impl ToolExecutor {
                 if target.branch.is_none() {
                     bail!("this session has no branch {branch} on {label} yet: commit and git push first, then call pull_request");
                 }
-                let (dir, _) = self.target_dir(id, context, Some(&a.repo)).await?;
-                let checked = self
-                    .client
-                    .request_with_effect("POST", &format!("{base}/exec"), Some(&json!({"cmd":push_state(&branch),"repo":dir})), false)
-                    .await?;
-                let state = checked["output"]
-                    .as_str()
-                    .and_then(|output| output.lines().rev().find_map(|line| line.trim().strip_prefix("__STARKBOT_UNPUSHED__")))
-                    .map(str::to_owned);
-                match state.as_deref() {
-                    Some("0") => {}
-                    Some("never") => bail!("branch {branch} of {label} was never pushed: commit and git push first, then call pull_request"),
-                    Some(count) if count.parse::<u64>().is_ok() => bail!(
-                        "{count} commit(s) on {branch} of {label} are not pushed yet: git push first, then call pull_request"
-                    ),
-                    _ => bail!("could not verify that {branch} of {label} is pushed; inspect it with git status/log"),
+                // The origin and push checks need a running workspace. A hibernated one
+                // cannot have changed since its last push, its checkout record is
+                // authoritative, and Buildr opens the pull request from the pushed branch
+                // without the workspace (GitHub refuses an unpushed one), so both checks are
+                // skipped rather than waking billed compute.
+                let not_running = |error: &anyhow::Error| {
+                    error.downcast_ref::<crate::RemoteError>().is_some_and(|refused| refused.status == 400 && refused.message.contains("not ready"))
+                };
+                let dir = match self.target_dir(id, context, Some(&a.repo)).await {
+                    Ok((dir, _)) => Some(dir),
+                    Err(error) if not_running(&error) => None,
+                    Err(error) => return Err(error),
+                };
+                let checked = match &dir {
+                    Some(dir) => match self
+                        .client
+                        .request_with_effect("POST", &format!("{base}/exec"), Some(&json!({"cmd":push_state(&branch),"repo":dir})), false)
+                        .await
+                    {
+                        Ok(checked) => Some(checked),
+                        Err(error) if not_running(&error) => None,
+                        Err(error) => return Err(error),
+                    },
+                    None => None,
+                };
+                if let Some(checked) = &checked {
+                    let state = checked["output"]
+                        .as_str()
+                        .and_then(|output| output.lines().rev().find_map(|line| line.trim().strip_prefix("__STARKBOT_UNPUSHED__")))
+                        .map(str::to_owned);
+                    match state.as_deref() {
+                        Some("0") => {}
+                        Some("never") => bail!("branch {branch} of {label} was never pushed: commit and git push first, then call pull_request"),
+                        Some(count) if count.parse::<u64>().is_ok() => bail!(
+                            "{count} commit(s) on {branch} of {label} are not pushed yet: git push first, then call pull_request"
+                        ),
+                        _ => bail!("could not verify that {branch} of {label} is pushed; inspect it with git status/log"),
+                    }
                 }
                 // Journaled as dispatching above. Buildr returns the existing open pull request
-                // for the same head and base (`created: false`), so a deliberate retry after an
-                // indeterminate outcome cannot open a duplicate.
-                let request = json!({"title":a.title.trim(),"body":a.body,"head":branch,"base":a.base,"draft":a.draft,"repo":dir});
-                let pr = match self.client.request_refusable("POST", &format!("{base}/pull-request"), &request).await {
-                    Ok(pr) => pr,
-                    Err(error) => match error.downcast_ref::<crate::RemoteError>() {
-                        Some(refused) => {
-                            let result = ToolResult {
-                                content: json!({"error":format!("Buildr/GitHub refused the pull request (HTTP {}): {}", refused.status, refused.message),"status":refused.status}),
-                                is_error: true,
-                                remote_job_id: None,
-                                disposition: None,
-                            };
-                            return self.finish(call, Some(id), result, sink).await;
+                // for the same head and base (`created: false`), so an uncertain outcome is
+                // settled by re-issuing the same request once, re-authorized first.
+                let (request, sent_base) = pull_request_request(&a, target, &branch);
+                let path = format!("{base}/pull-request");
+                let (pr, uncertain) = match self.client.request_refusable("POST", &path, &request).await {
+                    Err(error) if error.downcast_ref::<IndeterminateError>().is_some() => {
+                        let first = error.downcast::<IndeterminateError>()?.0;
+                        // The fence, authority and cancellation are checked again before
+                        // the re-issue; if they no longer hold, the first outcome stays unknown.
+                        if let Err(error) = self.dispatching(call, Some(id), cancel, sink).await {
+                            return Err(IndeterminateError(format!("{first}; the request was not re-issued: {error}")).into());
                         }
+                        match self.client.request_refusable("POST", &path, &request).await {
+                            Ok(pr) => (pr, Some(first)),
+                            Err(second) => match second.downcast_ref::<crate::RemoteError>() {
+                                Some(refused) => return self.finish(call, Some(id), pull_request_refused(refused, Some(&first)), sink).await,
+                                None => return Err(IndeterminateError(match second.downcast_ref::<IndeterminateError>() {
+                                    Some(again) => format!("{first}; re-issuing the same request was uncertain too: {}", again.0),
+                                    None => format!("{first}; re-issuing the same request failed: {second}"),
+                                }).into()),
+                            },
+                        }
+                    }
+                    Ok(pr) => (pr, None),
+                    Err(error) => match error.downcast_ref::<crate::RemoteError>() {
+                        Some(refused) => return self.finish(call, Some(id), pull_request_refused(refused, None), sink).await,
                         None => return Err(error),
                     },
                 };
-                json!({
-                    "number":pr["number"],"html_url":pr["html_url"],"state":pr["state"],"title":pr["title"],
-                    "created":pr["created"],"repo":label,"head":branch,"base":a.base,
-                    "message":if pr["created"] == false { "An open pull request for this branch already existed; it was returned, not duplicated." } else { "Pull request opened." },
-                })
+                let mut result = pull_request_result(&pr, &label, &branch, sent_base.as_deref(), uncertain.as_deref(), false);
+                if checked.is_none() {
+                    result["local_check"] = json!(format!("skipped: the workspace is not running (hibernated), so local commits were not inspected; the pull request proposes what is pushed to {branch}"));
+                }
+                result
             }
             "pull_request_read" => {
                 let a: PullRequestRead = parse(call)?;
@@ -2148,7 +2224,7 @@ impl ToolExecutor {
         let result = json!({
             "attached":true,"workspace_id":id,"status":workspace["status"],
             "workspace":bounded_value(workspace),"checkouts":checkouts,
-            "message":format!("Attached to this bot's persistent workspace; no new compute was provisioned. Its checkouts are shared with the bot's other sessions: read them freely (pass repo); mutating a checkout takes its working-tree lease (lease.holder shows whether another session holding one is active or idle). The app checkout is the workspace's own directory (no remote until publish_repository). {next}; repo_clone only repositories not listed here.{}", lease_guidance(&checkouts).map(|guidance| format!(" {guidance}")).unwrap_or_default())
+            "message":format!("Attached to this bot's persistent workspace; no new compute was provisioned. Its checkouts are shared with the bot's other sessions: read them freely (pass repo); mutating a checkout takes its working-tree lease (lease.holder shows whether another session holding one is active, unreconciled or idle). The app checkout is the workspace's own directory (no remote until publish_repository). {next}; repo_clone only repositories not listed here.{}", lease_guidance(&checkouts).map(|guidance| format!(" {guidance}")).unwrap_or_default())
         });
         self.finish(call, Some(id), ToolResult::success(result), sink).await
     }
@@ -2183,6 +2259,32 @@ impl ToolExecutor {
             bail!("cancelled before remote dispatch; no remote operation started");
         }
         Ok(())
+    }
+    /// Settle a `pull_request` left unresolved by a paused or ended run of session
+    /// `session_id` by re-issuing exactly its request once in `checkout` (the recorded
+    /// checkout it named, verified against Buildr's records without a workspace exec, so
+    /// a hibernated workspace is not woken) of workspace `id`: Buildr returns the open
+    /// pull request for the same head and base instead of opening a duplicate. A
+    /// definite refusal is an error result; an uncertain answer stays an
+    /// [`IndeterminateError`]. It is a remote effect: the caller authorizes it.
+    pub async fn reissue_pull_request(&self, id: Uuid, checkout: &Checkout, session_id: Uuid, call: &ToolCall) -> Result<ToolResult> {
+        if call.name != "pull_request" {
+            bail!("only pull_request is settled by re-issuing it");
+        }
+        Self::permission(call)?;
+        let a: PullRequest = parse(call)?;
+        let label = checkout.repo.as_deref().context("the checkout this pull_request named has no GitHub remote")?;
+        let branch = format!("starkbot/{session_id}");
+        self.client.checkout_present(id, checkout).await?;
+        let (request, base) = pull_request_request(&a, checkout, &branch);
+        let uncertain = "its run paused before Buildr confirmed it";
+        match self.client.request_refusable("POST", &format!("/api/v1/workspaces/{id}/pull-request"), &request).await {
+            Ok(pr) => Ok(ToolResult::success(pull_request_result(&pr, label, &branch, base.as_deref(), Some(uncertain), true))),
+            Err(error) => match error.downcast_ref::<crate::RemoteError>() {
+                Some(refused) => Ok(pull_request_refused(refused, Some(uncertain))),
+                None => Err(error),
+            },
+        }
     }
     /// Read-only state of the file a `write`/`edit` `call` targets in `checkout` of
     /// workspace `id` (origin verified first): `state` is `applied`, `unapplied` (the
@@ -2625,7 +2727,7 @@ impl ToolExecutor {
             definition("git", json!({"op":{"type":"string","enum":["status","diff","log","show","commit","pull","push"]},"message":string,"branch":string,
                 "limit":{"type":"integer","minimum":1,"maximum":50},"rev":{"type":"string","description":"Revision for show, e.g. HEAD, HEAD~1 or a SHA."},"repo":repo}), &["op"]),
             definition("pull_request", json!({"repo":repo,"title":{"type":"string","description":"One-line title."},"body":{"type":"string","description":"Markdown description: what changed and why."},
-                "base":{"type":"string","description":"Branch to merge into; defaults to the repository's default branch."},"draft":{"type":"boolean"}}), &["repo", "title"]),
+                "base":{"type":"string","description":"Branch to merge into, only when the user names one; omitted, it is the checkout's recorded default branch."},"draft":{"type":"boolean"}}), &["repo", "title"]),
             definition("pull_request_read", json!({"repo":{"type":"string","description":"GitHub owner/name, e.g. from github_repos."},"number":{"type":"integer","minimum":1}}), &["repo", "number"]),
             definition("pull_request_review", json!({"repo":{"type":"string","description":"GitHub owner/name of the pull request's repository."},"number":{"type":"integer","minimum":1},
                 "body":{"type":"string","description":"Review summary in Markdown, including what was verified."},

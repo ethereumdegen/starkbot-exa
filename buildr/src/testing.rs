@@ -44,6 +44,8 @@ pub struct SimState {
     pub pull_requests: Vec<Value>,
     /// Make pull-request creation fail with HTTP 502 and this message (GitHub refusal).
     pub pull_request_refusal: Option<String>,
+    /// Failures of upcoming pull-request creations, each consumed by one request.
+    pub pull_request_faults: Vec<PullRequestFault>,
     /// Make `git op=pull` fail (exit 1) with this message, as a network error would.
     pub pull_failure: Option<String>,
     /// GitHub pull requests readable through `GET /workspaces/{id}/pull-request`, in
@@ -76,6 +78,17 @@ pub struct ExecFault {
     pub applied: bool,
 }
 
+/// One failed pull-request creation.
+pub enum PullRequestFault {
+    /// Buildr answered 502 and DigitalOcean App Platform replaced the response with its
+    /// own HTML page (status 504, `x-do-orig-status: 502`), dropping the body. `opened`
+    /// opens the pull request first (the failure came after GitHub created it).
+    Replaced { opened: bool },
+    /// A definite refusal: HTTP `status` with a JSON `error` (e.g. 422 for a base branch
+    /// that does not exist).
+    Refused { status: u16, message: String },
+}
+
 pub struct FakeBuildr {
     pub url: String,
     pub workspace: Uuid,
@@ -106,6 +119,7 @@ impl FakeBuildr {
             publications: Vec::new(),
             pull_requests: Vec::new(),
             pull_request_refusal: None,
+            pull_request_faults: Vec::new(),
             pull_failure: None,
             github_pulls: Vec::new(),
             reviews: Vec::new(),
@@ -431,10 +445,33 @@ async fn serve(mut socket: TcpStream, workspace: Uuid, state: Arc<Mutex<SimState
     };
     let (status, body) = match response {
         Some(value) => ("200 OK", value.to_string()),
-        None if method == "POST" && path == format!("{base}/pull-request") => match pull_request(&state, &body) {
-            Ok(value) => ("200 OK", value.to_string()),
-            Err((status, message)) => (status, json!({"error":message}).to_string()),
-        },
+        None if method == "POST" && path == format!("{base}/pull-request") => {
+            let fault = {
+                let mut s = state.lock().unwrap();
+                (!s.pull_request_faults.is_empty()).then(|| s.pull_request_faults.remove(0))
+            };
+            let (status, body) = match fault {
+                Some(PullRequestFault::Replaced { opened }) => {
+                    if opened {
+                        let _ = pull_request(&state, &body);
+                    }
+                    let page = "<html><body>504 Gateway Timeout</body></html>";
+                    let _ = socket
+                        .write_all(format!("HTTP/1.1 504 Gateway Timeout\r\nContent-Type: text/html; charset=utf-8\r\nx-do-orig-status: 502\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}", page.len()).as_bytes())
+                        .await;
+                    return;
+                }
+                Some(PullRequestFault::Refused { status, message }) => (format!("{status} Refused"), json!({"error":message}).to_string()),
+                None => match pull_request(&state, &body) {
+                    Ok(value) => ("200 OK".to_owned(), value.to_string()),
+                    Err((status, message)) => (status.to_owned(), json!({"error":message}).to_string()),
+                },
+            };
+            let _ = socket
+                .write_all(format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes())
+                .await;
+            return;
+        }
         None if method == "GET" && path.starts_with(&format!("{base}/pull-request?")) => match read_pull(&state, &path) {
             Ok(value) => ("200 OK", value.to_string()),
             Err((status, message)) => (status, json!({"error":message}).to_string()),

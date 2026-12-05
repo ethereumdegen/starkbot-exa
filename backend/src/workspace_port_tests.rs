@@ -506,12 +506,14 @@ async fn a_remote_build_job_on_a_hibernated_workspace_is_not_settled_by_hibernat
     let build = call("stale-build", "build", json!({"repo":"reclipr","cmd":"cargo build"}));
     let checkpoint = json!({"tool_call_id":"stale-build","workspace_id":x.fake.workspace,"job_id":Uuid::new_v4(),"kind":"build","phase":"polling"});
     let (holder, stale_run) = x.stale_holder("reclipr", &build, "shell", checkpoint).await;
-    // Before hibernation: the listing and the shell refusal point at the run to reconcile.
+    // Before hibernation: the listing and the shell refusal point at Starkbot's Resolve
+    // on the run (or Release lease), never at Buildr.
     let listing = completed(&runtime, "list", "repo_list", json!({})).await;
     let message = listing.content["message"].as_str().unwrap();
-    assert!(message.contains(&format!("ethereumdegen/reclipr (run {stale_run})")) && message.contains("reconcile the named run"), "{message}");
+    assert!(message.contains(&format!("ethereumdegen/reclipr (session {holder}, run {stale_run})")) && message.contains("use Resolve on its run") && message.contains("Release lease"), "{message}");
     let shell = completed(&runtime, "shell", "bash", json!({"repo":"app","cmd":"true"})).await;
-    assert!(shell.content["error"].as_str().unwrap().contains("reconcile that run"), "{:?}", shell.content);
+    let refusal = shell.content["error"].as_str().unwrap();
+    assert!(refusal.contains(&format!("unresolved remote operations in run {stale_run}")) && refusal.contains("use Resolve on its run") && refusal.contains("not Buildr's"), "{refusal}");
     x.fake.state.lock().unwrap().status = "hibernated".into();
     let listing = completed(&runtime, "list2", "repo_list", json!({})).await;
     assert_eq!(listed(&listing.content["checkouts"], "reclipr")["lease"], json!({"session_id":holder,"holder":"unreconciled","run_id":stale_run}));

@@ -153,6 +153,11 @@ impl Exec {
     /// runtime with the run's pinned connections.
     pub(crate) async fn runtime(&self, session: Uuid) -> (RunRuntime, Uuid) {
         let run = self.queue(session, &self.principal).await;
+        (self.claim(session, run).await, run)
+    }
+    /// Marks the existing run `run` of `session` running under a new scheduler lease
+    /// holder and token (a claim, or a resumed run's next claim), and returns its runtime.
+    pub(crate) async fn claim(&self, session: Uuid, run: Uuid) -> RunRuntime {
         let holder = Uuid::new_v4();
         let mut tx = self.f.state.db.write().await.unwrap();
         let token: i64 = sqlx::query_scalar("SELECT token+1 FROM scheduler_lease").fetch_one(&mut *tx).await.unwrap();
@@ -163,7 +168,7 @@ impl Exec {
             .execute(&mut *tx).await.unwrap();
         tx.commit().await.unwrap();
         let fence = Fence { db: self.f.state.db.clone(), run_id: run, holder, token };
-        (self.runtime_for(session, fence).await, run)
+        self.runtime_for(session, fence).await
     }
     /// A runtime for an existing fence, re-reading the session (mode changes included).
     pub(crate) async fn runtime_for(&self, session: Uuid, fence: Fence) -> RunRuntime {
@@ -560,9 +565,11 @@ async fn an_unresolved_remote_build_job_stays_unreconciled_and_blocking() {
     let (holder, stale_run) = x.stale_holder("reclipr", &build, "shell", checkpoint).await;
     let listing = completed(&runtime, "list", "repo_list", json!({})).await;
     assert_eq!(listed(&listing.content["checkouts"], "reclipr")["lease"], json!({"session_id":holder,"holder":"unreconciled","run_id":stale_run}));
+    let message = listing.content["message"].as_str().unwrap();
+    assert!(message.contains(&format!("ethereumdegen/reclipr (session {holder}, run {stale_run})")) && message.contains("use Resolve on its run") && message.contains("Release lease"), "{message}");
     let shell = completed(&runtime, "shell", "bash", json!({"repo":"app","cmd":"true"})).await;
     let refusal = shell.content["error"].as_str().unwrap();
-    assert!(shell.is_error && refusal.contains(&format!("unreconciled remote effects in run {stale_run}")), "{refusal}");
+    assert!(shell.is_error && refusal.contains(&format!("unresolved remote operations in run {stale_run}")) && refusal.contains("use Resolve on its run") && refusal.contains("not Buildr's"), "{refusal}");
     assert_eq!(x.invocation(stale_run, "stale-build").await.0, "indeterminate", "a remote job is never settled by a file read-back");
     assert!(x.settled_events(stale_run).await.is_empty());
     assert_eq!(x.execs("mutation_state"), 0);

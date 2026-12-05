@@ -2,7 +2,7 @@ import { useEffect, useId, useState, type CSSProperties } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { z } from 'zod';
 import { api, INSTANCE, native } from './transport';
-import { botListSchema, botSchema, botWorkspaceSchema, secretGrantSchema, type BotWorkspace } from './models';
+import { botListSchema, botSchema, botWorkspaceSchema, leaseReleaseSchema, secretGrantSchema, type BotWorkspace } from './models';
 import { API, ErrorNotice, Loading, useAction, useBotScope, useResource, useWorkspace } from './state';
 import './Bots.css';
 
@@ -104,22 +104,39 @@ export function BotOverview() {
   const grant = useResource(native ? null : `${base}/secrets/grant`, secretGrantSchema.nullable());
   const workspace = useResource(`${base}/workspace`, botWorkspaceSchema, 'bot', bot.id);
   const action = useAction();
+  const [released, setReleased] = useState('');
   const setGrant = async (scope: 'metadata' | 'use') => { await api(`${base}/secrets/grant`, 'PUT', { scope }, undefined, secretGrantSchema); await grant.refresh(); };
+  const release = (checkout: BotWorkspace['checkouts'][number]) => {
+    if (!checkout.lease_session_id) return;
+    const holder = checkout.lease_session_title || checkout.lease_session_id;
+    if (!confirm(`Release the lease of ${checkout.repo || checkout.dir} held by session “${holder}”?\n\nThat session's run is cancelled and its unresolved operations are recorded as abandoned by you. Files are not touched: if the tree has uncommitted changes they stay, and the next session that changes this checkout asks for approval to adopt them.`)) return;
+    setReleased('');
+    void action.run(async () => {
+      const result = await api(`${base}/workspace/release-lease`, 'POST', { dir: checkout.dir, session_id: checkout.lease_session_id }, undefined, leaseReleaseSchema);
+      setReleased(result.message);
+      await workspace.refresh();
+    });
+  };
   return <main className="workspace page bot-overview">
     <header className="bot-page-header"><Link className="bot-back-link" to="/bots">← All bots</Link><div className="bot-identity"><span className="bot-swatch" style={{ backgroundColor: bot.color }} aria-hidden="true" /><div><div className="eyebrow">Bot</div><h1>{bot.name}</h1></div></div><Link className="button primary" to={`/bots/${bot.id}/agent`}>Open Agent Chat <span aria-hidden="true">→</span></Link></header>
     <ErrorNotice message={grant.error || workspace.error || action.error} />
-    <BotWorkspaceCard workspace={workspace.data} loading={workspace.loading} />
+    <BotWorkspaceCard workspace={workspace.data} loading={workspace.loading} botId={bot.id} busy={action.busy} release={release} released={released} />
     {!native && <section className="bot-access-card"><div><div className="eyebrow">Credentials</div><h2>Secrets Store access</h2><p className="muted">Granted secrets can be injected as environment variables into commands you approve; the bot never sees their values. With metadata only, the bot sees the names but cannot use them. {!manage && 'Only an admin or the bot\'s creator can grant a bot access.'}</p></div>{grant.data ? <div className="access-status"><span className="badge">Access: {grant.data.scope}</span>{grant.data.expires_at && <small>Expires {new Date(grant.data.expires_at).toLocaleString()}</small>}{manage && <button disabled={action.busy} onClick={() => void action.run(() => api(`${base}/secrets/grant`, 'DELETE').then(() => grant.refresh()))}>Revoke access</button>}</div> : manage ? <div className="inline-actions"><button disabled={action.busy} onClick={() => void action.run(() => setGrant('metadata'))}>Metadata only</button><button className="primary" disabled={action.busy} onClick={() => void action.run(() => setGrant('use'))}>Allow secret use</button></div> : <span className="badge">No access</span>}<Link className="button" to="/secrets">Manage Secrets Store <span aria-hidden="true">→</span></Link></section>}
   </main>;
 }
 
-/** The bot's persistent Buildr workspace: status, checkouts and which session holds each lease. */
-function BotWorkspaceCard({ workspace, loading }: { workspace?: BotWorkspace | null; loading: boolean }) {
-  return <section className="bot-access-card bot-workspace-card"><div><div className="eyebrow">Agent Chat</div><h2>Workspace</h2><p className="muted">One persistent Buildr workspace shared by all of this bot's Agent Chat sessions. Any session reads its checkouts; changing one takes its working-tree lease, which moves on once the holder's changes are committed.</p></div>
+/** How a lease holder is doing: `unreconciled` sessions are paused on operations whose outcome was never confirmed. */
+const holderStates: Record<string, string> = { active: 'active', idle: 'idle', unreconciled: 'awaiting Resolve on its run' };
+
+/** The bot's persistent Buildr workspace: status, checkouts and which session holds each lease. The bot's owner and
+ *  its admins can force-release a stuck holder's lease (Release lease). */
+function BotWorkspaceCard({ workspace, loading, botId, busy, release, released }: { workspace?: BotWorkspace | null; loading: boolean; botId: string; busy: boolean; release: (checkout: BotWorkspace['checkouts'][number]) => void; released: string }) {
+  return <section className="bot-access-card bot-workspace-card"><div><div className="eyebrow">Agent Chat</div><h2>Workspace</h2><p className="muted">One persistent Buildr workspace shared by all of this bot's Agent Chat sessions. Any session reads its checkouts; changing one takes its working-tree lease, which moves on once the holder's changes are committed. Leases are Starkbot's: a session stuck holding one is unblocked on its own run (Resolve) or here by the bot's owner or an admin (Release lease).</p></div>
+    {released && <p role="status" className="muted">{released}</p>}
     {loading ? <p className="muted">Loading…</p> : !workspace ? <p className="muted">None yet — the first Agent Chat session that needs one provisions it.</p> : <dl className="bot-workspace-details">
       <dt>Workspace</dt><dd><code>{workspace.workspace_id}</code> · {workspace.status || 'status unavailable'}{workspace.status_error && <small> ({workspace.status_error})</small>}{!workspace.current_connection && <small> · not reused by the current Buildr connection</small>}</dd>
       <dt>Attached sessions</dt><dd>{workspace.sessions.length ? workspace.sessions.map(item => item.title).join(', ') : 'None'}</dd>
-      <dt>Checkouts</dt><dd>{workspace.checkouts.length ? <ul className="bot-workspace-checkouts">{workspace.checkouts.map(item => <li key={item.dir}><CheckoutSource repo={item.repo} dir={item.dir} /> · {item.lease_session_id ? <>lease: {item.lease_session_title || item.lease_session_id}</> : 'lease free'}{!!item.branches.length && <> · {item.branches.length} session branch{item.branches.length === 1 ? '' : 'es'}</>}</li>)}</ul> : 'None yet — the agent clones repositories on demand'}</dd>
+      <dt>Checkouts</dt><dd>{workspace.checkouts.length ? <ul className="bot-workspace-checkouts">{workspace.checkouts.map(item => <li key={item.dir}><CheckoutSource repo={item.repo} dir={item.dir} /> · {item.lease_session_id ? <>lease: <Link to={`/bots/${botId}/agent/${item.lease_session_id}`}>{item.lease_session_title || item.lease_session_id}</Link>{item.lease && <small> ({holderStates[item.lease.holder] || item.lease.holder})</small>}{workspace.can_release_leases && <> <button className="bot-release-lease" disabled={busy} onClick={() => release(item)}>Release lease</button></>}</> : 'lease free'}{!!item.branches.length && <> · {item.branches.length} session branch{item.branches.length === 1 ? '' : 'es'}</>}</li>)}</ul> : 'None yet — the agent clones repositories on demand'}</dd>
     </dl>}
   </section>;
 }

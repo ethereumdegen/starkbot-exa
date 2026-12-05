@@ -118,6 +118,12 @@
 .agent-run-actions button { font-size: .72rem; text-align: left; }
 .agent-approval-alert { display: flex; align-items: center; justify-content: space-between; gap: .7rem; border: 1px solid #aa8a51; border-radius: 10px; padding: .55rem .7rem; margin-bottom: .7rem; background: var(--panel); font-size: .75rem; }
 .agent-approval-alert button { flex-shrink: 0; padding: .35rem .5rem; background: transparent; font-size: .7rem; }
+.agent-unresolved { border: 1px solid #aa8a51; border-radius: 10px; padding: .55rem .7rem; margin-bottom: .6rem; background: var(--panel); font-size: .75rem; max-height: 40vh; overflow-y: auto; }
+.agent-unresolved h2 { margin: 0 0 .25rem; font-size: .8rem; }
+.agent-unresolved > p { margin: 0 0 .45rem; }
+.agent-unresolved ul { list-style: none; margin: 0; padding: 0; display: grid; gap: .5rem; }
+.agent-unresolved li { display: grid; gap: .2rem; overflow-wrap: anywhere; }
+.agent-unresolved .inline-actions button { padding: .3rem .55rem; font-size: .7rem; }
 .agent-composer { margin: 0; }
 .agent-composer > .notice { margin: .4rem 0 .65rem; padding: .65rem .8rem; font-size: .77rem; max-height: 130px; overflow: auto; }
 .agent-composer-box { padding: .35rem .45rem .45rem; border: 1px solid var(--line); border-radius: 22px; background: var(--panel); box-shadow: 0 5px 22px #0000000a; }

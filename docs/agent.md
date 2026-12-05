@@ -80,10 +80,11 @@ Each session loads a checkout's `AGENTS.md` and repository skills once (kept thr
 
 `git commit`, `git {op:"push"}`, then `pull_request {repo, title, body?, base?, draft?}`:
 
-- It always proposes this session's branch (`head` cannot be chosen); `base` defaults to the repository's default branch.
+- It always proposes this session's branch (`head` cannot be chosen). Omitted, `base` is the checkout's recorded default branch (from its clone; not necessarily `main`), sent explicitly; the agent passes `base` only when you name one.
 - Needs publish permission (approval unless granted); unavailable in plan mode.
 - Refused before the session branch exists, if it was never pushed, or while local commits are unpushed.
-- Buildr returns an already-open pull request for the same head and base (`created: false`), so retrying is safe; an interrupted call is still recorded as indeterminate and not repeated automatically. GitHub refusals come back as an error result with GitHub's reason. The result carries `number` and `html_url`.
+- Works on a hibernated workspace without waking it: the in-workspace origin and push checks are skipped (`local_check` in the result says so) and the pushed branch is proposed.
+- Buildr returns an already-open pull request for the same head and base (`created: false`) instead of a duplicate, so an uncertain answer (a 5xx, including App Platform's replaced body, or a transport failure after dispatch) is settled by re-issuing the same request once, after re-checking the run's fence, authority, approval and cancellation; the result says so. Only if the re-issue is uncertain too does the call stay unresolved (see [Recovering a stuck session](#recovering-a-stuck-session)). Definite refusals (4xx, or Buildr's 502 with GitHub's reason) come back as an ordinary error result with that reason. The result carries `number`, `html_url` and `base`.
 
 ### Reviewing pull requests
 
@@ -92,7 +93,7 @@ Each session loads a checkout's `AGENTS.md` and repository skills once (kept thr
 
 ### Seeing it in the UI
 
-- The bot overview (`/bots/{bot}`) shows the workspace: status, checkouts, lease holders and attached sessions (`GET /api/v3/bots/{bot}/workspace`).
+- The bot overview (`/bots/{bot}`) shows the workspace: status, checkouts, lease holders (linked to their sessions, with their state) and attached sessions (`GET /api/v3/bots/{bot}/workspace`).
 - Session settings show the attached workspace and its checkouts (`…/sessions/{id}/checkouts`); `…/sessions/{id}/diff?repo=<owner/name|dir>` diffs one checkout.
 - **Release workspace** on a session detaches it and releases its leases on clean trees (a dirty tree keeps its lease) and its `app` lease (refused while its publication is unfinished). It never deletes the workspace or its checkouts.
 
@@ -133,15 +134,15 @@ A free lease on a dirty tree (uncommitted changes nobody owns, for example resto
 
 ### Unreconciled holders
 
-Checkout listings (the `workspace_create` attach result, `repo_list`, `…/checkouts`) show `lease: {session_id, holder, run_id?}` for a checkout another session holds:
+Checkout listings (the `workspace_create` attach result, `repo_list`, `…/checkouts`, and the bot's `…/workspace`) show `lease: {session_id, holder, run_id?}` for a checkout another session holds:
 
 | `holder` | Meaning | Blocks? |
 | --- | --- | --- |
-| `active` | The holder has a run queued, running or awaiting input | Yes |
+| `active` | The holder has a run queued or running, or awaiting input with nothing to reconcile (e.g. an approval) | Yes |
 | `idle` | No run and no unresolved effects | No (except an idle `app` holder) |
-| `unreconciled` | No run, but remote effects that could not be settled automatically; `run_id` names the run | Yes, and it never clears on its own: reconcile that run |
+| `unreconciled` | No run queued or running, but remote effects that could not be settled automatically, including a run paused awaiting their reconciliation; `run_id` names the run | Yes, and it never clears on its own: [recover it](#recovering-a-stuck-session) |
 
-An ended run's unconfirmed file writes are settled automatically by reading the files back before a holder is reported `unreconciled` (see [below](#remote-execution-and-durability)).
+An ended run's unconfirmed file writes are settled automatically by reading the files back before a holder is reported `unreconciled` (see [below](#remote-execution-and-durability)). Listings and refusals tell the agent to send you to that session's **Resolve**, or to the bot's manager for **Release lease** on the bot page, never to Buildr: leases are Starkbot's. Refusals naming an active holder add that a stuck one can be released the same way.
 
 ### The unpublished `app` checkout
 
@@ -180,19 +181,24 @@ The publication journal belongs to the workspace, the publishing session and its
 A mutation whose outcome is unknown (for example the connection dropped after dispatch) is **indeterminate** and never repeated automatically, with one exception:
 
 - **File writes in a live run.** A `write`/`edit` with an unknown outcome is reconciled by reading the file back: if it holds the result, the call succeeded; if it still holds the expected original, the call is dispatched exactly once more under its compare-and-swap and read back again; anything else returns an error telling the agent to re-read the file. Each step is journaled, so an interrupted reconciliation resumes.
-- Other mutations (shell, build/test, git, push, pull requests, publication) stay indeterminate.
+- A `pull_request` with an uncertain answer is re-issued once (Buildr never opens a duplicate) and settles from that answer.
+- Other mutations (shell, build/test, git, push, publication) stay indeterminate.
 - Effect-free Buildr requests (GETs and read-only helpers such as `read`, `glob`, `grep`, git `status`/`diff`/`log`/`show`) answered 502/503/504 are retried twice, after 1 s and 4 s. Mutations are never retried by the HTTP client.
 - A Buildr deployment behind DigitalOcean App Platform gets any 5xx response replaced by App Platform's own HTML page with status 504; the original status survives only in `x-do-orig-status`. The Buildr client classifies and retries such a response by that original status and reports "App Platform replaced the response body".
 
 ### Settling an ended run
 
-A `write`/`edit` left unresolved by a run that ended is **settled** by the same read-back, never re-dispatched: the result is `remote_finished`, `remote_not_started` or `remote_unknown_settled` (with the file's `sha256`). This happens automatically when another session's call meets that session's lease (shell, lease-taking calls, checkout listings), and in reconcile.
+A `write`/`edit` left unresolved by a run that ended is **settled** by the same read-back, never re-dispatched: the result is `remote_finished`, `remote_not_started` or `remote_unknown_settled` (with the file's `sha256`). An unresolved `pull_request` of an ended run is settled by re-issuing it once (only while that run's initiating authority is intact). This happens automatically when another session's call meets that session's lease (shell, lease-taking calls, checkout listings), recording `file_mutation_settled` or `pull_request_settled`, and in reconcile.
 
 On a hibernated workspace such a call settles without waking it: `remote_unknown_settled`, `sha256: null`, `reason: "workspace hibernated after the run ended"`. A hibernated workspace runs nothing, so nothing is in flight.
 
-### Reconcile
+### Recovering a stuck session
 
-**Reconcile** (`POST /api/v3/bots/{bot}/runs/{run}/reconcile`, `starkbot reconcile RUN`) works on paused or ended runs. It observes known Buildr jobs and settles unconfirmed file writes; it never resumes the run or relaunches a command. HTTP 200 is not proof of termination: only real process-exit evidence, or positive evidence a job never launched, clears its uncertainty. Use it when a listing shows an `unreconciled` holder.
+A remote operation whose outcome Buildr never confirmed (an *unresolved operation*: a dispatched mutation with an uncertain answer, a remote job without an observed exit, a call interrupted by a run's end) is never repeated blindly. Until it is settled its session runs no new tools and keeps its checkout leases, and other sessions see it as an `unreconciled` holder. Three ways out, from most to least automatic:
+
+1. **Reconcile** (session → Run actions → *Reconcile remote operations*; `POST /api/v3/bots/{bot}/runs/{run}/reconcile`, `starkbot reconcile RUN`; member) works on paused or ended runs. It settles from remote evidence: known Buildr jobs by their observed exit, `write`/`edit` of an ended run by reading the file back, and `pull_request` (of a paused run, or a failed/succeeded one) by re-issuing exactly its request once (a refusal is an ordinary error result; an uncertain answer leaves it unresolved). A pull request is never re-issued for a run whose cancellation was requested or while the instance's token budget is exhausted. A run paused on a pull request that this settles is queued again (`automatically_resumed: true`), like after an approval: the waiting call returns the settled result. Nothing else is relaunched; HTTP 200 is not proof of termination: only real process-exit evidence, or positive evidence a job never launched, clears its uncertainty.
+2. **Resolve** (session → the *Resolve* panel above the run status, listing each unresolved operation's tool and key arguments): a member who knows what happened marks each one **Didn't happen** or **Happened**. `GET /api/v3/bots/{bot}/sessions/{session}/unresolved` lists them for anyone; `POST /api/v3/bots/{bot}/runs/{run}/resolve {"tool_call_id","outcome":"not_applied"|"applied"}` needs a member (viewers and read keys get `403`). The call completes with a result for the model: *not applied* is an error result saying you confirmed it did not happen and nothing was re-sent (`remote_not_started`); *applied* is a success by your attestation, with no result details (`remote_finished`). An `operation_resolved` event and audit entry name you. Nothing is dispatched. Once the session has nothing unresolved, its paused run (without a pending approval) is queued again; an ended run stays ended and its context carries the new result instead of the unknown one.
+3. **Release lease** (bot page → Workspace → *Release lease* next to the checkout's holder; `POST /api/v3/bots/{bot}/workspace/release-lease {"dir","session_id"}`): an admin, or the bot's creator while a member, force-releases a checkout lease held by a stuck session after a confirmation. The holder's queued and awaiting runs are cancelled and a running one is asked to stop, its unresolved operations are settled as abandoned by you (`remote_unknown_settled`, `operation_abandoned` events naming you), and the lease is cleared (`checkout_lease_released` event and audit). Files are never touched: the response says whether the tree is clean, dirty (the previous holder's uncommitted changes then become an orphaned checkout, which the next session to change it must adopt with your approval) or could not be checked. `409` when the lease moved on since you looked (`session_id` is the holder you saw), or for `app` while the holder's publication is unfinished; `403` for other members and viewers. `GET /api/v3/bots/{bot}/workspace` returns `can_release_leases`.
 
 ### Durability
 

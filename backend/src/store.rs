@@ -209,35 +209,26 @@ pub fn unresolved_result(result: &ToolResult) -> bool {
             && !matches!(result.disposition.as_deref(), Some("remote_finished" | "remote_not_started")))
 }
 /// The newest run of `session_id` with an unresolved remote effect (the run to reconcile),
-/// ignoring one call. A write/edit settled by reading its file back
-/// (`remote_unknown_settled`) is resolved like `remote_finished`/`remote_not_started`.
+/// ignoring one call. The predicate is the `unresolved_invocations` view (migration
+/// `0003`); a write/edit settled by reading its file back (`remote_unknown_settled`) is
+/// resolved like `remote_finished`/`remote_not_started`.
 pub async fn unresolved_run(
     connection: &mut SqliteConnection,
     session_id: Uuid,
     exclude_run: Option<Uuid>,
     exclude_call: Option<&str>,
 ) -> Result<Option<Uuid>> {
-    const RESOLVED: &str = "('','remote_finished','remote_not_started','cancelled_before_dispatch','blocked_dependency','remote_unknown_settled')";
-    let sql = format!(
-        "SELECT i.run_id FROM tool_invocations i JOIN runs r ON r.id=i.run_id
-          WHERE r.session_id=$1 AND ($2 IS NULL OR i.run_id<>$2 OR i.call_id<>$3)
-          AND (COALESCE(json_extract(i.result,'$.disposition'),'') NOT IN {RESOLVED}
-           OR COALESCE(json_extract(i.checkpoint,'$.result.disposition'),'') NOT IN {RESOLVED}
-           OR (json_extract(i.result,'$.remote_job_id') IS NOT NULL AND COALESCE(json_extract(i.result,'$.disposition'),'') NOT IN ('remote_finished','remote_not_started'))
-           OR (json_extract(i.checkpoint,'$.result.remote_job_id') IS NOT NULL AND COALESCE(json_extract(i.checkpoint,'$.result.disposition'),'') NOT IN ('remote_finished','remote_not_started'))
-           OR ((i.state='indeterminate' OR (i.state='started' AND i.permission<>'read'))
-            AND NOT (COALESCE(json_extract(i.checkpoint,'$.phase'),'')='completed' AND COALESCE(json_type(i.checkpoint,'$.result'),'')='object'
-             AND COALESCE(json_extract(i.checkpoint,'$.result.disposition'),'') IN {RESOLVED})))
-          ORDER BY r.created_at DESC,r.id LIMIT 1"
-    );
-    Ok(sqlx::query(&sql)
-        .bind(db::id(session_id))
-        .bind(db::opt_id(exclude_run))
-        .bind(exclude_call)
-        .fetch_optional(&mut *connection)
-        .await?
-        .map(|row| row.uuid("run_id"))
-        .transpose()?)
+    Ok(sqlx::query(
+        "SELECT run_id FROM unresolved_invocations WHERE session_id=$1 AND ($2 IS NULL OR run_id<>$2 OR call_id<>$3)
+          ORDER BY run_created_at DESC,run_id LIMIT 1",
+    )
+    .bind(db::id(session_id))
+    .bind(db::opt_id(exclude_run))
+    .bind(exclude_call)
+    .fetch_optional(&mut *connection)
+    .await?
+    .map(|row| row.uuid("run_id"))
+    .transpose()?)
 }
 /// Whether `session_id` has an unresolved remote effect; one indexed query regardless of
 /// history size.
@@ -633,6 +624,29 @@ pub async fn reusable_bot_workspace(tx: &mut SqliteConnection, bot_id: Uuid, run
     .map(|row| row.uuid("workspace_id"))
     .transpose()?)
 }
+/// The state of the lease holder `holder`, judged like `session_idle`: `active` with a
+/// run queued or running; else `unreconciled` with unresolved remote effects (a run
+/// paused awaiting their reconciliation, or ended with them), naming its newest such run;
+/// else `active` with a run awaiting input (an approval); else `idle`.
+pub async fn lease_holder(tx: &mut SqliteConnection, holder: Uuid) -> Result<starkbot_core::LeaseHolder> {
+    let row = sqlx::query(
+        "SELECT EXISTS(SELECT 1 FROM runs WHERE session_id=$1 AND status IN ('queued','running')) AS working,
+          EXISTS(SELECT 1 FROM runs WHERE session_id=$1 AND status='awaiting_input') AS awaiting",
+    )
+    .bind(db::id(holder))
+    .fetch_one(&mut *tx)
+    .await?;
+    let (state, run_id) = if row.try_get::<bool, _>("working")? {
+        ("active", None)
+    } else if let Some(run) = unresolved_run(tx, holder, None, None).await? {
+        ("unreconciled", Some(run))
+    } else if row.try_get::<bool, _>("awaiting")? {
+        ("active", None)
+    } else {
+        ("idle", None)
+    };
+    Ok(starkbot_core::LeaseHolder { run_id, session_id: holder, holder: state.into() })
+}
 /// Checkouts of `workspace_id`, oldest first, seen by `session_id`: its own branch in
 /// each and who holds each working-tree lease.
 pub async fn workspace_checkouts(
@@ -642,8 +656,7 @@ pub async fn workspace_checkouts(
 ) -> Result<Vec<starkbot_core::Checkout>> {
     let Some(workspace_id) = workspace_id else { return Ok(Vec::new()) };
     let rows = sqlx::query(
-        "SELECT w.repo,w.dir,b.branch,w.default_branch,w.lease_session_id,
-          EXISTS(SELECT 1 FROM runs r WHERE r.session_id=w.lease_session_id AND r.status IN ('queued','running','awaiting_input')) AS holder_active
+        "SELECT w.repo,w.dir,b.branch,w.default_branch,w.lease_session_id
           FROM workspace_checkouts w
           LEFT JOIN checkout_branches b ON b.workspace_id=w.workspace_id AND b.dir=w.dir AND b.session_id=$1
           WHERE w.workspace_id=$2 ORDER BY w.created_at,w.dir",
@@ -655,22 +668,10 @@ pub async fn workspace_checkouts(
     let mut checkouts = Vec::with_capacity(rows.len());
     for row in rows {
         let holder_session = row.opt_uuid("lease_session_id")?;
-        // Another session's lease carries that holder's state, judged like `session_idle`:
-        // `active` with a run queued, running or awaiting input; else `unreconciled`, naming
-        // the run to reconcile, with unresolved remote effects; else `idle`.
+        // Another session's lease carries that holder's state (`lease_holder`).
         let lease = match holder_session.filter(|holder| *holder != session_id) {
             None => None,
-            Some(holder) => {
-                let (state, run_id) = if row.try_get::<bool, _>("holder_active")? {
-                    ("active", None)
-                } else {
-                    match unresolved_run(tx, holder, None, None).await? {
-                        Some(run) => ("unreconciled", Some(run)),
-                        None => ("idle", None),
-                    }
-                };
-                Some(starkbot_core::LeaseHolder { run_id, session_id: holder, holder: state.into() })
-            }
+            Some(holder) => Some(lease_holder(tx, holder).await?),
         };
         checkouts.push(starkbot_core::Checkout {
             repo: row.try_get("repo")?,
@@ -782,16 +783,82 @@ pub async fn session_idle(tx: &mut SqliteConnection, session_id: Uuid) -> Result
     Ok(!active && !has_unresolved(tx, session_id, None, None).await?)
 }
 /// The run of `session_id` the user must reconcile: its newest run with unresolved
-/// remote effects, when it has no run queued, running or awaiting input.
+/// remote effects, when it has no run queued or running (a run awaiting input with
+/// them is paused for their reconciliation).
 pub async fn unreconciled_run(tx: &mut SqliteConnection, session_id: Uuid) -> Result<Option<Uuid>> {
-    let active: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM runs WHERE session_id=$1 AND status IN ('queued','running','awaiting_input'))")
+    let working: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM runs WHERE session_id=$1 AND status IN ('queued','running'))")
         .bind(db::id(session_id))
         .fetch_one(&mut *tx)
         .await?;
-    if active {
+    if working {
         return Ok(None);
     }
     unresolved_run(tx, session_id, None, None).await
+}
+/// Complete the unresolved invocation `call_id` of `run_id` with a settled `result`,
+/// only while it is still unresolved (`unresolved_invocations`) and its run is not
+/// queued or running; its checkpoint records the result and `settled` (who or what
+/// settled it). The session's context carries `result` in place of an unknown one.
+/// Returns whether it was settled. Runs inside the caller's write transaction.
+pub async fn settle_invocation(
+    tx: &mut SqliteConnection,
+    run_id: Uuid,
+    call_id: &str,
+    result: &ToolResult,
+    settled: Value,
+) -> Result<bool> {
+    let Some(row) = sqlx::query(
+        "SELECT session_id FROM unresolved_invocations WHERE run_id=$1 AND call_id=$2 AND run_status NOT IN ('queued','running')",
+    )
+    .bind(db::id(run_id))
+    .bind(call_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    else {
+        return Ok(false);
+    };
+    let session = row.uuid("session_id")?;
+    let value = serde_json::to_value(result)?;
+    sqlx::query(
+        "UPDATE tool_invocations SET state='completed',result=$3,
+          checkpoint=json_set(COALESCE(checkpoint,'{}'),'$.tool_call_id',call_id,'$.phase','completed','$.result',json($3),'$.settled',json($4))
+          WHERE run_id=$1 AND call_id=$2",
+    )
+    .bind(db::id(run_id))
+    .bind(call_id)
+    .bind(&value)
+    .bind(&settled)
+    .execute(&mut *tx)
+    .await?;
+    replace_context_result(tx, session, call_id, result).await?;
+    Ok(true)
+}
+/// Replace the result of tool call `call_id` in `session_id`'s context with `result`
+/// (a settled outcome instead of the unknown one recorded when its run ended), so the
+/// session's next run is not parked on it. Returns whether a result was replaced.
+pub async fn replace_context_result(tx: &mut SqliteConnection, session_id: Uuid, call_id: &str, result: &ToolResult) -> Result<bool> {
+    let context: Option<Value> = sqlx::query_scalar("SELECT context FROM sessions WHERE id=$1")
+        .bind(db::id(session_id))
+        .fetch_one(&mut *tx)
+        .await?;
+    let Some(context) = context else { return Ok(false) };
+    let mut messages: Vec<Message> = serde_json::from_value(context)?;
+    let text = serde_json::to_string(result)?;
+    let mut replaced = false;
+    for message in messages.iter_mut().filter(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some(call_id)) {
+        message.text = text.clone();
+        message.is_error = result.is_error;
+        replaced = true;
+    }
+    if replaced {
+        sqlx::query("UPDATE sessions SET context=$2,updated_at=$3 WHERE id=$1")
+            .bind(db::id(session_id))
+            .bind(serde_json::to_value(messages)?)
+            .bind(db::ts(db::now()))
+            .execute(&mut *tx)
+            .await?;
+    }
+    Ok(replaced)
 }
 
 pub async fn approval_binding(
