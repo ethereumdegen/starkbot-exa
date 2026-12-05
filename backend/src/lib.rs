@@ -1,26 +1,37 @@
 //! Single-tenant starkbot-exa control plane on SQLite. [`AppState::open`] opens and migrates
-//! `${DATA_DIR}/starkbot.db` and prepares futureauth; [`app`] binds no sockets.
+//! `${DATA_DIR}/starkbot.db` and prepares futureauth; [`app`] starts the run worker and the
+//! realtime publisher and binds no sockets; [`routes`] is the router alone.
 //!
-//! Port status (SINGLE_TENANT_PLAN.md): phase A ships the database, configuration, auth,
-//! team administration, the store core and the scheduler lease. The remaining modules are
-//! outside the module tree until phase B ports them.
+//! Port status: see SINGLE_TENANT_PLAN.md ("Port status"); modules not yet ported are
+//! outside the module tree.
 pub mod auth;
+pub mod bots;
+pub mod collaboration;
 pub mod config;
 pub mod db;
 pub mod health;
+pub mod integrations;
 pub mod keys;
 pub mod model_catalog;
 pub mod outbox;
+mod prompts;
+pub mod realtime;
+pub mod runtime;
 pub mod scheduler;
+pub mod settle;
+pub mod skills;
 pub mod store;
 pub mod team;
 pub mod validate;
+pub mod worker;
 use axum::{
     Router,
     http::{StatusCode, header},
 };
 use futureauth::{FutureAuth, FutureAuthConfig, Sqlite};
+use starkbot_buildr::{BuildrClient, ToolExecutor};
 use std::sync::Arc;
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Clone)]
@@ -34,6 +45,16 @@ pub struct AppState {
     /// Live session todo lists (`session_id → (revision, phases)`). Process memory only:
     /// a restart clears them; the agent's own state stays derived from the transcript.
     pub todos: Arc<std::sync::Mutex<std::collections::HashMap<uuid::Uuid, (u64, Vec<starkbot_core::TodoPhase>)>>>,
+    /// In-process realtime: outbox wake hints, socket capacity, presence leases.
+    pub realtime: Arc<realtime::Hub>,
+    /// The run's Buildr client and tool executor. `None` on the instance state: a run
+    /// gets them from its pinned Buildr connection (`integrations::state_for_run`).
+    pub buildr: Option<BuildrClient>,
+    pub executor: Option<ToolExecutor>,
+    /// Wakes the run worker (a run was queued or resumed).
+    pub wake: Arc<Notify>,
+    /// Cancelled when the run worker has stopped after shutdown.
+    pub scheduler_done: CancellationToken,
 }
 impl AppState {
     /// Opens and migrates the database and creates futureauth's tables.
@@ -58,10 +79,23 @@ impl AppState {
             futureauth,
             shutdown: CancellationToken::new(),
             todos: Arc::default(),
+            realtime: Arc::new(realtime::Hub::new()),
+            buildr: None,
+            executor: None,
+            wake: Arc::new(Notify::new()),
+            scheduler_done: CancellationToken::new(),
         })
     }
 }
+/// The application: starts the background tasks (run worker, realtime publisher) and
+/// returns the router.
 pub fn app(state: AppState) -> Router {
+    worker::start(state.clone());
+    realtime::start(state.clone());
+    routes(state)
+}
+/// The router alone, without background tasks (tests drive the worker explicitly).
+pub fn routes(state: AppState) -> Router {
     use axum::{
         body::Bytes,
         http::Uri,
@@ -104,6 +138,11 @@ pub fn app(state: AppState) -> Router {
     Router::new()
         .merge(auth::router())
         .merge(team::router())
+        .merge(bots::router())
+        .merge(skills::router())
+        .merge(integrations::router())
+        .merge(collaboration::router())
+        .merge(realtime::router())
         .route("/health/live", get(health::live))
         .route("/health/ready", get(health::ready))
         .route("/api/v3/health/live", get(health::live))
@@ -151,3 +190,9 @@ pub async fn app_from_env() -> anyhow::Result<Router> {
 mod auth_tests;
 #[cfg(test)]
 mod lease_tests;
+#[cfg(test)]
+mod checkout_lease_tests;
+#[cfg(test)]
+mod exec_tests;
+#[cfg(test)]
+mod instance_tests;

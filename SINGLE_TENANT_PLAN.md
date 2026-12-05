@@ -74,6 +74,88 @@ Branch `single-tenant-sqlite`. Production (`main`, multi-tenant Postgres) is unt
 - API keys belong to a user and carry a scope (`read`, `control`, `admin`) capped by the user's role; revoking or downgrading the user invalidates them.
 - Device login for the CLI stays (approve in the browser, mint a key).
 
+## API v3 routes
+
+Every route below needs a signed-in principal (browser session or API key); "role" is the minimum instance role (`viewer` < `member` < `admin`), and member/admin actions also need a `control`/`admin`-scoped key when called with an API key. Browser unsafe methods need `x-csrf-token` plus an exact `Origin`. The auth/team routes are listed under "Auth" above.
+
+### Team chat and task boards (`collaboration.rs`)
+
+Channels and boards are instance-wide. Response JSON keeps the v2 field names, minus `project_id` (gone with tenancy; linked sessions carry `bot_id` instead). Decimal strings: message `position`, channel `read_position`/`last_position`/`unread_count`, column/note `rank`, `cursor`.
+
+| Method | Path | Role | Notes |
+| --- | --- | --- | --- |
+| POST | `/api/v3/commands` | member (`chat.read`: viewer) | `{id, operation, resource_id, payload}`. `channel.create`/`board.create` target the instance (`resource_id` = nil UUID); `chat.*` a channel; `board.update`, `column.*`, `note.*`, `link.create` a board. Same id + same request → stored receipt; same id + different request → 409. Revision mismatch → 409 with `error.current`/`error.draft`. Edits/deletes of others' messages need admin. |
+| GET | `/api/v3/channels` | viewer | `?after=&limit=` → `{channels, has_more, next_after}` |
+| GET | `/api/v3/channels/{id}` | viewer | `{channel, messages, cursor, has_more, next_before}` |
+| GET | `/api/v3/channels/{id}/messages` | viewer | `?before=<position>&limit=&reply_to=` |
+| GET | `/api/v3/chat/search` | viewer | `?q=&channel_id=&before=<message id>&limit=`; FTS5, every word required, deleted messages excluded, newest first |
+| GET | `/api/v3/boards` | viewer | `?after=&limit=` → `{boards, has_more, next_after}` |
+| GET | `/api/v3/boards/{id}` | viewer | `?before=<note id>&limit=` → `{board, columns, notes (cards: 160-char body, empty checklist, checklist_count, summary), cursor, has_more, next_before}` |
+| GET | `/api/v3/notes/{id}` | viewer | `{note, comments, links: {messages, sessions}, cursor}` |
+| GET | `/api/v3/notes/{id}/revisions` | viewer | last 100 snapshots |
+
+### Realtime (`realtime.rs`)
+
+| Method | Path | Role | Notes |
+| --- | --- | --- | --- |
+| GET (WebSocket) | `/api/v3/realtime` | viewer | One socket per client for the whole instance. Browser sessions (and any client sending `Origin`) must send the exact `PUBLIC_URL` origin. |
+
+- Server frames: `hello` `{user_id, version: 3, presence_available: true, durable_transport: "sqlite", replay_retention_seconds}`, `subscribed`, `event` `{event: {id, stream, resource_id, position, kind, data, created_at}}` (no `project_id`), `resync_required` `{stream, resource_id, position, replay_floor, snapshot_url}`, `presence` `{users: [{user_id, connections}], truncated, ttl_seconds: 45}`, `ephemeral` `{kind: presence|typing|drag, user_id, connection_id, data: {value, ttl_seconds}, expires_at}`, `ack` `{id, result}`, `error`.
+- Client frames: `subscribe` `{stream, resource_id, after}` (max 16), `unsubscribe`, `command` (as `POST /api/v3/commands`), `presence`/`typing`/`drag` `{stream, resource_id, data}` (typing/drag need member).
+- Streams: `instance` (nil UUID; kinds `instance.activity`, `instance.channel_created`, `membership.*`, …), `bot`, `channel`, `board`, `session`. Snapshot URLs: `/api/v3/channels/{id}`, `/api/v3/boards/{id}`, `/api/v3/bots/{bot_id}/sessions/{id}`, `/api/v3/bots/{id}/sessions`, `/api/v3/channels` (instance).
+- The credential is re-checked every 2 s: revoked, expired, disabled or downgraded (any role/version change) → close 1008. A 401/403 on a socket command also closes it.
+
+### Connections, settings and usage (`integrations.rs`)
+
+Instance-level connections, one live per kind (`buildr`, `openai`, `anthropic`). A secret is verified upstream (Buildr `whoami`; the provider's models list) with no transaction held, then stored AES-256-GCM-encrypted with `Config::encryption_key` (AAD binds id, kind and version) and never returned. A run pins the live connections (id + version) when queued; `integrations::state_for_run` decrypts exactly those into a run-scoped `AppState` (`buildr`, `executor`, provider key). Revoking bumps `version`, so pinned runs stop instead of switching funding.
+
+| Method | Path | Role | Notes |
+| --- | --- | --- | --- |
+| GET | `/api/v3/integrations` | viewer | live connections: `{id, kind, name, metadata, version, created_at}` |
+| POST | `/api/v3/integrations` | admin (admin scope) | `{kind, name?, secret}` → 201; 400 bad kind/secret or provider refusal, 409 a live one exists, 502 upstream verification failed |
+| DELETE | `/api/v3/integrations/{id}` | admin | 204; 404 when not live |
+| GET | `/api/v3/models` | viewer | curated catalog; `configured` = a live provider connection |
+| GET | `/api/v3/settings` | viewer | `{budget, policy}` |
+| GET/PUT | `/api/v3/budget` | viewer / admin | `{monthly_token_limit: u64 or null}` (UTC calendar month, input+output tokens) |
+| GET/PUT | `/api/v3/policy` | viewer / admin | instance effect policy (`allow_provision`, `allow_write`, `allow_shell`, `allow_publish`, `allow_public_preview`); sessions can only narrow it |
+| GET | `/api/v3/usage` | viewer | `{period_start, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, total_tokens, monthly_token_limit, limit_reached, accounting}` |
+
+Instance stream events: `integration.created`, `integration.revoked`, `budget.updated`, `policy.updated`.
+
+### Bots and the secrets store (`bots.rs`)
+
+Every user sees every bot. A bot's manager is an admin, or its creator while they still hold control authority (member/admin). Vaults are personal (one per user, `Config::secrets_encryption_key`); a vault reaches a bot only through an explicit grant made by someone who manages that bot. All secret and grant routes are browser-only (API keys get 403).
+
+| Method | Path | Role | Notes |
+| --- | --- | --- | --- |
+| GET | `/api/v3/bots` | viewer | `{bots: [{id, name, color, created_by, created_at, updated_at}], has_more: false}` |
+| POST | `/api/v3/bots` | member, browser | `{name (1..100 bytes, trimmed), color (#RRGGBB)}` → 201 |
+| GET | `/api/v3/bots/{bot_id}` | viewer | one bot; 404 |
+| PATCH | `/api/v3/bots/{bot_id}` | bot manager, browser | `{name?, color?}` |
+| GET | `/api/v3/secrets` | any, browser | the caller's vault entries (metadata only) |
+| POST | `/api/v3/secrets` | any, browser | `{name, value}` → 201 |
+| PUT / DELETE | `/api/v3/secrets/{id}` | owner, browser | replace (bumps `key_version`) / revoke; 404 for others' |
+| GET | `/api/v3/bots/{bot_id}/secrets/grant` | any, browser | the caller's grant to this bot or `null` |
+| PUT / DELETE | `/api/v3/bots/{bot_id}/secrets/grant` | bot manager, browser | `{scope: metadata|use, expires_at?}` (one grant per vault and bot) / revoke |
+
+Instance stream events: `bot.created`, `bot.updated`.
+
+### Skills (`skills.rs`)
+
+An account skill is active on a bot iff it is enabled there and its owner is an enabled non-viewer (`users.role`, `users.disabled_at`); one active name per bot.
+
+| Method | Path | Role | Notes |
+| --- | --- | --- | --- |
+| GET / POST | `/api/v3/skills` | any, browser | the caller's library / `{name, description, body, hidden?}` → 201 (409 duplicate name) |
+| PATCH / DELETE | `/api/v3/skills/{id}` | owner, browser | `{name?, description?, body?, hidden?, expected_updated_at}` (409 stale or `skill_name_conflict` on an enabled bot) / delete |
+| GET | `/api/v3/bots/{bot_id}/skills` | viewer | `{active, mine, can_disable_others, can_enable}` |
+| PUT | `/api/v3/bots/{bot_id}/skills/{skill_id}` | browser; owner with member role to enable, owner or admin to disable | `{enabled}` → 204; 409 `skill_name_conflict` |
+| GET | `/api/v3/bots/{bot_id}/sessions/{session_id}/skills` | viewer | skills invocable with `/skill:` (active account skills + the transcript's repository index) |
+
+### Run execution (`runtime.rs`, `worker.rs`, `settle.rs`)
+
+No routes. `lib::app` starts `worker::start` (claim → `drive` → `finish`; woken by `AppState::wake` or every 500 ms); `lib::routes` is the router without background tasks (tests). The Agent Chat routes that queue runs, resolve approvals, toggle auto/plan mode and reconcile runs belong to `api.rs`; its port should call `state.wake.notify_one()` after queuing, resolve approvals by writing `status`, `resolved_by`, `approver_user_version`, `approver_credential_id`, `approver_credential_kind` (and `note`), and use `settle::{stale, observe, record}` with `Scope::Run` for reconciliation, `runtime::{denial_message, plan_arguments, ADOPTION_TOOL}`, `skills::{parse_invocation, validate_invocation, available}`, `integrations::{state_for_session, state_for_remote_run, state_for_remote_session, instance_buildr}`, `store::attach_session_workspace` (session ↔ bot workspace guard) for any session `workspace_id` write.
+
 ## Port status
 
 Phase A (done): `db.rs`, `keys.rs`, `config.rs`, `auth.rs`, `team.rs` (members, invitations, keys; replaces `projects.rs`), `outbox.rs` (realtime event writes), `store.rs` (fully ported), `scheduler.rs` (claim, pending-input promotion, `renew`/`heartbeat`, `release`, `finish`, `supervise`), `health.rs` (live/ready/error normalization, moved out of `api.rs`), `validate.rs`, `model_catalog.rs`, `lib.rs`/`bin/web.rs` boot. Deleted: `identity.rs` (Google OIDC; replaced by `auth.rs`), `projects.rs` (replaced by `team.rs`), `bin/migrate.rs` (migrations run at boot), the Postgres migrations, the `redis` and `jsonwebtoken` dependencies.
@@ -83,17 +165,18 @@ Removed from the module tree, still on disk, for phase B (all still Postgres; no
 | Item | Notes for the port |
 | --- | --- |
 | `api.rs` | Agent Chat routes → `/api/v3/bots/{bot_id}/...`. `live`/`ready`/`normalize_error` now live in `health.rs`; delete the copies. Use `Principal::write/read`, `store::*` (already SQLite), drop `store::command_lock`. Restore `/api/v3/openapi.json` and `/docs` (removed with it). |
-| `runtime.rs` | Uses `Fence { db, run_id, holder, token }` (no project), `store::*`, `outbox::emit`. |
-| `worker.rs` | The run loop (`start`, `drive`, `run_tools`, `tools_for_run`, `plan_allows`, `propose_plan_definition`, instructions) split out of `scheduler.rs`. Replace its inline heartbeat with `scheduler::heartbeat`, its shutdown lease reset with `scheduler::release`; `lib::app` must call `worker::start` again. |
-| `collaboration.rs` | Channels/boards are instance-wide; FTS5 search per conventions; `to_jsonb` → Rust; drop `lock_resource`. |
-| `realtime.rs` | Use `outbox::{emit, head}` (do not re-implement them); publisher without Redis; in-memory presence/typing; streams per "Data model". `realtime::start` must be called from `lib::app` again. |
-| `integrations.rs` | Instance-level `integrations`/`settings`; `execution_allowed` and month usage are now `store::execution_allowed`/`store::month_usage`. Keys are `Config::encryption_key` (always set). |
-| `bots.rs` | Bots without projects/memberships; `Config::secrets_encryption_key` (always set); `validate::bot_color`. |
-| `skills.rs` | Skill authority from `users.role`/`disabled_at`; `validate::skill_name`/`invoke_skill`. |
-| `evals.rs`, `settle.rs` | `eval_runs.bot_id`; JSON predicates via `json_extract`. |
+| `runtime.rs` | **Ported (phase B).** Every write through `Fence::transaction` (lease holder/token/expiry and run fence/status re-checked); `effect_transaction` before new effects. No write transaction is held across a model or Buildr request. Tool journal, dispatch checkpoint (authority, budget, policy, consumed approval digest re-checked in the checkpoint transaction), indeterminate pause, adoption with fingerprints, lease take/transfer/reclaim and publication journal unchanged; the publication upsert's JSON predicates are evaluated in Rust in the same write transaction. The former `bot_workspaces_guard`/history and `sessions_workspace_guard` triggers are `store::record_bot_workspace` and `store::attach_session_workspace`. Writers call `validate::checkout_repo/checkout_dir/branch_name`. |
+| `worker.rs` | **Ported (phase B).** `worker::start` (from `lib::app`), `drive` uses `scheduler::heartbeat` and, on shutdown, `scheduler::release`. Model-facing text lives in `backend/prompts.ron` (`prompts.rs`, upstream ADR 0001 / `72bfc17`). |
+| `collaboration.rs` | **Ported (phase B).** Routes in "API v3 routes". Responses are Rust structs (`Channel`, `ChatMessage`, `Board`, `Column`, `Note`, `Comment`, `NoteRevision`); `lock_resource` is gone (the single writer serializes commands, `Principal::read` gives one snapshot). Instance activity kinds renamed `project.*` → `instance.*`. |
+| `realtime.rs` | **Ported (phase B).** Publisher polls `realtime_outbox` every 250 ms and broadcasts in-process; retention prune every 60 s (7 days, raises `replay_floor`; also published outbox rows after 1 day and device logins expired > 1 day); presence leases and typing/drag are in memory with TTLs (45 s / 6 s / 3 s). `realtime::start` is called from `lib::app`. |
+| `integrations.rs` | **Ported (phase B).** Routes in "API v3 routes". |
+| `bots.rs` | **Ported (phase B).** Routes in "API v3 routes"; no projects, memberships or agent-project fields in responses. |
+| `skills.rs` | **Ported (phase B).** Routes in "API v3 routes"; the per-session skills route moved here from `api.rs`. |
+| `settle.rs` | **Ported (phase B).** |
+| `evals.rs` | `eval_runs.bot_id`; JSON predicates via `json_extract`. |
 | `bin/admin-key.rs` | Excluded by `autobins = false` in `backend/Cargo.toml`; the Postgres role provisioning goes away; decide what (if anything) an admin CLI still needs, then add a `[[bin]]` entry. |
-| `AppState` fields | `buildr`, `executor`, `realtime` hub, `wake`, `scheduler_done`, `config_errors` were dropped with their users; phase B re-adds what the ported modules need. |
-| Tests | `tests.rs`, `test_support.rs` and every `*_tests.rs` except `auth_tests.rs` and `lease_tests.rs` (phase D). |
+| `AppState` fields | Re-added: `realtime` hub, `buildr`/`executor` (always `None` on the instance state; set per run from its pinned connection), `wake`, `scheduler_done`. `config_errors` is gone. |
+| Tests | Phase D ports `tests.rs`, `test_support.rs` and the remaining `*_tests.rs`. SQLite replacements already exist for: `adoption_tests.rs` → `checkout_lease_tests.rs`; `reconcile_tests.rs` (runtime/lease-check paths; the `/runs/{id}/reconcile` cases need `api.rs`), `auto_mode_tests.rs`, `plan_mode_tests.rs` (runtime parts), parts of `bot_workspace_tests.rs` and `tests.rs` (fencing, approvals) → `exec_tests.rs`; `skills_tests.rs`, `bot_settings_tests.rs` → `instance_tests.rs`. |
 | Hosting | `Dockerfile` and `render.yaml` still build/run `migrate` and `admin-key` (phase E). |
 
 futureauth: `backend/Cargo.toml` pins `git = "https://github.com/ethereumdegen/futureauth-sdk", rev = "7281772"` (TEMP: switch to crates.io 0.6.0 when published). Its tables (`"user"`, `session`, `verification`) are created by `FutureAuth::ensure_tables` at boot.

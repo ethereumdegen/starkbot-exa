@@ -353,19 +353,19 @@ impl Fence {
         Ok(())
     }
 }
+/// The start of the current UTC calendar month (the token budget's period).
+pub fn month_start() -> chrono::DateTime<Utc> {
+    let now = db::now();
+    Utc.with_ymd_and_hms(now.year(), now.month(), 1, 0, 0, 0).single().unwrap_or(now)
+}
 /// Tokens reported this UTC calendar month: `(input, output)`.
 pub async fn month_usage(tx: &mut SqliteConnection) -> Result<(i64, i64)> {
-    let now = db::now();
-    let start = Utc
-        .with_ymd_and_hms(now.year(), now.month(), 1, 0, 0, 0)
-        .single()
-        .context("start of month")?;
     let row = sqlx::query(
         "SELECT COALESCE(SUM(CAST(json_extract(usage,'$.input_tokens') AS INTEGER)),0) AS input_tokens,
                 COALESCE(SUM(CAST(json_extract(usage,'$.output_tokens') AS INTEGER)),0) AS output_tokens
            FROM runs WHERE created_at>=$1",
     )
-    .bind(db::ts(start))
+    .bind(db::ts(month_start()))
     .fetch_one(&mut *tx)
     .await?;
     Ok((row.try_get("input_tokens")?, row.try_get("output_tokens")?))
@@ -673,6 +673,84 @@ pub async fn workspace_busy(tx: &mut SqliteConnection, workspace_id: Uuid, run_i
         .bind(db::id(run_id))
         .fetch_one(&mut *tx)
         .await?)
+}
+/// Records `workspace_id` as `bot_id`'s workspace, owned by the Buildr connection `run_id`
+/// is pinned to and created by `session_id` (replacing any previous one). Replaces the
+/// former `bot_workspaces_guard` and history triggers: a workspace that was ever a bot
+/// workspace (replaced or retired) is never recorded again, and every recorded workspace
+/// enters `bot_workspace_history`. Call inside the write transaction that needs it.
+pub async fn record_bot_workspace(
+    tx: &mut SqliteConnection,
+    bot_id: Uuid,
+    workspace_id: Uuid,
+    session_id: Uuid,
+    run_id: Uuid,
+) -> Result<()> {
+    let current = sqlx::query("SELECT workspace_id FROM bot_workspaces WHERE bot_id=$1")
+        .bind(db::id(bot_id))
+        .fetch_optional(&mut *tx)
+        .await?
+        .map(|row| row.uuid("workspace_id"))
+        .transpose()?;
+    if current == Some(workspace_id) {
+        return Ok(());
+    }
+    let historical: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM bot_workspace_history WHERE workspace_id=$1)")
+        .bind(db::id(workspace_id))
+        .fetch_one(&mut *tx)
+        .await?;
+    if historical {
+        bail!("a workspace that was ever a bot workspace is never recorded again");
+    }
+    let now = db::ts(db::now());
+    let recorded = sqlx::query(
+        "INSERT INTO bot_workspaces(bot_id,workspace_id,integration_id,integration_version,created_by_session,created_at)
+          SELECT $1,$2,r.integration_id,r.integration_version,$3,$5 FROM runs r WHERE r.id=$4
+          ON CONFLICT(bot_id) DO UPDATE SET workspace_id=excluded.workspace_id,integration_id=excluded.integration_id,
+           integration_version=excluded.integration_version,created_by_session=excluded.created_by_session,created_at=excluded.created_at",
+    )
+    .bind(db::id(bot_id))
+    .bind(db::id(workspace_id))
+    .bind(db::id(session_id))
+    .bind(db::id(run_id))
+    .bind(&now)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    anyhow::ensure!(recorded == 1, "the run recording the bot workspace does not exist");
+    sqlx::query("INSERT INTO bot_workspace_history(workspace_id,bot_id,recorded_at) VALUES($1,$2,$3)")
+        .bind(db::id(workspace_id))
+        .bind(db::id(bot_id))
+        .bind(&now)
+        .execute(&mut *tx)
+        .await?;
+    Ok(())
+}
+/// Attaches `session_id` to `workspace_id`. Replaces the former `sessions_workspace_guard`
+/// trigger: the workspace must be the session's bot's current workspace. A session still
+/// bound to another live bot workspace is not moved. Returns whether it is now bound.
+pub async fn attach_session_workspace(tx: &mut SqliteConnection, session_id: Uuid, workspace_id: Uuid) -> Result<bool> {
+    let bots: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sessions s JOIN bot_workspaces b ON b.bot_id=s.bot_id AND b.workspace_id=$2 WHERE s.id=$1)",
+    )
+    .bind(db::id(session_id))
+    .bind(db::id(workspace_id))
+    .fetch_one(&mut *tx)
+    .await?;
+    if !bots {
+        bail!("a session workspace must be its bot's workspace");
+    }
+    let changed = sqlx::query(
+        "UPDATE sessions SET workspace_id=$2,updated_at=$3 WHERE id=$1
+          AND (workspace_id IS NULL OR workspace_id=$2 OR NOT EXISTS(SELECT 1 FROM bot_workspaces b WHERE b.workspace_id=sessions.workspace_id))",
+    )
+    .bind(db::id(session_id))
+    .bind(db::id(workspace_id))
+    .bind(db::ts(db::now()))
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    Ok(changed == 1)
 }
 /// Whether `session_id` is idle: no run queued, running or awaiting input, and no
 /// unresolved remote effects. Only an idle session's checkout lease may be reclaimed

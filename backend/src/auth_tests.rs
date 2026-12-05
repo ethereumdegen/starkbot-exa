@@ -1,7 +1,7 @@
 //! Sign-in and authority on SQLite with futureauth code delivery stubbed by a local server
 //! (`FUTUREAUTH_API_URL`): admission policy, invitations, API key scope capping,
 //! revocation on downgrade and disable, device login.
-use crate::{AppState, app, auth::Principal, config::Config, db::tests::TempDir};
+use crate::{AppState, auth::Principal, config::Config, db::tests::TempDir, routes};
 use axum::{
     Json, Router,
     body::Body,
@@ -76,7 +76,7 @@ impl Fixture {
         }
         let config = Config::from_lookup(|name| vars.get(name).cloned()).unwrap();
         let state = AppState::open(config).await.unwrap();
-        Self { app: app(state.clone()), state, delivery, _dir: dir }
+        Self { app: routes(state.clone()), state, delivery, _dir: dir }
     }
     pub(crate) async fn call(&self, method: &str, path: &str, auth: Auth<'_>, body: Option<Value>) -> (StatusCode, HeaderMap, Value) {
         let mut request = Request::builder().method(method).uri(path);
@@ -403,7 +403,7 @@ async fn readiness_reports_only_missing_required_settings() {
     let data_dir = dir.0.display().to_string();
     let config = Config::from_lookup(|name| (name == "DATA_DIR").then(|| data_dir.clone())).unwrap();
     let state = AppState::open(config).await.unwrap();
-    let response = app(state).oneshot(Request::get("/health/ready").body(Body::empty()).unwrap()).await.unwrap();
+    let response = routes(state).oneshot(Request::get("/health/ready").body(Body::empty()).unwrap()).await.unwrap();
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     let body: Value = serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 1 << 16).await.unwrap()).unwrap();
     assert_eq!(body["missing"], json!(["PUBLIC_URL", "FUTUREAUTH_SECRET_KEY", "ADMIN_EMAILS"]));
