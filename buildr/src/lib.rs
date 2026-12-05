@@ -23,7 +23,7 @@
 //! proves the command never launched. Every mutating dispatch is
 //! preceded by a checkpoint. HTTP requests have no redirects/proxies, a 150-second
 //! deadline, and a 1 MiB response cap; only effect-free requests answered 502/503/504
-//! are retried (twice, after 0.5 s and 1.5 s), never a mutation. A 504 HTML page that
+//! are retried (twice, after 1 s and 4 s), never a mutation. A 504 HTML page that
 //! App Platform substituted for a 5xx is judged by its `x-do-orig-status`. No external URL fetch tool is
 //! exposed; approved remote shell may use its own network authority explicitly.
 mod tools;

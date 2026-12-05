@@ -204,3 +204,17 @@ mod exec_tests;
 mod instance_tests;
 #[cfg(test)]
 mod api_tests;
+#[cfg(test)]
+mod workspace_port_tests;
+#[cfg(test)]
+mod run_port_tests;
+#[cfg(test)]
+mod agent_chat_port_tests;
+#[cfg(test)]
+mod instance_port_tests;
+#[cfg(test)]
+mod collaboration_port_tests;
+#[cfg(test)]
+mod realtime_port_tests;
+#[cfg(test)]
+mod identity_port_tests;

@@ -12,22 +12,22 @@ use serde_json::{Value, json};
 use starkbot_agent::ToolAction;
 use uuid::Uuid;
 
-fn id(value: &Value, key: &str) -> Uuid {
+pub(crate) fn id(value: &Value, key: &str) -> Uuid {
     value[key].as_str().unwrap_or_else(|| panic!("no {key} in {value}")).parse().unwrap()
 }
 
 impl Exec {
-    async fn api(&self, method: &str, path: &str, auth: Auth<'_>, body: Option<Value>) -> (StatusCode, Value) {
+    pub(crate) async fn api(&self, method: &str, path: &str, auth: Auth<'_>, body: Option<Value>) -> (StatusCode, Value) {
         let (status, _, body) = self.f.call(method, path, auth, body).await;
         (status, body)
     }
-    async fn ok(&self, method: &str, path: &str, auth: Auth<'_>, body: Option<Value>, expected: StatusCode) -> Value {
+    pub(crate) async fn ok(&self, method: &str, path: &str, auth: Auth<'_>, body: Option<Value>, expected: StatusCode) -> Value {
         let (status, body) = self.api(method, path, auth, body).await;
         assert_eq!(status, expected, "{method} {path}: {body}");
         body
     }
     /// A signed-in viewer (invited as viewer by the admin).
-    async fn viewer(&self) -> Browser {
+    pub(crate) async fn viewer(&self) -> Browser {
         self.ok("POST", "/api/v3/invitations", Auth::Browser(&self.admin), Some(json!({"email":"viewer@viewers.test","role":"viewer"})), StatusCode::OK).await;
         let (status, body, browser) = self.f.sign_in("viewer@viewers.test").await;
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -35,13 +35,13 @@ impl Exec {
         browser.unwrap()
     }
     /// An API key of the admin with `scope`.
-    async fn key(&self, scope: &str) -> String {
+    pub(crate) async fn key(&self, scope: &str) -> String {
         let created = self.ok("POST", "/api/v3/keys", Auth::Browser(&self.admin), Some(json!({"name":scope,"scope":scope})), StatusCode::OK).await;
         created["key"].as_str().unwrap().to_owned()
     }
     /// Claims the queued run (as the worker would), asks for `tool` through its runtime
     /// until it pauses for approval, and leaves the run awaiting input.
-    async fn pause_for_approval(&self, session: Uuid, run: Uuid, tool: &starkbot_core::ToolCall) {
+    pub(crate) async fn pause_for_approval(&self, session: Uuid, run: Uuid, tool: &starkbot_core::ToolCall) {
         let (claimed, fence) = scheduler::claim(&self.f.state).await.unwrap().expect("the queued run is claimed");
         assert_eq!((claimed.id, fence.run_id), (session, run));
         let runtime = self.runtime_for(session, fence).await;

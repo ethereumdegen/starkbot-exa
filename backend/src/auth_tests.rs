@@ -59,7 +59,10 @@ pub(crate) struct Fixture {
 }
 impl Fixture {
     pub(crate) async fn new(extra: &[(&str, &str)]) -> Self {
-        let dir = TempDir::new();
+        Self::open(TempDir::new(), extra).await
+    }
+    /// An instance on `dir` (fresh or already used), with `extra` settings.
+    pub(crate) async fn open(dir: TempDir, extra: &[(&str, &str)]) -> Self {
         let (delivery, url) = Delivery::serve().await;
         let mut vars: std::collections::HashMap<String, String> = [
             ("DATA_DIR", dir.0.display().to_string()),
@@ -77,6 +80,15 @@ impl Fixture {
         let config = Config::from_lookup(|name| vars.get(name).cloned()).unwrap();
         let state = AppState::open(config).await.unwrap();
         Self { app: routes(state.clone()), state, delivery, _dir: dir }
+    }
+    /// Stops this instance and boots a new one on the same `DATA_DIR` with `extra`
+    /// settings, as a server restart does.
+    pub(crate) async fn restart(self, extra: &[(&str, &str)]) -> Self {
+        let Self { state, app, _dir: dir, .. } = self;
+        drop(app);
+        state.db.writer.close().await;
+        state.db.reader.close().await;
+        Self::open(dir, extra).await
     }
     pub(crate) async fn call(&self, method: &str, path: &str, auth: Auth<'_>, body: Option<Value>) -> (StatusCode, HeaderMap, Value) {
         let mut request = Request::builder().method(method).uri(path);

@@ -268,6 +268,35 @@ async fn a_holder_that_became_active_after_approval_is_not_adopted_from() {
 }
 
 #[tokio::test]
+async fn adopting_a_dirty_tree_keeps_its_head_and_says_where_it_stands() {
+    let (x, session) = granted().await;
+    let holder = x.session(Policy::default()).await;
+    let (runtime, run) = x.runtime(session).await;
+    let cloned = result(act(&runtime, &call("clone", "repo_clone", json!({"repo":"ethereumdegen/reclipr"}))).await);
+    assert!(!cloned.is_error, "{:?}", cloned.content);
+    // The idle holder left one unmerged commit on its branch, plus uncommitted work.
+    let theirs = format!("starkbot/{holder}");
+    x.fake.git("reclipr", &["switch", "--quiet", "-c", &theirs]);
+    std::fs::write(x.fake.dir("reclipr").join("theirs.txt"), "committed\n").unwrap();
+    x.fake.git("reclipr", &["add", "-A"]);
+    x.fake.git("reclipr", &["-c", "user.name=t", "-c", "user.email=t@x", "commit", "--quiet", "-m", "Their unmerged work"]);
+    std::fs::write(x.fake.dir("reclipr").join("README.md"), "# uncommitted\n").unwrap();
+    let head = x.fake.git("reclipr", &["rev-parse", "HEAD"]);
+    idle_holder(&x, holder, "reclipr").await;
+    assert!(matches!(act(&runtime, &write_notes()).await, ToolAction::AwaitingInput(_)));
+    x.resolve(run, "w1:adopt", true, None, &x.principal).await;
+    let wrote = result(act(&runtime, &write_notes()).await);
+    assert!(!wrote.is_error, "{:?}", wrote.content);
+    assert_eq!(x.fake.git("reclipr", &["symbolic-ref", "--short", "HEAD"]), theirs, "adoption changes no branch");
+    assert_eq!(x.fake.git("reclipr", &["rev-parse", "HEAD"]), head, "adoption changes no HEAD");
+    let adopted = &wrote.content["adopted_checkout"];
+    let notice = adopted["notice"].as_str().unwrap();
+    assert!(notice.contains(&format!("branch {theirs} at {head}")) && notice.contains("1 commit(s) ahead of and 0 behind origin/main"), "{notice}");
+    assert_eq!(adopted["base"], json!({"base":"origin/main","known":true,"ahead":1,"behind":0}));
+    assert!(wrote.content.get("checkout_synced").is_none() && x.fake.requests_to("POST", "/git").is_empty(), "a dirty adoption never syncs");
+}
+
+#[tokio::test]
 async fn an_idle_sessions_app_lease_keeps_its_rules() {
     let (x, session) = granted().await;
     let holder = x.session(Policy::default()).await;
@@ -285,6 +314,9 @@ async fn an_idle_sessions_app_lease_keeps_its_rules() {
     assert!(write.is_error && write.content["error"].as_str().unwrap().contains("no git history"), "{:?}", write.content);
     assert_eq!(x.lease("app").await, Some(holder));
     assert_eq!(x.count("SELECT count(*) FROM approvals WHERE run_id=$1", run).await, 0);
+    let listed = result(act(&runtime, &call("list", "repo_list", json!({}))).await);
+    let message = listed.content["message"].as_str().unwrap();
+    assert!(message.contains("app checkout is held by an idle session") && !message.contains("idle sessions (app)"), "{message}");
 }
 
 #[tokio::test]
@@ -299,6 +331,9 @@ async fn checkout_listings_show_whether_another_sessions_lease_holder_is_idle_or
     let listed = result(act(&own, &call("list1", "repo_list", json!({}))).await);
     assert_eq!(reclipr(&listed.content)["lease"], json!({"session_id":holder,"holder":"idle"}));
     assert_eq!(reclipr(&listed.content)["lease_session_id"], json!(holder), "existing fields are kept");
+    let message = listed.content["message"].as_str().unwrap();
+    assert!(message.contains("idle sessions (ethereumdegen/reclipr) do not block") && !message.contains("active sessions"), "{message}");
+    assert!(message.contains("do not block shell") && message.contains("never modify those checkouts from shell") && !message.contains("app checkout is held"), "{message}");
     // While the holder has a running run it is active.
     let holder_run = x.ended_run(holder, "running").await;
     let listed = result(act(&own, &call("list2", "repo_list", json!({}))).await);
@@ -308,6 +343,8 @@ async fn checkout_listings_show_whether_another_sessions_lease_holder_is_idle_or
     x.exec("UPDATE workspace_checkouts SET lease_session_id=$2 WHERE workspace_id=$1 AND dir='reclipr'", &[&x.fake.workspace.to_string(), &session.to_string()]).await;
     let listed = result(act(&own, &call("list3", "repo_list", json!({}))).await);
     assert!(listed.content["checkouts"].as_array().unwrap().iter().all(|c| c.get("lease").is_none()), "{:?}", listed.content);
+    assert_eq!(reclipr(&listed.content)["lease_session_id"], json!(session));
+    assert!(listed.content.get("message").is_none(), "{:?}", listed.content);
     // Another session attaching once every run finished sees the idle holder.
     x.exec("UPDATE workspace_checkouts SET lease_session_id=$2 WHERE workspace_id=$1 AND dir='reclipr'", &[&x.fake.workspace.to_string(), &holder.to_string()]).await;
     x.set_run(holder_run, "succeeded").await;
@@ -316,6 +353,7 @@ async fn checkout_listings_show_whether_another_sessions_lease_holder_is_idle_or
     let attached = result(act(&attacher, &call("attach", "workspace_create", json!({}))).await);
     assert!(!attached.is_error, "{:?}", attached.content);
     assert_eq!(reclipr(&attached.content)["lease"], json!({"session_id":holder,"holder":"idle"}));
+    assert!(attached.content["message"].as_str().unwrap().contains("asks the user's approval to take them over"), "{:?}", attached.content);
 }
 
 #[tokio::test]
