@@ -264,7 +264,7 @@ Phase B (done): every module is back in the tree and on SQLite.
 | Tests | Phase D ports `tests.rs`, `test_support.rs` and the remaining `*_tests.rs`. SQLite replacements already exist for: `adoption_tests.rs` → `checkout_lease_tests.rs`; `reconcile_tests.rs` (runtime/lease-check paths; the `/runs/{run_id}/reconcile` HTTP cases are still to port), `auto_mode_tests.rs`, `plan_mode_tests.rs` (runtime parts), parts of `bot_workspace_tests.rs` and `tests.rs` (fencing, approvals) → `exec_tests.rs`; `skills_tests.rs`, `bot_settings_tests.rs` → `instance_tests.rs`. New in phase B: `api_tests.rs` (session/run lifecycle, approvals, cancel, inputs, steering, read positions, viewer and key-scope refusals, evals) and `openapi::tests` (mounted routes = documented routes). |
 | Hosting | **Done (phase E)**, except the README. See "Hosting (phase E)" below. |
 
-futureauth: `backend/Cargo.toml` pins `git = "https://github.com/ethereumdegen/futureauth-sdk", rev = "7281772"` (TEMP: switch to crates.io 0.6.0 when published). Its tables (`"user"`, `session`, `verification`) are created by `FutureAuth::ensure_tables` at boot.
+futureauth: `backend/Cargo.toml` uses the published `futureauth = "0.6.0"` (crates.io; SQLite backend, `default-features = false`, features `sqlite`, `axum-integration`). Its tables (`"user"`, `session`, `verification`) are created by `FutureAuth::ensure_tables` at boot.
 
 ## Hosting (phase E)
 

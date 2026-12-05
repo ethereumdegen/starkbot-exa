@@ -728,7 +728,8 @@ checksum = "42703706b716c37f96a77aea830392ad231f44c9e9a67872fa5548707e11b11c"
 [[package]]
 name = "futureauth"
 version = "0.6.0"
-source = "git+https://github.com/ethereumdegen/futureauth-sdk?rev=7281772#72817728ba61f217439cd8a74333c342bdfd700a"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ff78fd58eeca25511a5a03231d169253cf3bcf0f17ef53b751e46bd0a8b1769c"
 dependencies = [
  "axum",
  "axum-extra",
