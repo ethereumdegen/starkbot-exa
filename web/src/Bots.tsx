@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useId, useState, type CSSProperties } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { z } from 'zod';
 import { api } from './transport';
@@ -32,7 +32,7 @@ export function BotPicker({ me, refresh }: { me: Me; refresh: () => Promise<void
     </button>)}</div></section>}
     <form className="bot-create-card" onSubmit={event => { event.preventDefault(); void action.run(createBot); }}>
       <div><div className="eyebrow">New workspace</div><h2>Create a bot</h2><p className="muted">Give it a name and color. You can add credentials afterward.</p></div>
-      <div className="form-row bot-create-fields"><label>Name<input required maxLength={100} value={name} onChange={event => setName(event.target.value)} placeholder="e.g. Release bot" /></label><label className="color-field">Color<input aria-label="Bot color" type="color" value={color} onChange={event => setColor(event.target.value)} /></label></div>
+      <div className="bot-create-fields"><label>Name<input required maxLength={100} value={name} onChange={event => setName(event.target.value)} placeholder="e.g. Release bot" /></label><BotColorField value={color} onChange={setColor} /></div>
       <button className="primary" disabled={action.busy || !name.trim()}>Create bot <span aria-hidden="true">→</span></button>
     </form>
   </main>;
@@ -57,11 +57,34 @@ export function BotSettings({ bot, refresh }: { bot: z.infer<typeof botSchema>; 
     <ErrorNotice message={action.error} />
     <form className="bot-create-card" onSubmit={event => { event.preventDefault(); void action.run(save); }}>
       <div><h2>Name and color</h2><p className="muted">Shown in the bot list, the navigation and this bot's pages. The bot's owner and its admins can change them.</p></div>
-      <div className="form-row bot-create-fields"><label>Name<input required maxLength={100} value={name} disabled={viewer} onChange={event => { setName(event.target.value); setSaved(false); }} /></label><label className="color-field">Color<input aria-label="Bot color" type="color" value={color} disabled={viewer} onChange={event => { setColor(event.target.value); setSaved(false); }} /></label></div>
+      <div className="bot-create-fields"><label>Name<input required maxLength={100} value={name} disabled={viewer} onChange={event => { setName(event.target.value); setSaved(false); }} /></label><BotColorField value={color} disabled={viewer} onChange={value => { setColor(value); setSaved(false); }} /></div>
       {!viewer && <button className="primary" disabled={action.busy || !name.trim() || !changed}>Save changes</button>}
       {saved && <p role="status" className="muted">Saved.</p>}
     </form>
   </main>;
+}
+
+const botColors = [
+  ['Periwinkle', '#7c9cff'], ['Sky', '#4fb3f0'], ['Teal', '#3cc5b8'], ['Green', '#5cc77a'], ['Yellow', '#f0c34e'],
+  ['Orange', '#f39a4d'], ['Red', '#ee6b6b'], ['Pink', '#e877b5'], ['Violet', '#a98bf7'],
+] as const;
+
+/** Preset swatches plus a custom swatch backed by the native color input. */
+function BotColorField({ value, disabled, onChange }: { value: string; disabled?: boolean; onChange: (color: string) => void }) {
+  const group = useId();
+  const current = value.toLowerCase();
+  const custom = !botColors.some(([, color]) => color === current);
+  return <fieldset className="bot-color-field" disabled={disabled}>
+    <legend>Color <span className="bot-color-value">{value.toUpperCase()}</span></legend>
+    <div className="bot-color-options">
+      {botColors.map(([label, color]) => <label key={color} className="bot-color-option" title={label} style={{ '--option': color } as CSSProperties}>
+        <input type="radio" name={group} value={color} aria-label={label} checked={current === color} onChange={() => onChange(color)} />
+      </label>)}
+      <label className={`bot-color-option bot-color-custom${custom ? ' selected' : ''}`} title="Custom color" style={{ '--option': value } as CSSProperties}>
+        <input type="color" aria-label="Custom color" value={value} onChange={event => onChange(event.target.value)} />
+      </label>
+    </div>
+  </fieldset>;
 }
 
 /** Bot landing page: its shared Buildr workspace and Secrets Store access. */
