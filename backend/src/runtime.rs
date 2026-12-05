@@ -674,7 +674,8 @@ impl Runtime for RunRuntime {
                 let checkpoint: Option<Value> = row.try_get("checkpoint")?;
                 // Publication cannot prepare or admit before its independent
                 // durable transition checkpoint. With no checkpoint it is safe
-                // to revalidate; with one it reconciles that same operation.
+                // to revalidate; with one it reconciles that same operation. A
+                // write/edit interrupted while reconciling resumes its read-back.
                 recovering = call.name == "publish_repository" || checkpoint.as_ref().is_some_and(|v| {
                     v.get("job_id").and_then(Value::as_str).is_some()
                         || matches!(
@@ -682,6 +683,8 @@ impl Runtime for RunRuntime {
                             Some("completed" | "created")
                             | Some("publication")
                         )
+                        || (v.get("phase").and_then(Value::as_str) == Some("reconciling")
+                            && matches!(call.name.as_str(), "write" | "edit"))
                 });
                 if permission != Permission::Read && !backend_tool && !recovering {
                     sqlx::query("UPDATE tool_invocations SET state='indeterminate' WHERE run_id=$1 AND call_id=$2").bind(self.fence.run_id).bind(&call.id).execute(&mut *tx).await?;

@@ -69,6 +69,30 @@ pub struct ToolExecutor {
     client: BuildrClient,
 }
 
+/// An idle session's git checkout with uncommitted changes that a shell call may reach:
+/// its changes fingerprint before dispatch, kept in the build/test polling checkpoint
+/// so a resumed observation still compares against it.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct Watched {
+    repo: String,
+    dir: String,
+    holder: Uuid,
+    before: String,
+}
+
+impl Watched {
+    fn checkout(&self) -> Checkout {
+        Checkout {
+            repo: Some(self.repo.clone()),
+            dir: self.dir.clone(),
+            branch: None,
+            default_branch: None,
+            lease_session_id: Some(self.holder),
+            lease: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Empty {}
@@ -467,21 +491,29 @@ pub fn targeted_checkout<'a>(call: &ToolCall, context: &'a ToolContext) -> Optio
     resolve_checkout(requested, context).ok()
 }
 /// One line about other sessions' leases in a checkout listing, only when relevant:
-/// idle holders never block (clean trees are reclaimed on use, uncommitted changes can
-/// be taken over with the user's approval); only active holders block.
+/// idle holders of git checkouts never block (clean trees are reclaimed on use,
+/// uncommitted changes can be taken over with the user's approval, and they never
+/// block shell elsewhere); an idle holder of the unpublished `app` checkout and active
+/// holders block.
 fn lease_guidance(checkouts: &[Checkout]) -> Option<String> {
-    let held = |state: &str| {
+    let held = |state: &str, git: Option<bool>| {
         checkouts
             .iter()
-            .filter(|c| c.lease.as_ref().is_some_and(|lease| lease.holder == state))
+            .filter(|c| {
+                c.lease.as_ref().is_some_and(|lease| lease.holder == state)
+                    && git.is_none_or(|git| c.repo.is_some() == git)
+            })
             .map(Checkout::label)
             .collect::<Vec<_>>()
             .join(", ")
     };
-    let (idle, active) = (held("idle"), held("active"));
+    let (idle, idle_app, active) = (held("idle", Some(true)), held("idle", Some(false)), held("active", None));
     let mut lines = Vec::new();
     if !idle.is_empty() {
-        lines.push(format!("Checkouts held by idle sessions ({idle}) do not block you: a clean tree's lease is reclaimed automatically on use; for uncommitted changes there, make the mutating call (write, edit or git commit), which asks the user's approval to take them over, then review them and commit them, or discard them if they are unrelated to your task."));
+        lines.push(format!("Checkouts held by idle sessions ({idle}) do not block you: a clean tree's lease is reclaimed automatically on use; for uncommitted changes there, make the mutating call (write, edit or git commit), which asks the user's approval to take them over, then review them and commit them, or discard them if they are unrelated to your task. Their uncommitted changes do not block shell (bash, build, test, serve) in your own checkout either, so never take them over just to run commands elsewhere; but never modify those checkouts from shell: shell reaches every directory, so such a change is not prevented, only detected and flagged to the user."));
+    }
+    if !idle_app.is_empty() {
+        lines.push(format!("The unpublished app checkout is held by an idle session ({idle_app}): it has no git history, so its changes can neither be taken over nor detected, and mutation there and shell anywhere stay refused until that session releases the workspace (release-workspace)."));
     }
     if !active.is_empty() {
         lines.push(format!("Only active holders block: checkouts held by active sessions ({active}) refuse mutation there, and shell anywhere, until those sessions finish."));
@@ -648,10 +680,11 @@ impl ToolExecutor {
         }
         let value = self
             .client
-            .request(
+            .request_with_effect(
                 "POST",
                 &format!("/api/v1/workspaces/{id}/exec"),
                 Some(&json!({"cmd":safe_git_read("diff", None, None),"repo":dir})),
+                false,
             )
             .await?;
         let exit = value["exit_code"]
@@ -678,7 +711,7 @@ impl ToolExecutor {
         let (dir, _) = self.target_dir(id, context, repo).await?;
         let cmd = helper_command(&dir, op, &args)?;
         let response = self.client
-            .request("POST", &format!("/api/v1/workspaces/{id}/exec"), Some(&json!({"cmd":cmd,"repo":dir})))
+            .request_with_effect("POST", &format!("/api/v1/workspaces/{id}/exec"), Some(&json!({"cmd":cmd,"repo":dir})), false)
             .await?;
         let output = response["output"].as_str().context("Buildr exec response omitted output")?;
         let result = parse_helper_output(output)
@@ -724,6 +757,117 @@ impl ToolExecutor {
     pub async fn checkout_changes(&self, id: Uuid, checkout: &Checkout) -> Result<Value> {
         self.client.checkout_changes(id, checkout).await
     }
+    /// The shell guard: shell (`bash`, `build`, `test`, `serve`) reaches every directory
+    /// of the shared workspace, so it is refused while another active session holds the
+    /// lease of any other checkout (`app` included), and while an idle session holds the
+    /// unpublished `app` checkout's lease (no git history to fingerprint, so a change
+    /// there could not be detected). An idle holder's lease on a verified clean git
+    /// checkout is reclaimed (released) instead: its commits stay on its branch, so
+    /// nothing is lost. An idle holder's git checkout with uncommitted changes does not
+    /// block: it is returned with its changes fingerprint, taken before dispatch, so
+    /// [`Self::finish_shell`] can detect (not prevent) a change to it by this call.
+    /// Fingerprints are read-only helper reads; no transaction spans them.
+    async fn shell_guard(
+        &self,
+        id: Uuid,
+        context: &ToolContext,
+        repo: Option<&str>,
+        call: &ToolCall,
+        sink: &dyn RemoteEvents,
+    ) -> Result<Vec<Watched>> {
+        let target = resolve_checkout(repo, context)?;
+        let mut watched = Vec::new();
+        for leased in context.checkouts.iter().filter(|c| {
+            c.lease_session_id.is_some_and(|holder| holder != context.session_id)
+                && c.dir != target.dir
+        }) {
+            let holder = leased.lease_session_id.unwrap_or_default();
+            if !sink.lease_holder_idle(holder).await? {
+                bail!(
+                    "{} can reach every checkout of this shared workspace, and checkout {} (dir {}) is leased by active session {holder}; it is refused until that session finishes or releases the workspace (release-workspace)",
+                    call.name,
+                    leased.label(),
+                    leased.dir
+                );
+            }
+            let Some(repo) = leased.repo.clone() else {
+                bail!(
+                    "{} can reach every checkout of this shared workspace, and the unpublished checkout {} (dir {}) is leased by idle session {holder}; it has no git history, so a change to it could not be detected, and shell is refused until that session releases the workspace (release-workspace)",
+                    call.name,
+                    leased.label(),
+                    leased.dir
+                );
+            };
+            let changes = self.client.checkout_changes(id, leased).await?;
+            if changes["clean"] == true {
+                if sink.release_idle_lease(id, leased).await? {
+                    continue;
+                }
+                bail!(
+                    "{} can reach every checkout of this shared workspace, and checkout {} (dir {}) is leased by session {holder}, which became active; it is refused until that session finishes or releases the workspace (release-workspace)",
+                    call.name,
+                    leased.label(),
+                    leased.dir
+                );
+            }
+            let before = changes["fingerprint"].as_str().unwrap_or_default().to_owned();
+            watched.push(Watched { repo, dir: leased.dir.clone(), holder, before });
+        }
+        Ok(watched)
+    }
+    /// Finish a shell call: first re-read the changes fingerprint of every idle holder's
+    /// checkout [`Self::shell_guard`] watched. Any that changed (or can no longer be
+    /// read) gets a `foreign_checkout_modified {repo, dir, holder, before, after}` event
+    /// and a prominent `warning` in the result. The call already ran, so a failed
+    /// re-read never fails it.
+    async fn finish_shell(
+        &self,
+        call: &ToolCall,
+        id: Uuid,
+        mut result: ToolResult,
+        watched: &[Watched],
+        sink: &dyn RemoteEvents,
+    ) -> Result<ToolResult> {
+        let mut modified = Vec::new();
+        for checkout in watched {
+            let after = self
+                .client
+                .checkout_changes(id, &checkout.checkout())
+                .await
+                .ok()
+                .and_then(|changes| changes["fingerprint"].as_str().map(str::to_owned));
+            if after.as_deref() == Some(checkout.before.as_str()) {
+                continue;
+            }
+            sink.emit(
+                "foreign_checkout_modified",
+                json!({"tool_call_id":call.id,"workspace_id":id,"repo":checkout.repo,"dir":checkout.dir,"holder":checkout.holder,"before":checkout.before,"after":after}),
+            )
+            .await
+            .map_err(|e| IndeterminateError(format!("{} completed but recording foreign_checkout_modified failed: {e}", call.name)))?;
+            modified.push(format!(
+                "{} (dir {}){}, holding uncommitted changes of idle session {}",
+                checkout.repo,
+                checkout.dir,
+                if after.is_none() { " could not be re-inspected and may have changed" } else { "" },
+                checkout.holder
+            ));
+        }
+        if !modified.is_empty() {
+            let warning = format!(
+                "WARNING: this {} changed another session's checkout: {}. Its uncommitted changes differ from before the call. Shell reaches every checkout of the shared workspace; never modify other checkouts from shell. Tell the user which checkout changed (inspect it with git status/diff and its repo); do not commit, discard or further edit those changes unless the user asks.",
+                call.name,
+                modified.join("; ")
+            );
+            match result.content.as_object_mut() {
+                Some(content) => {
+                    content.insert("warning".into(), warning.into());
+                }
+                None => result.content = json!({"result":result.content,"warning":warning}),
+            }
+        }
+        self.finish(call, Some(id), result, sink).await
+    }
     /// Verified directory of the resolved checkout for a mutating call. A checkout's
     /// working tree is shared by the workspace's sessions, so this session must hold
     /// its lease: a free lease is taken; another holder's lease transfers only when
@@ -731,7 +875,8 @@ impl ToolExecutor {
     /// acquiring, the tree switches to this session's branch (or, without one, to the
     /// checkout's default branch). A holder's tree must stay on its own branch. The
     /// unpublished `app` checkout has no git state to prove clean, so its lease never
-    /// transfers: it frees when the holder releases the workspace.
+    /// transfers: it frees when the holder releases the workspace. Shell calls pass
+    /// [`Self::shell_guard`] first.
     async fn leased_dir<'a>(
         &self,
         id: Uuid,
@@ -742,39 +887,6 @@ impl ToolExecutor {
         sink: &dyn RemoteEvents,
     ) -> Result<(String, &'a Checkout)> {
         let checkout = resolve_checkout(repo, context)?;
-        // Shell reaches every directory of the shared workspace, so it must not run while
-        // another active session holds the lease of any other checkout (app included). An
-        // idle holder's lease on a verified clean git checkout is reclaimed (released)
-        // instead: its commits stay on its branch, so nothing is lost.
-        if matches!(call.name.as_str(), "bash" | "build" | "test" | "serve") {
-            for leased in context.checkouts.iter().filter(|c| {
-                c.lease_session_id.is_some_and(|holder| holder != context.session_id)
-                    && c.dir != checkout.dir
-            }) {
-                let holder = leased.lease_session_id.unwrap_or_default();
-                if leased.repo.is_some() && sink.lease_holder_idle(holder).await? {
-                    if self.client.checkout_tree(id, leased).await?["clean"] == true {
-                        if sink.release_idle_lease(id, leased).await? {
-                            continue;
-                        }
-                    } else {
-                        bail!(
-                            "{} can reach every checkout of this shared workspace, and checkout {} (dir {}) holds uncommitted changes of idle session {holder}; first make a mutating call there (e.g. write or git commit with repo {}) to ask the user to take them over, then commit or discard them",
-                            call.name,
-                            leased.label(),
-                            leased.dir,
-                            leased.label()
-                        );
-                    }
-                }
-                bail!(
-                    "{} can reach every checkout of this shared workspace, and checkout {} (dir {}) is leased by session {holder}, which is active or (for the unpublished app checkout) has no git history to verify clean; it is refused until that session finishes or releases the workspace (release-workspace)",
-                    call.name,
-                    leased.label(),
-                    leased.dir
-                );
-            }
-        }
         let holding = checkout.lease_session_id == Some(context.session_id);
         let Some(label) = checkout.repo.as_deref() else {
             if let Some(holder) = checkout.lease_session_id.filter(|_| !holding) {
@@ -1242,7 +1354,32 @@ impl ToolExecutor {
                     bail!("detached checkpoint binding mismatch");
                 }
                 let job: Uuid = serde_json::from_value(saved["job_id"].clone())?;
-                return self.poll(call, id, job, cancel, sink).await;
+                let watched: Option<Vec<Watched>> = serde_json::from_value(saved["foreign"].clone())
+                    .context("invalid watched checkouts in the detached checkpoint")?;
+                return self.poll(call, id, job, &watched.unwrap_or_default(), cancel, sink).await;
+            }
+            if saved["phase"] == "reconciling" && matches!(call.name.as_str(), "write" | "edit") {
+                let id = context
+                    .workspace_id
+                    .context("workspace binding missing on reconciliation recovery")?;
+                if saved["workspace_id"] != json!(id) || saved["kind"] != call.name {
+                    bail!("reconciliation checkpoint binding mismatch");
+                }
+                let mut state = saved.clone();
+                let repo = call.arguments.get("repo").and_then(Value::as_str);
+                return match self.target_dir(id, context, repo).await {
+                    Ok((dir, checkout)) => {
+                        // Only this session's working-tree lease permits the remaining retry.
+                        if checkout.lease_session_id != Some(context.session_id) {
+                            state["may_retry"] = json!(false);
+                        }
+                        self.reconcile_file(call, id, &dir, state, cancel, sink).await
+                    }
+                    Err(error) => {
+                        let message = format!("{}, and its checkout could not be verified to read the file back ({error}). Its state is unknown: read the file again before any further change.", Self::unconfirmed(call, &state));
+                        self.finish(call, Some(id), Self::unconfirmed_error(message, None), sink).await
+                    }
+                };
             }
             return Err(IndeterminateError(format!(
                 "{} was dispatching when execution stopped",
@@ -1340,6 +1477,8 @@ impl ToolExecutor {
         if mutating {
             self.dispatching(call, Some(id), cancel, sink).await?;
         }
+        // Idle holders' dirty checkouts a shell call may reach, compared after it ran.
+        let mut watched = Vec::new();
         let value = match call.name.as_str() {
             "workspace_status" => {
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
@@ -1475,51 +1614,25 @@ impl ToolExecutor {
                         checkout.label()
                     );
                 }
-                let mut arguments = call.arguments.clone();
-                if let Some(object) = arguments.as_object_mut() {
-                    object.remove("repo");
-                }
-                let cmd = helper_command(&dir, &call.name, &arguments)?;
+                let cmd = helper_command(&dir, &call.name, &Self::file_arguments(call))?;
                 if mutating {
                     self.dispatching(call, Some(id), cancel, sink).await?;
                 }
-                let response = self
-                    .client
-                    .request(
-                        "POST",
-                        &format!("{base}/exec"),
-                        Some(&json!({"cmd":cmd,"repo":dir})),
-                    )
-                    .await?;
-                let output = response["output"].as_str().ok_or_else(|| {
-                    IndeterminateError("Buildr exec response omitted output".into())
-                })?;
-                if response["exit_code"].as_i64().is_none() {
-                    return Err(IndeterminateError(
-                        "Buildr exec response omitted exit_code".into(),
-                    )
-                    .into());
-                }
-                let result = match parse_helper_output(output) {
-                    Ok(value) => value,
-                    Err(_) if response["exit_code"] != 0 => return self.finish(call, Some(id), ToolResult::error(format!("remote Python helper failed; system /usr/bin/python3 is required: {}", output.chars().take(1000).collect::<String>())), sink).await,
-                    Err(_) => return Err(IndeterminateError("workspace helper output was invalid after execution".into()).into()),
-                };
-                let success = result["ok"] == true && response["exit_code"] == 0;
-                let result = ToolResult {
-                    content: if success {
-                        result["data"].clone()
-                    } else {
-                        result
-                    },
-                    is_error: !success,
-                    remote_job_id: None,
-                    disposition: None,
+                let result = match self.file_helper(id, &dir, &cmd, mutating).await {
+                    // A write/edit whose outcome Buildr did not confirm is verified by
+                    // reading the file back instead of staying indeterminate.
+                    Err(error) if matches!(call.name.as_str(), "write" | "edit") => {
+                        let unknown = error.downcast::<IndeterminateError>()?;
+                        let state = json!({"tool_call_id":call.id,"workspace_id":id,"kind":call.name,"phase":"reconciling","may_retry":true,"cause":unknown.0});
+                        return self.reconcile_file(call, id, &dir, state, cancel, sink).await;
+                    }
+                    result => result?,
                 };
                 return self.finish(call, Some(id), result, sink).await;
             }
             "bash" => {
                 let a: Command = parse(call)?;
+                watched = self.shell_guard(id, context, a.repo.as_deref(), call, sink).await?;
                 let (dir, _) = self.leased_dir(id, context, a.repo.as_deref(), call, cancel, sink).await?;
                 self.dispatching(call, Some(id), cancel, sink).await?;
                 self.client
@@ -1532,6 +1645,7 @@ impl ToolExecutor {
             }
             "build" | "test" => {
                 let a: BuildCommand = parse(call)?;
+                watched = self.shell_guard(id, context, a.repo.as_deref(), call, sink).await?;
                 let (dir, _) = self.leased_dir(id, context, a.repo.as_deref(), call, cancel, sink).await?;
                 self.dispatching(call, Some(id), cancel, sink).await?;
                 let mut request = json!({"cmd":a.cmd,"repo":dir,"wait_secs":0});
@@ -1545,13 +1659,13 @@ impl ToolExecutor {
                 let job: Uuid = serde_json::from_value(run["id"].clone()).map_err(|_| {
                     IndeterminateError("detached command launched but id was invalid".into())
                 })?;
-                sink.checkpoint(json!({"tool_call_id":call.id,"workspace_id":id,"job_id":job,"kind":call.name,"deadline_at":run["deadline_at"],"phase":"polling"})).await.map_err(|e| IndeterminateError(format!("job {job} launched but checkpoint failed: {e}")))?;
+                sink.checkpoint(json!({"tool_call_id":call.id,"workspace_id":id,"job_id":job,"kind":call.name,"deadline_at":run["deadline_at"],"phase":"polling","foreign":watched})).await.map_err(|e| IndeterminateError(format!("job {job} launched but checkpoint failed: {e}")))?;
                 sink.emit(
                     "remote_job",
                     json!({"workspace_id":id,"job_id":job,"kind":call.name}),
                 )
                 .await?;
-                return self.poll(call, id, job, cancel, sink).await;
+                return self.poll(call, id, job, &watched, cancel, sink).await;
             }
             "git" => {
                 let a: Git = parse(call)?;
@@ -1574,10 +1688,11 @@ impl ToolExecutor {
                     let (dir, _) = self.target_dir(id, context, a.repo.as_deref()).await?;
                     let cmd = safe_git_read(&a.op, a.limit, a.rev.as_deref());
                     self.client
-                        .request(
+                        .request_with_effect(
                             "POST",
                             &format!("{base}/exec"),
                             Some(&json!({"cmd":cmd,"repo":dir})),
+                            false,
                         )
                         .await?
                 } else {
@@ -1633,7 +1748,7 @@ impl ToolExecutor {
                 let (dir, _) = self.target_dir(id, context, Some(&a.repo)).await?;
                 let checked = self
                     .client
-                    .request("POST", &format!("{base}/exec"), Some(&json!({"cmd":push_state(&branch),"repo":dir})))
+                    .request_with_effect("POST", &format!("{base}/exec"), Some(&json!({"cmd":push_state(&branch),"repo":dir})), false)
                     .await?;
                 let state = checked["output"]
                     .as_str()
@@ -1710,6 +1825,7 @@ impl ToolExecutor {
             }
             "serve" => {
                 let a: Serve = parse(call)?;
+                watched = self.shell_guard(id, context, a.repo.as_deref(), call, sink).await?;
                 let (dir, _) = self.leased_dir(id, context, a.repo.as_deref(), call, cancel, sink).await?;
                 self.dispatching(call, Some(id), cancel, sink).await?;
                 self.client.request("POST", &format!("{base}/serve"), Some(&json!({"cmd":a.cmd,"port":a.port,"ready_timeout_secs":a.ready_timeout_secs,"repo":dir}))).await?
@@ -1802,15 +1918,16 @@ impl ToolExecutor {
             || value["ok"] == false
             || value["ready"] == false
             || value["status"] == "failed";
-        self.finish(
+        self.finish_shell(
             call,
-            Some(id),
+            id,
             ToolResult {
                 content: bounded_value(value),
                 is_error,
                 remote_job_id: None,
                 disposition: None,
             },
+            &watched,
             sink,
         )
         .await
@@ -1881,11 +1998,190 @@ impl ToolExecutor {
         })?;
         Ok(result)
     }
+    /// A file tool's helper arguments: the call's arguments without the `repo` selector.
+    fn file_arguments(call: &ToolCall) -> Value {
+        let mut arguments = call.arguments.clone();
+        if let Some(object) = arguments.as_object_mut() {
+            object.remove("repo");
+        }
+        arguments
+    }
+    /// Run one file-tool helper command in `dir` and map its framed result. A malformed
+    /// response is indeterminate: a mutation may have run.
+    async fn file_helper(&self, id: Uuid, dir: &str, cmd: &str, mutating: bool) -> Result<ToolResult> {
+        let response = self
+            .client
+            .request_with_effect(
+                "POST",
+                &format!("/api/v1/workspaces/{id}/exec"),
+                Some(&json!({"cmd":cmd,"repo":dir})),
+                mutating,
+            )
+            .await?;
+        let output = response["output"].as_str().ok_or_else(|| {
+            IndeterminateError("Buildr exec response omitted output".into())
+        })?;
+        if response["exit_code"].as_i64().is_none() {
+            return Err(IndeterminateError(
+                "Buildr exec response omitted exit_code".into(),
+            )
+            .into());
+        }
+        let result = match parse_helper_output(output) {
+            Ok(value) => value,
+            Err(_) if response["exit_code"] != 0 => return Ok(ToolResult::error(format!("remote Python helper failed; system /usr/bin/python3 is required: {}", output.chars().take(1000).collect::<String>()))),
+            Err(_) => return Err(IndeterminateError("workspace helper output was invalid after execution".into()).into()),
+        };
+        let success = result["ok"] == true && response["exit_code"] == 0;
+        Ok(ToolResult {
+            content: if success {
+                result["data"].clone()
+            } else {
+                result
+            },
+            is_error: !success,
+            remote_job_id: None,
+            disposition: None,
+        })
+    }
+    /// Reconcile a `write`/`edit` whose dispatch outcome Buildr did not confirm (e.g. a
+    /// 502 after the exec was sent) by reading the file back, never by pausing the run.
+    /// The helper's compare-and-swap (`expected_sha256`) and file lock make the read-back
+    /// decisive: the file holds the mutation's result (success, nothing repeated), still
+    /// holds the original it expected (dispatched once more, then read back again), or
+    /// neither (an error result telling the model to re-read the file). `state` is the
+    /// durable `reconciling` checkpoint: an interruption resumes verification, never a
+    /// blind replay; `may_retry` makes the single retry durable, and the retry's
+    /// checkpoint re-checks dispatch authority like any effect. Only the session holding
+    /// the checkout's working-tree lease gets here with `may_retry`, so no other writer races it.
+    async fn reconcile_file(
+        &self,
+        call: &ToolCall,
+        id: Uuid,
+        dir: &str,
+        mut state: Value,
+        cancel: &CancellationToken,
+        sink: &dyn RemoteEvents,
+    ) -> Result<ToolResult> {
+        let unconfirmed = Self::unconfirmed(call, &state);
+        // The read-back is no effect, even when resuming after the retry's checkpoint.
+        if let Some(object) = state.as_object_mut() {
+            object.remove("effect");
+        }
+        sink.checkpoint(state.clone()).await.map_err(|e| {
+            IndeterminateError(format!("{unconfirmed}, and its reconciliation checkpoint failed: {e}"))
+        })?;
+        let name = call.name.as_str();
+        let mut retried = false;
+        loop {
+            let observed = match self.mutation_state(id, dir, call).await {
+                Ok(observed) => observed,
+                Err(error) => {
+                    let message = format!("{unconfirmed}, and reading the file back failed ({error}). Its state is unknown: read the file again before any further change.");
+                    return self.finish(call, Some(id), Self::unconfirmed_error(message, None), sink).await;
+                }
+            };
+            let sha = observed["sha256"].as_str().unwrap_or("missing");
+            let message = match observed["state"].as_str() {
+                Some("applied") => {
+                    let mut content = observed.clone();
+                    content["message"] = json!(if retried {
+                        format!("{unconfirmed}; the file still held the original it expected, so the {name} was dispatched once more, and reading the file back shows it applied.")
+                    } else {
+                        format!("{unconfirmed}; reading the file back shows it applied, so it was not repeated.")
+                    });
+                    return self.finish(call, Some(id), ToolResult::success(content), sink).await;
+                }
+                Some("unapplied") if state["may_retry"] == true => {
+                    if cancel.is_cancelled() {
+                        format!("{unconfirmed}; the file still holds the original it expected (sha256 {sha}), and the run was cancelled before a retry: the {name} is not applied.")
+                    } else {
+                        state["may_retry"] = json!(false);
+                        state["effect"] = json!(true);
+                        match sink.checkpoint(state.clone()).await {
+                            Err(error) => format!("{unconfirmed}; the file still holds the original it expected (sha256 {sha}), but the retry was not dispatched ({error}): the {name} is not applied."),
+                            Ok(()) => {
+                                retried = true;
+                                let cmd = helper_command(dir, name, &Self::file_arguments(call))?;
+                                if let Ok(mut result) = self.file_helper(id, dir, &cmd, true).await
+                                    && !result.is_error
+                                {
+                                    result.content["message"] = json!(format!("{unconfirmed}; the file still held the original it expected, so the {name} was dispatched once more and applied."));
+                                    return self.finish(call, Some(id), result, sink).await;
+                                }
+                                // Refused or unconfirmed again: the file decides.
+                                continue;
+                            }
+                        }
+                    }
+                }
+                Some("unapplied") => format!(
+                    "{unconfirmed}; {}the file still holds the original it expected (sha256 {sha}): the {name} is not applied. Read the file before trying again.",
+                    if retried { "it was dispatched once more, but " } else { "" }
+                ),
+                _ => format!("{unconfirmed}, and the file now holds neither its result nor the original it expected (sha256 {sha}). Its state is unknown: read the file again before any further change."),
+            };
+            return self.finish(call, Some(id), Self::unconfirmed_error(message, Some(&observed)), sink).await;
+        }
+    }
+    /// Read-only `mutation_state` of the file a `write`/`edit` targets: `state` is
+    /// `applied`, `unapplied` (the original it expected) or `unknown`, with the file's
+    /// `sha256` and `bytes`.
+    async fn mutation_state(&self, id: Uuid, dir: &str, call: &ToolCall) -> Result<Value> {
+        let mut arguments = Self::file_arguments(call);
+        arguments["mutation"] = json!(call.name);
+        let cmd = helper_command(dir, "mutation_state", &arguments)?;
+        let response = self
+            .client
+            .request_with_effect(
+                "POST",
+                &format!("/api/v1/workspaces/{id}/exec"),
+                Some(&json!({"cmd":cmd,"repo":dir})),
+                false,
+            )
+            .await?;
+        let output = response["output"]
+            .as_str()
+            .context("Buildr exec response omitted output")?;
+        let result = parse_helper_output(output).context("invalid workspace helper output")?;
+        if response["exit_code"] != 0 || result["ok"] != true {
+            bail!("{}", result["error"].as_str().unwrap_or("workspace helper failed"));
+        }
+        let data = result["data"].clone();
+        if data["path"] != call.arguments["path"]
+            || !matches!(data["state"].as_str(), Some("applied" | "unapplied" | "unknown"))
+        {
+            bail!("workspace helper returned an invalid file state");
+        }
+        Ok(data)
+    }
+    /// How an unconfirmed `write`/`edit` began, for its reconciled result.
+    fn unconfirmed(call: &ToolCall, state: &Value) -> String {
+        format!(
+            "Buildr did not confirm this {} ({})",
+            call.name,
+            state["cause"].as_str().unwrap_or("outcome unknown")
+        )
+    }
+    /// The error result of a reconciliation that proved no success, with the observed
+    /// file `path`, `sha256` and `state` (`unknown` when it could not be read back).
+    fn unconfirmed_error(message: String, observed: Option<&Value>) -> ToolResult {
+        let mut result = ToolResult::error(message);
+        result.content["state"] = observed.map_or(json!("unknown"), |o| o["state"].clone());
+        if let Some(observed) = observed {
+            result.content["path"] = observed["path"].clone();
+            result.content["sha256"] = observed["sha256"].clone();
+        }
+        result
+    }
+    /// Observe a detached build/test job until it ends. Whenever it may have run, the
+    /// idle holders' checkouts in `watched` are compared before finishing.
     async fn poll(
         &self,
         call: &ToolCall,
         id: Uuid,
         job: Uuid,
+        watched: &[Watched],
         cancel: &CancellationToken,
         sink: &dyn RemoteEvents,
     ) -> Result<ToolResult> {
@@ -1913,7 +2209,7 @@ impl ToolExecutor {
                     remote_job_id: Some(job.to_string()),
                     disposition: Some("remote_job_still_running".into()),
                 };
-                return self.finish(call, Some(id), result, sink).await;
+                return self.finish_shell(call, id, result, watched, sink).await;
             }
             match status {
                 "succeeded" | "failed" | "cancelled" => {
@@ -1933,7 +2229,7 @@ impl ToolExecutor {
                             remote_job_id: Some(job.to_string()),
                             disposition: Some("remote_job_still_running".into()),
                         };
-                        return self.finish(call, Some(id), result, sink).await;
+                        return self.finish_shell(call, id, result, watched, sink).await;
                     }
                     let result = ToolResult {
                         is_error: status != "succeeded" || run["exit_code"].as_i64() != Some(0),
@@ -1941,7 +2237,7 @@ impl ToolExecutor {
                         remote_job_id: Some(job.to_string()),
                         disposition: Some("remote_finished".into()),
                     };
-                    return self.finish(call, Some(id), result, sink).await;
+                    return self.finish_shell(call, id, result, watched, sink).await;
                 }
                 "queued" | "running" => {
                     let remote_deadline = run["deadline_at"]

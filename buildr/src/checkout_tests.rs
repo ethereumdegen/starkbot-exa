@@ -13,11 +13,18 @@ struct Sink {
     attached: Mutex<Vec<Uuid>>,
     retired: Mutex<Vec<Uuid>>,
     published: Mutex<Vec<(Uuid, String, Value)>>,
+    events: Mutex<Vec<(String, Value)>>,
+    /// Whether other sessions holding leases are idle (the trait default: active).
+    idle: bool,
 }
 #[async_trait]
 impl RemoteEvents for Sink {
-    async fn emit(&self, _: &str, _: Value) -> Result<()> {
+    async fn emit(&self, kind: &str, data: Value) -> Result<()> {
+        self.events.lock().unwrap().push((kind.to_owned(), data));
         Ok(())
+    }
+    async fn lease_holder_idle(&self, _: Uuid) -> Result<bool> {
+        Ok(self.idle)
     }
     async fn bind_workspace(&self, _: Uuid) -> Result<()> {
         Ok(())
@@ -513,6 +520,45 @@ async fn shell_waits_for_other_sessions_leases_on_every_checkout_including_app()
     let refused = run(&executor, &tool("bash", json!({"cmd":"ls","repo":"app"})), &context, &sink).await.unwrap_err().to_string();
     assert!(refused.contains(&OTHER.to_string()), "{refused}");
     assert_eq!(sink.leases.lock().unwrap().len(), 2, "no lease was taken while another session held one");
+}
+
+#[tokio::test]
+async fn shell_proceeds_past_an_idle_holders_dirty_checkout_and_flags_changes_to_it_even_after_resuming() {
+    let fake = FakeBuildr::start().await;
+    fake.seed_checkout("ethereumdegen/reclipr", "reclipr");
+    std::fs::write(fake.dir("reclipr").join("wip.txt"), "idle work\n").unwrap();
+    let executor = executor(&fake);
+    let sink = Sink { idle: true, ..Sink::default() };
+    let reclipr = leased(checkout("ethereumdegen/reclipr", "reclipr", None), OTHER);
+    let context = as_session(SESSION, vec![reclipr.clone()], fake.workspace);
+    let flagged = || sink.events.lock().unwrap().iter().filter(|(kind, _)| kind == "foreign_checkout_modified").map(|(_, data)| data.clone()).collect::<Vec<_>>();
+    // Unchanged: no warning, no event, no lease or approval taken there.
+    let ran = run(&executor, &tool("test", json!({"cmd":"ls","repo":"app"})), &context, &sink).await.unwrap();
+    assert!(!ran.is_error && ran.content.get("warning").is_none(), "{:?}", ran.content);
+    assert!(flagged().is_empty());
+    assert!(sink.leases.lock().unwrap().iter().all(|(_, c)| c.dir == "app"));
+    let before = executor.checkout_changes(fake.workspace, &reclipr).await.unwrap()["fingerprint"].clone();
+    // A build launched before a restart: its polling checkpoint carries the fingerprint
+    // taken before launch, so the resumed observation still detects the change it made.
+    let build = tool("build", json!({"cmd":"echo more >> ../reclipr/wip.txt","repo":"app"}));
+    let job = Uuid::new_v4();
+    fake.state.lock().unwrap().runs.push(json!({"id":job,"workspace_id":fake.workspace,"status":"succeeded","exit_code":0,"output":"",
+        "disposition":"process_exited","tracking_state":"complete"}));
+    std::fs::write(fake.dir("reclipr").join("wip.txt"), "idle work\nmore\n").unwrap();
+    *sink.saved.lock().unwrap() = Some(json!({"tool_call_id":build.id,"workspace_id":fake.workspace,"job_id":job,"kind":"build","phase":"polling",
+        "foreign":[{"repo":"ethereumdegen/reclipr","dir":"reclipr","holder":OTHER,"before":before}]}));
+    let resumed = run(&executor, &build, &context, &sink).await.unwrap();
+    assert!(!resumed.is_error && resumed.content["warning"].as_str().unwrap().contains(&OTHER.to_string()), "{:?}", resumed.content);
+    let events = flagged();
+    assert_eq!(events.len(), 1);
+    assert_eq!((&events[0]["repo"], &events[0]["dir"], &events[0]["holder"], &events[0]["before"]), (&json!("ethereumdegen/reclipr"), &json!("reclipr"), &json!(OTHER), &before));
+    assert!(events[0]["after"].is_string() && events[0]["after"] != before);
+    assert!(fake.requests_to("POST", "/build").is_empty(), "resuming never relaunches");
+    // A checkpoint from before this change (no watched checkouts) still resumes.
+    let old = tool("build", json!({"cmd":"true","repo":"app"}));
+    *sink.saved.lock().unwrap() = Some(json!({"tool_call_id":old.id,"workspace_id":fake.workspace,"job_id":job,"kind":"build","phase":"polling"}));
+    let resumed = run(&executor, &old, &context, &sink).await.unwrap();
+    assert!(!resumed.is_error && resumed.content.get("warning").is_none(), "{:?}", resumed.content);
 }
 
 #[tokio::test]

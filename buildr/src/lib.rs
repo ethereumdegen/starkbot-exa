@@ -15,12 +15,15 @@
 //! The durable sink must fence checkpoint writes against the current run lease.
 //! Checkpoints carry `tool_call_id`, `workspace_id`, and `phase`: `dispatching`
 //! must never replay, `polling` resumes a known `job_id`, `created` resumes binding,
+//! `reconciling` resumes reading back a `write`/`edit` whose outcome Buildr did not
+//! confirm (re-dispatching it at most once, under its compare-and-swap),
 //! and `completed` returns a persisted `ToolResult`, not proof the remote process
 //! ended. A `remote_job_still_running` result blocks further tools until external
 //! reconciliation; `remote_finished` proves an observed exit and `remote_not_started`
 //! proves the command never launched. Every mutating dispatch is
-//! preceded by a checkpoint. HTTP requests have no redirects/retries/proxies,
-//! a 150-second deadline, and a 1 MiB response cap. No external URL fetch tool is
+//! preceded by a checkpoint. HTTP requests have no redirects/proxies, a 150-second
+//! deadline, and a 1 MiB response cap; only effect-free requests answered 502/503/504
+//! are retried (twice, after 0.5 s and 1.5 s), never a mutation. No external URL fetch tool is
 //! exposed; approved remote shell may use its own network authority explicitly.
 mod tools;
 pub use tools::{RemoteEvents, ToolExecutor, approval_target, repo_scoped, resolve_checkout, targeted_checkout, valid_repo};
@@ -34,6 +37,9 @@ use std::time::Duration;
 use uuid::Uuid;
 
 const MAX_RESPONSE: usize = 1024 * 1024;
+/// Delays before retrying an effect-free request that Buildr answered 502/503/504 (a
+/// transient gateway or workspace exec failure). Mutations are never retried here.
+const READ_RETRY_DELAYS: [Duration; 2] = [Duration::from_millis(500), Duration::from_millis(1500)];
 
 #[derive(Debug, thiserror::Error)]
 #[error("remote outcome is indeterminate: {0}; do not replay this mutation without reconciliation")]
@@ -124,8 +130,10 @@ impl BuildrClient {
         let mutation = !matches!(method, "GET" | "HEAD");
         self.request_with_effect(method, path, body, mutation).await
     }
-    /// Some application GETs can mutate even though the control-plane transport
-    /// method is GET. Their uncertain outcomes must not be treated as safe reads.
+    /// The caller declares whether the request can have an effect: some application
+    /// GETs mutate, while a POST exec of a read-only helper operation does not. Failures
+    /// of effect-free requests are definite (and 502/503/504 are retried); uncertain
+    /// outcomes of effects are [`IndeterminateError`]s.
     pub(crate) async fn request_with_effect(
         &self,
         method: &str,
@@ -151,7 +159,6 @@ impl BuildrClient {
         mutation: bool, key: Option<Uuid>, upstream_refusal: bool,
     ) -> Result<Value> {
         let method = Method::from_bytes(method.as_bytes())?;
-        let mutation = mutation || (method != Method::GET && method != Method::HEAD);
         // Paths come only from typed adapter code; reject URL parser escapes here
         // as defense in depth. There is deliberately no model-facing proxy tool.
         if !path.starts_with("/api/v1/")
@@ -171,6 +178,28 @@ impl BuildrClient {
         if url.origin() != self.base.origin() {
             bail!("Buildr request crossed origin");
         }
+        let mut delays = READ_RETRY_DELAYS.iter();
+        loop {
+            let result = self
+                .send(method.clone(), url.clone(), body, mutation, key, upstream_refusal)
+                .await;
+            match (result, delays.next()) {
+                (Err(error), Some(delay))
+                    if !mutation
+                        && error
+                            .downcast_ref::<RemoteError>()
+                            .is_some_and(|e| matches!(e.status, 502..=504)) =>
+                {
+                    tokio::time::sleep(*delay).await;
+                }
+                (result, _) => return result,
+            }
+        }
+    }
+    async fn send(
+        &self, method: Method, url: Url, body: Option<&Value>,
+        mutation: bool, key: Option<Uuid>, upstream_refusal: bool,
+    ) -> Result<Value> {
         let mut request = self.http.request(method, url).bearer_auth(&self.token);
         if let Some(key) = key {
             request = request.header("Idempotency-Key", key.to_string());

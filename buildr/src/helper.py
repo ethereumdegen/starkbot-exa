@@ -453,6 +453,65 @@ def skill_read(root, a):
         limit = limit * 3 // 4
     return {'dir': directory, 'path': path, 'size': len(data), 'content': content[:limit], 'truncated': limit < len(content)}
 
+def edit_lock(expected, path):
+    # Stable across atomic renames and shared by helper invocations.
+    tag = hashlib.sha256((expected + '/' + path).encode()).hexdigest()
+    lock = os.open('/tmp/starkbot-edit-' + tag, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        lock_info = os.fstat(lock)
+        if not stat.S_ISREG(lock_info.st_mode) or lock_info.st_uid != os.geteuid() or lock_info.st_nlink != 1:
+            refuse('unsafe_lock', 'edit lock is not a regular private lock file')
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return lock
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    refuse('edit_locked', 'another edit holds this file lock; try again later')
+                time.sleep(0.05)
+    except BaseException:
+        os.close(lock)
+        raise
+
+def edit_applied(content, old, new, expected):
+    # Exact when feasible: putting `old` back at one occurrence of `new` reproduces the
+    # original the edit expected. A deletion, or a `new` occurring too often to try, counts
+    # as applied when `new` is present and `old` is gone.
+    if new and content.count(new) <= 32:
+        start = content.find(new)
+        while start != -1:
+            original = content[:start] + old + content[start + len(new):]
+            if hashlib.sha256(original.encode('utf-8')).hexdigest() == expected:
+                return True
+            start = content.find(new, start + 1)
+        return False
+    return new in content and old not in content
+
+def mutation_state(root, expected, a):
+    # Read-only check of a write/edit whose outcome Buildr did not confirm: the file holds
+    # its result ('applied'), still holds the original it expected ('unapplied'), or neither.
+    path = a['path']
+    components(path)
+    # Waits for an in-flight helper write of this file to finish.
+    lock = edit_lock(expected, path)
+    try:
+        data, _ = read_at(root, path)
+    except FileNotFoundError:
+        data = None
+    finally:
+        os.close(lock)
+    actual = 'missing' if data is None else hashlib.sha256(data).hexdigest()
+    wanted = a.get('expected_sha256', 'missing')
+    if data is None:
+        applied = False
+    elif a['mutation'] == 'write':
+        applied = data == a['content'].encode('utf-8')
+    else:
+        applied = actual != wanted and edit_applied(text(data), a['old'], a['new'], wanted)
+    state = 'applied' if applied else 'unapplied' if actual == wanted else 'unknown'
+    return {'path': path, 'sha256': actual, 'bytes': None if data is None else len(data), 'state': state}
+
 def run(q):
     expected = q['root']
     if os.getcwd() != expected or not expected.startswith('/workspace/') or len(expected.split('/')) != 3:
@@ -488,6 +547,8 @@ def run(q):
             return skills_index(root)
         if op == 'skill_read':
             return skill_read(root, a)
+        if op == 'mutation_state':
+            return mutation_state(root, expected, a)
         if op == 'read':
             path = a['path']
             components(path)
@@ -508,24 +569,10 @@ def run(q):
         if op in ('write', 'edit'):
             path = a['path']
             components(path)
-            # Lock is stable across atomic renames and shared by helper invocations.
-            tag = hashlib.sha256((expected + '/' + path).encode()).hexdigest()
-            lock = os.open('/tmp/starkbot-edit-' + tag, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+            lock = edit_lock(expected, path)
             temp = None
             pfd = None
             try:
-                lock_info = os.fstat(lock)
-                if not stat.S_ISREG(lock_info.st_mode) or lock_info.st_uid != os.geteuid() or lock_info.st_nlink != 1:
-                    refuse('unsafe_lock', 'edit lock is not a regular private lock file')
-                deadline = time.monotonic() + 5
-                while True:
-                    try:
-                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                        break
-                    except BlockingIOError:
-                        if time.monotonic() >= deadline:
-                            refuse('edit_locked', 'another edit holds this file lock; try again later')
-                        time.sleep(0.05)
                 pfd, name = parent(root, path)
                 try:
                     fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=pfd)

@@ -33,6 +33,8 @@ mod bot_workspace_tests;
 mod eval_run_tests;
 #[path = "migration_tests.rs"]
 mod migration_tests;
+#[path = "reconcile_tests.rs"]
+mod reconcile_tests;
 use crate::store::{self, Fence};
 use axum::{
     Router,

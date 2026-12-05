@@ -173,8 +173,11 @@ async fn a_lease_held_by_an_active_session_is_refused_without_an_adoption_reques
         let refused=result(act(&runtime,&call(&format!("w{index}"),"write",json!({"repo":"reclipr","path":"NOTES.md","content":"x\n"}))).await);
         assert!(refused.is_error);
         assert!(refused.content["error"].as_str().unwrap().contains(&holder.to_string()),"{:?}",refused.content);
-        let shell=result(act(&runtime,&call(&format!("b{index}"),"bash",json!({"repo":"app","cmd":"ls"}))).await);
-        assert!(shell.is_error&&shell.content["error"].as_str().unwrap().contains(&holder.to_string()),"{status}: {:?}",shell.content);
+        for (name,cmd) in [("bash","ls"),("test","true")] {
+            let shell=result(act(&runtime,&call(&format!("{name}{index}"),name,json!({"repo":"app","cmd":cmd}))).await);
+            let message=shell.content["error"].as_str().unwrap();
+            assert!(shell.is_error&&message.contains(&holder.to_string())&&message.contains("active session"),"{status} {name}: {message}");
+        }
     }
     let approvals:i64=sqlx::query_scalar("SELECT count(*) FROM approvals WHERE run_id=$1").bind(run).fetch_one(&f.pool).await.unwrap();
     assert_eq!(approvals,0);
@@ -224,10 +227,10 @@ async fn an_idle_holders_dirty_checkout_is_taken_over_only_with_approval() {
     let(runtime,run)=runtime(&f,session).await;
     orphaned_checkout(&runtime,&fake).await;
     idle_holder(&f,&fake,holder,"reclipr").await;
-    // Shell elsewhere explains how to proceed instead of blocking silently.
+    // Its uncommitted changes do not block shell elsewhere (nothing is taken over).
     let shell=result(act(&runtime,&call("b1","bash",json!({"repo":"app","cmd":"ls"}))).await);
-    let message=shell.content["error"].as_str().unwrap();
-    assert!(shell.is_error&&message.contains("idle session")&&message.contains("take them over"),"{message}");
+    assert!(!shell.is_error&&shell.content.get("warning").is_none(),"{:?}",shell.content);
+    assert_eq!(lease(&f,&fake).await,Some(holder));
     assert!(matches!(act(&runtime,&write_notes()).await,ToolAction::AwaitingInput(reason) if reason.contains("take over")&&reason.contains(&holder.to_string())));
     let request=requested(&f,run).await;
     assert_eq!(request["previous"],json!(holder));
@@ -239,6 +242,53 @@ async fn an_idle_holders_dirty_checkout_is_taken_over_only_with_approval() {
     assert_eq!(lease(&f,&fake).await,Some(session));
     let event:serde_json::Value=sqlx::query_scalar("SELECT data FROM events WHERE run_id=$1 AND kind='checkout_adopted'").bind(run).fetch_one(&f.pool).await.unwrap();
     assert_eq!(event["previous"],json!(holder));
+    drop(fake);f.cleanup().await;
+}
+
+/// A `test` call in this session's own checkout reaches every directory of the shared
+/// workspace: an idle holder's uncommitted changes elsewhere must not block it, and a
+/// change to them by the call is flagged in its journaled result and as an event.
+#[tokio::test]
+#[ignore="requires isolated PostgreSQL TEST_DATABASE_URL with CREATEDB/CREATEROLE"]
+async fn an_idle_holders_dirty_checkout_does_not_block_shell_elsewhere_and_changes_to_it_are_flagged() {
+    let mut f=Fixture::new().await;let fake=FakeBuildr::start().await;
+    let holder=f.session().await;
+    let session=granted_session(&mut f,&fake).await;
+    let(runtime,run)=runtime(&f,session).await;
+    orphaned_checkout(&runtime,&fake).await;
+    idle_holder(&f,&fake,holder,"reclipr").await;
+    let modified=|f:&Fixture| {
+        let pool=f.pool.clone();
+        async move { sqlx::query_scalar::<_,Value>("SELECT data FROM events WHERE run_id=$1 AND kind='foreign_checkout_modified' ORDER BY id").bind(run).fetch_all(&pool).await.unwrap() }
+    };
+    // Unchanged: the test runs with no warning and no event; nothing is taken over.
+    let tested=result(act(&runtime,&call("t1","test",json!({"repo":"app","cmd":"echo ok > result.txt"}))).await);
+    assert!(!tested.is_error&&tested.content.get("warning").is_none(),"{:?}",tested.content);
+    assert_eq!(std::fs::read_to_string(fake.dir("app").join("result.txt")).unwrap(),"ok\n","the test ran in app");
+    assert!(modified(&f).await.is_empty());
+    assert_eq!(lease(&f,&fake).await,Some(holder));
+    let approvals:i64=sqlx::query_scalar("SELECT count(*) FROM approvals WHERE run_id=$1").bind(run).fetch_one(&f.pool).await.unwrap();
+    assert_eq!(approvals,0);
+    // A failing test that changes the idle holder's tree: still its own result, plus a warning and the event.
+    let tested=result(act(&runtime,&call("t2","test",json!({"repo":"app","cmd":"echo touched >> ../reclipr/stale.txt; exit 3"}))).await);
+    assert!(tested.is_error&&tested.content["exit_code"]==3,"{:?}",tested.content);
+    let warning=tested.content["warning"].as_str().unwrap();
+    assert!(warning.contains("WARNING")&&warning.contains("ethereumdegen/reclipr")&&warning.contains(&holder.to_string())&&warning.contains("never modify other checkouts from shell"),"{warning}");
+    let events=modified(&f).await;
+    assert_eq!(events.len(),1,"{events:?}");
+    let event=&events[0];
+    assert_eq!((&event["repo"],&event["dir"],&event["holder"],&event["tool_call_id"]),(&json!("ethereumdegen/reclipr"),&json!("reclipr"),&json!(holder),&json!("t2")));
+    let (before,after)=(event["before"].as_str().unwrap(),event["after"].as_str().unwrap());
+    assert!(before.len()==64&&after.len()==64&&before!=after,"{event}");
+    // The journal keeps the warning with the completed result.
+    let (checkpoint,journaled):(Value,Value)=sqlx::query_as("SELECT checkpoint,result FROM tool_invocations WHERE run_id=$1 AND call_id='t2'").bind(run).fetch_one(&f.pool).await.unwrap();
+    assert_eq!((&checkpoint["result"]["content"]["warning"],&journaled["content"]["warning"]),(&json!(warning),&json!(warning)),"{journaled}");
+    // bash is watched the same way; the next call compares against the tree as it is now.
+    let ran=result(act(&runtime,&call("b1","bash",json!({"repo":"app","cmd":"rm ../reclipr/stale.txt"}))).await);
+    assert!(!ran.is_error&&ran.content["warning"].as_str().unwrap().contains("ethereumdegen/reclipr"),"{:?}",ran.content);
+    let events=modified(&f).await;
+    assert_eq!((events.len(),&events[1]["before"]),(2,&json!(after)));
+    assert_eq!(lease(&f,&fake).await,Some(holder),"detection never takes the lease");
     drop(fake);f.cleanup().await;
 }
 
@@ -270,14 +320,21 @@ async fn an_idle_sessions_app_lease_keeps_its_rules() {
     let cloned=result(act(&runtime,&call("clone","repo_clone",json!({"repo":"ethereumdegen/reclipr"}))).await);
     assert!(!cloned.is_error,"{:?}",cloned.content);
     idle_holder(&f,&fake,holder,"app").await;
-    let shell=result(act(&runtime,&call("b1","bash",json!({"repo":"reclipr","cmd":"ls"}))).await);
-    assert!(shell.is_error&&shell.content["error"].as_str().unwrap().contains(&holder.to_string()),"{:?}",shell.content);
+    // app has no git history to fingerprint, so a change by shell could not be detected.
+    for (name,cmd) in [("bash","ls"),("test","true")] {
+        let shell=result(act(&runtime,&call(&format!("{name}1"),name,json!({"repo":"reclipr","cmd":cmd}))).await);
+        let message=shell.content["error"].as_str().unwrap();
+        assert!(shell.is_error&&message.contains(&holder.to_string())&&message.contains("idle session")&&message.contains("could not be detected"),"{name}: {message}");
+    }
     let write=result(act(&runtime,&call("w2","write",json!({"repo":"app","path":"x.txt","content":"x\n"}))).await);
     assert!(write.is_error&&write.content["error"].as_str().unwrap().contains("no git history"),"{:?}",write.content);
     let app:Option<Uuid>=sqlx::query_scalar("SELECT lease_session_id FROM workspace_checkouts WHERE workspace_id=$1 AND dir='app'").bind(fake.workspace).fetch_one(&f.pool).await.unwrap();
     assert_eq!(app,Some(holder));
     let approvals:i64=sqlx::query_scalar("SELECT count(*) FROM approvals WHERE run_id=$1").bind(run).fetch_one(&f.pool).await.unwrap();
     assert_eq!(approvals,0);
+    let listed=result(act(&runtime,&call("list","repo_list",json!({}))).await);
+    let message=listed.content["message"].as_str().unwrap();
+    assert!(message.contains("app checkout is held by an idle session")&&!message.contains("idle sessions (app)"),"{message}");
     drop(fake);f.cleanup().await;
 }
 
@@ -301,6 +358,7 @@ async fn checkout_listings_show_whether_another_sessions_lease_holder_is_idle_or
     assert_eq!(reclipr(&listed.content)["lease_session_id"],json!(holder),"existing fields are kept");
     let message=listed.content["message"].as_str().unwrap();
     assert!(message.contains("idle sessions (ethereumdegen/reclipr) do not block")&&!message.contains("active sessions"),"{message}");
+    assert!(message.contains("do not block shell")&&message.contains("never modify those checkouts from shell")&&!message.contains("app checkout is held"),"{message}");
     // While the holder's run is running it is active.
     sqlx::query("UPDATE runs SET status='running' WHERE id=$1").bind(holder_run).execute(&f.pool).await.unwrap();
     let listed=result(act(&own,&call("list2","repo_list",json!({}))).await);

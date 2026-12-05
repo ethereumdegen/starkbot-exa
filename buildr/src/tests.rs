@@ -2,6 +2,8 @@
 mod checkout_tests;
 #[path = "publication_tests.rs"]
 mod publication_tests;
+#[path = "reconcile_tests.rs"]
+mod reconcile_tests;
 use super::*;
 use async_trait::async_trait;
 use base64::{Engine, engine::general_purpose::STANDARD};

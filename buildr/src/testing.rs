@@ -49,6 +49,21 @@ pub struct SimState {
     /// Reviews posted by `POST /workspaces/{id}/pull-request/review`, as received
     /// plus their `id`.
     pub reviews: Vec<Value>,
+    /// Detached build/test runs (`POST /workspaces/{id}/build|test`). The simulator runs
+    /// each command to completion inside the launch request, so `GET .../runs/{id}`
+    /// always observes its process exit.
+    pub runs: Vec<Value>,
+    /// Transient failures of upcoming execs, each consumed by the first exec of its operation.
+    pub exec_faults: Vec<ExecFault>,
+}
+
+/// A transient Buildr failure of one exec (as when the workspace exec fails upstream):
+/// HTTP `status` for the next exec of helper operation `op` (`sh` for a plain command),
+/// returned after running it when `applied`, else without running it.
+pub struct ExecFault {
+    pub op: String,
+    pub status: u16,
+    pub applied: bool,
 }
 
 pub struct FakeBuildr {
@@ -83,6 +98,8 @@ impl FakeBuildr {
             pull_request_refusal: None,
             github_pulls: Vec::new(),
             reviews: Vec::new(),
+            runs: Vec::new(),
+            exec_faults: Vec::new(),
         }));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -122,6 +139,11 @@ impl FakeBuildr {
             .filter(|(m, p, _)| m == method && p.ends_with(suffix))
             .map(|(_, _, body)| body.clone())
             .collect()
+    }
+    /// The operation of every exec received, in order: the helper operation, or `sh`
+    /// for a plain command.
+    pub fn exec_ops(&self) -> Vec<String> {
+        self.requests_to("POST", "/exec").iter().map(|body| exec_op(body["cmd"].as_str().unwrap())).collect()
     }
     /// Create a checkout as if cloned outside this session (e.g. an unrecorded clone).
     pub fn seed_checkout(&self, repo: &str, dir: &str) {
@@ -207,6 +229,27 @@ async fn serve(mut socket: TcpStream, workspace: Uuid, state: Arc<Mutex<SimState
     let base = format!("/api/v1/workspaces/{workspace}");
     let response = match (method.as_str(), path.as_str()) {
         ("GET", "/api/v1/whoami") => Some(json!({"sub":state.lock().unwrap().owner})),
+        ("GET", "/api/v1/billing/plan") => Some(json!({
+            "execution":{"async_builds":true,"per_run_timeouts":true,"restart_tracking":true},
+            "entitlement":{"build_timeout_secs":600,"exec_timeout_secs":60},
+        })),
+        ("POST", p) if p == format!("{base}/build") || p == format!("{base}/test") => {
+            let mut run = exec(&root, body["repo"].as_str().unwrap(), body["cmd"].as_str().unwrap());
+            let succeeded = run["exit_code"] == 0;
+            run["id"] = json!(Uuid::new_v4());
+            run["workspace_id"] = json!(workspace);
+            run["kind"] = json!(&p[base.len() + 1..]);
+            run["status"] = json!(if succeeded { "succeeded" } else { "failed" });
+            run["disposition"] = json!("process_exited");
+            run["tracking_state"] = json!("complete");
+            run["deadline_at"] = json!((chrono::Utc::now() + chrono::Duration::minutes(10)).to_rfc3339());
+            state.lock().unwrap().runs.push(run.clone());
+            Some(run)
+        }
+        ("GET", p) if p.starts_with(&format!("{base}/runs/")) => {
+            let id = &p[format!("{base}/runs/").len()..];
+            state.lock().unwrap().runs.iter().find(|run| run["id"] == id).cloned()
+        }
         ("GET", "/api/v1/github/repos") => Some(state.lock().unwrap().github.clone()),
         ("GET", p) if p == base => {
             let s = state.lock().unwrap();
@@ -248,8 +291,23 @@ async fn serve(mut socket: TcpStream, workspace: Uuid, state: Arc<Mutex<SimState
             }
         }
         ("POST", p) if p == format!("{base}/exec") => {
-            let dir = body["repo"].as_str().unwrap();
-            Some(exec(&root, dir, body["cmd"].as_str().unwrap()))
+            let (dir, cmd) = (body["repo"].as_str().unwrap(), body["cmd"].as_str().unwrap());
+            let op = exec_op(cmd);
+            let fault = {
+                let mut s = state.lock().unwrap();
+                s.exec_faults.iter().position(|fault| fault.op == op).map(|index| s.exec_faults.remove(index))
+            };
+            if let Some(fault) = fault {
+                if fault.applied {
+                    exec(&root, dir, cmd);
+                }
+                let error = json!({"error":"workspace exec failed"}).to_string();
+                let _ = socket
+                    .write_all(format!("HTTP/1.1 {} Transient Failure\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{error}", fault.status, error.len()).as_bytes())
+                    .await;
+                return;
+            }
+            Some(exec(&root, dir, cmd))
         }
         ("POST", p) if p == format!("{base}/git") => {
             let dir = body["repo"].as_str().unwrap();
@@ -421,12 +479,25 @@ fn review_pull(state: &Mutex<SimState>, body: &Value) -> Result<Value, (&'static
     Ok(json!({"id":id,"url":format!("https://github.com/{repo}/pull/{number}#pullrequestreview-{id}")}))
 }
 
+/// The base64 query of a helper command; `None` for a plain shell command.
+fn helper_data(cmd: &str) -> Option<&str> {
+    cmd.starts_with("/usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/python3 -I -S -c ")
+        .then(|| cmd.rsplit_once(" '").unwrap().1.trim_end_matches('\''))
+}
+
+/// The helper operation an exec runs, or `sh` for a plain command.
+fn exec_op(cmd: &str) -> String {
+    helper_data(cmd).map_or_else(|| "sh".to_owned(), |data| {
+        let query: Value = serde_json::from_slice(&STANDARD.decode(data).unwrap()).unwrap();
+        query["op"].as_str().unwrap().to_owned()
+    })
+}
+
 /// Helper commands run the real helper with only its cwd identity mapped; any
 /// other command runs in `/bin/sh` inside the local checkout directory.
 fn exec(root: &Path, dir: &str, cmd: &str) -> Value {
     let local = root.join(dir);
-    let output = if cmd.starts_with("/usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/python3 -I -S -c ") {
-        let data = cmd.rsplit_once(" '").unwrap().1.trim_end_matches('\'');
+    let output = if let Some(data) = helper_data(cmd) {
         let query: Value = serde_json::from_slice(&STANDARD.decode(data).unwrap()).unwrap();
         assert_eq!(query["root"], format!("/workspace/{dir}"), "helper root must match the exec dir");
         let fake = format!("/workspace/{dir}");
