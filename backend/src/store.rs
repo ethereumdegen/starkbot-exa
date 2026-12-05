@@ -29,6 +29,7 @@ pub fn session(row: &PgRow) -> Result<Session, sqlx::Error> {
         created_at: row.try_get("created_at")?,
         mode: starkbot_core::SessionMode::parse(row.try_get("mode")?)
             .ok_or_else(|| sqlx::Error::Decode("invalid session mode".into()))?,
+        auto_approve: row.try_get("auto_approve")?,
     })
 }
 /// Live todo list from process memory: `(revision, phases)`; `(0, [])` when none.
@@ -402,6 +403,31 @@ pub fn intersect_policy(
         allow_publish: requested.allow_publish && allowed.allow_publish,
         allow_public_preview: requested.allow_public_preview && allowed.allow_public_preview,
     }
+}
+/// Auto mode's standing approver: the member who enabled it, while their membership,
+/// credential and control scope are still current. `None` when auto mode is off or revoked.
+pub async fn auto_approver(
+    tx: &mut Transaction<'_, Postgres>,
+    project_id: Uuid,
+    session_id: Uuid,
+) -> Result<Option<Uuid>> {
+    let row = sqlx::query("SELECT auto_approve,auto_approved_by,auto_approver_membership_id,auto_approver_membership_version,auto_approver_credential_id,auto_approver_credential_kind FROM sessions WHERE project_id=$1 AND id=$2")
+        .bind(project_id).bind(session_id).fetch_one(&mut **tx).await?;
+    if !row.try_get::<bool, _>("auto_approve")? {
+        return Ok(None);
+    }
+    let user: Option<Uuid> = row.try_get("auto_approved_by")?;
+    let authorized = actor_authorized(
+        tx,
+        project_id,
+        user,
+        row.try_get("auto_approver_membership_id")?,
+        row.try_get("auto_approver_membership_version")?,
+        row.try_get("auto_approver_credential_id")?,
+        row.try_get::<Option<String>, _>("auto_approver_credential_kind")?.as_deref(),
+    )
+    .await?;
+    Ok(user.filter(|_| authorized))
 }
 pub async fn session_update(
     tx: &mut Transaction<'_, Postgres>,

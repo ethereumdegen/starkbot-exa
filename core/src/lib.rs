@@ -111,6 +111,10 @@ pub struct Session {
     pub workspace_id: Option<Uuid>,
     pub policy: Policy,
     pub mode: SessionMode,
+    /// Auto mode: the requested `policy` runs without per-call approval (repository creation,
+    /// plan review and checkout adoption still ask) while the member who enabled it keeps authority.
+    #[serde(default)]
+    pub auto_approve: bool,
     pub created_at: DateTime<Utc>,
 }
 /// Plan mode restricts a session's runs to read-only exploration plus `propose_plan`.

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Auto mode: fewer approvals
+
+- Sessions get an **Auto** toggle in the header next to **Plan** (`PATCH …/sessions/{id} {auto_approve}`, `auto_approve` on `Session`). While on, the session's requested permissions run without exact-action approval, as a standing approval by the member who enabled it (recorded with their membership version and credential, re-checked at the tool gate and again before dispatch); turning it off, or that member losing control authority, brings approvals back. Unlike plan mode it can change during a run and applies from the next tool call; approval requests already pending are unaffected. `publish_repository`, plan review and checkout adoption always ask; unchecking a requested permission (e.g. publish for `git push`/`pull_request`/`pull_request_review`) keeps asking for it. Each auto-approved call emits `tool_auto_approved {tool_call_id, permission, approved_by}`.
+- Migration `0012` adds `sessions.auto_approve` and the approver columns, constrained to be set exactly when auto mode is on and to reference a membership of the same project.
+- Tests: real-Postgres coverage for auto-approved writes and their attribution, pending requests made before enabling, enabler credential revocation, turning it off, unrequested permissions and viewers being refused.
+
 ### Checkout listings say whether a lease holder is idle
 
 - `workspace_create` (attach), `repo_list` and `GET /sessions/{id}/checkouts` add `lease: {session_id, holder: "active"|"idle"}` for each checkout another session holds (idle: no queued, running or awaiting-input run and no unresolved remote effects). Existing fields are unchanged; free and own leases carry no `lease`. The attach and `repo_list` results add one line when relevant: idle holders never block (a clean tree is reclaimed on use; uncommitted changes are taken over by making the mutating call, which asks the user's approval, then reviewed and committed or discarded), only active holders do. In two live evals the agent had stopped, waiting for idle holders "to finish" or asking the user to release them.

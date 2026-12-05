@@ -112,6 +112,8 @@ export function AgentPage(){
  };
  const toggleMode=()=>{if(!valid||!canWrite||active||action.busy)return;void action.run(async()=>{await api(`${base}/sessions/${sessionId}`,'PATCH',{mode:planMode?'default':'plan'});await session.refresh();});};
  const toggleModeRef=useRef(toggleMode);toggleModeRef.current=toggleMode;
+ const autoMode=!!session.data?.auto_approve;
+ const toggleAuto=()=>{if(!valid||!canWrite||action.busy)return;void action.run(async()=>{await api(`${base}/sessions/${sessionId}`,'PATCH',{auto_approve:!autoMode});await session.refresh();});};
  useEffect(()=>{const keydown=(event:KeyboardEvent)=>{if(event.altKey&&event.shiftKey&&!event.ctrlKey&&!event.metaKey&&event.code==='KeyP'){event.preventDefault();toggleModeRef.current();}};window.addEventListener('keydown',keydown);return()=>window.removeEventListener('keydown',keydown);},[]);
  const resolve=async(approval:Approval,resolution:ApprovalResolution)=>{await api(`${base}/approvals/${approval.id}/resolve`,'POST',resolution);await refresh();};
  const saveTodo=async(phases:TodoPhase[],revision:number)=>{
@@ -157,6 +159,7 @@ export function AgentPage(){
      <div className="agent-header-actions">
       <button id="agent-evidence-toggle" type="button" className="agent-icon-toggle" aria-pressed={panelTab==='evidence'} aria-controls="agent-side-panel" aria-label="Remote evidence and run history" title="Remote evidence and run history" onClick={()=>setPanel(panelTab==='evidence'?null:'evidence')}><svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg></button>
       <button id="agent-plan-toggle" type="button" className="agent-plan-toggle" aria-pressed={planMode} aria-keyshortcuts="Alt+Shift+P" disabled={!canWrite||!!active||action.busy} title={!canWrite?'Only project members with write access can change plan mode.':active?'Plan mode can’t change while a run is active.':planMode?'Leave plan mode (Alt+Shift+P)':'Plan before changing anything: read-only exploration ending in a plan for your review (Alt+Shift+P)'} onClick={toggleMode}>Plan</button>
+      <button id="agent-auto-toggle" type="button" className="agent-plan-toggle" aria-pressed={autoMode} disabled={!canWrite||action.busy} title={!canWrite?'Only project members with write access can change auto mode.':autoMode?'Leave auto mode: ask again for actions project policy does not grant':'Auto mode: run the permissions this session requests (Settings) without asking, approved as you. Creating a GitHub repository, plan review and adopting another session’s changes still ask.'} onClick={toggleAuto}>Auto</button>
       <button id="agent-panel-toggle" type="button" className="agent-panel-toggle" aria-expanded={!!panelTab&&panelTab!=='evidence'} aria-controls="agent-side-panel" onClick={()=>setPanel(panelTab&&panelTab!=='evidence'?null:pendingPlan?'review':'todo')}>Todo &amp; plans</button>
       <Link className="agent-settings-trigger" aria-label="Session settings" to={`${rootPath}/${sessionId}/settings`}><span className="agent-model-summary">{model||'Loading model…'}</span><span>Settings</span></Link>
      </div>

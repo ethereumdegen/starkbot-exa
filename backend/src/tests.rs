@@ -23,6 +23,8 @@ mod publication_tests;
 mod checkout_tests;
 #[path = "adoption_tests.rs"]
 mod adoption_tests;
+#[path = "auto_mode_tests.rs"]
+mod auto_mode_tests;
 #[path = "pr_review_tests.rs"]
 mod pr_review_tests;
 #[path = "bot_workspace_tests.rs"]

@@ -50,6 +50,11 @@ pub(crate) fn denial_message(tool: &str, denied: bool, note: Option<&str>) -> St
         (false, false, _) => "Exact-action approval expired; action was not executed. Do not repeat this action without new owner input.".into(),
     }
 }
+/// Whether auto mode may stand in for an exact-action approval: the session requested the
+/// permission, and it is not `publish_repository` (plan review and checkout adoption are never allowed).
+fn auto_covers(requested: &starkbot_core::Policy, permission: &Permission) -> bool {
+    requested.allows(permission) && *permission != Permission::RepositoryPublish
+}
 /// Synthetic tool name of an orphaned-checkout adoption approval (`<call-id>:adopt`).
 pub(crate) const ADOPTION_TOOL: &str = "adopt_checkout";
 /// Orphaned-checkout gate outcome for one lease-taking call.
@@ -760,17 +765,26 @@ impl Runtime for RunRuntime {
                     tx.commit().await?;
                     return self.complete(call, ToolResult::error("Plan mode is off; propose_plan is only available in plan mode. Continue with the approved plan.")).await;
                 }
-                let id = Uuid::new_v4();
-                // Plan reviews take longer than exact-action approvals.
-                let expiry = if permission == Permission::PlanApproval { "7 days" } else { "30 minutes" };
-                sqlx::query("INSERT INTO approvals(id,run_id,call_id,tool_call,digest,binding,status,expires_at) VALUES($1,$2,$3,$4,$5,$6,'pending',clock_timestamp()+$7::interval)").bind(id).bind(self.fence.run_id).bind(&call.id).bind(serde_json::to_value(call)?).bind(approval_digest).bind(binding).bind(expiry).execute(&mut *tx).await?;
-                store::append_event(&mut tx,self.fence.run_id,"approval_requested",store::sanitize(&json!({"approval_id":id,"tool_call":call,"permission":format!("{permission:?}").to_lowercase()}),&self.state.config)).await?;
-                tx.commit().await?;
-                return Ok(ToolAction::AwaitingInput(if permission == Permission::PlanApproval {
-                    "Awaiting plan review: the user approves the plan or requests changes.".into()
+                let auto = if auto_covers(&self.session.policy, &permission) {
+                    store::auto_approver(&mut tx, self.session.project_id, self.session.id).await?
                 } else {
-                    "Awaiting exact-action approval; shell permission includes arbitrary code and repository network access.".into()
-                }));
+                    None
+                };
+                if let Some(approver) = auto {
+                    store::append_event(&mut tx,self.fence.run_id,"tool_auto_approved",json!({"tool_call_id":call.id,"permission":format!("{permission:?}").to_lowercase(),"approved_by":approver})).await?;
+                } else {
+                    let id = Uuid::new_v4();
+                    // Plan reviews take longer than exact-action approvals.
+                    let expiry = if permission == Permission::PlanApproval { "7 days" } else { "30 minutes" };
+                    sqlx::query("INSERT INTO approvals(id,run_id,call_id,tool_call,digest,binding,status,expires_at) VALUES($1,$2,$3,$4,$5,$6,'pending',clock_timestamp()+$7::interval)").bind(id).bind(self.fence.run_id).bind(&call.id).bind(serde_json::to_value(call)?).bind(approval_digest).bind(binding).bind(expiry).execute(&mut *tx).await?;
+                    store::append_event(&mut tx,self.fence.run_id,"approval_requested",store::sanitize(&json!({"approval_id":id,"tool_call":call,"permission":format!("{permission:?}").to_lowercase()}),&self.state.config)).await?;
+                    tx.commit().await?;
+                    return Ok(ToolAction::AwaitingInput(if permission == Permission::PlanApproval {
+                        "Awaiting plan review: the user approves the plan or requests changes.".into()
+                    } else {
+                        "Awaiting exact-action approval; shell permission includes arbitrary code and repository network access.".into()
+                    }));
+                }
             }
         }
         if self.state.shutdown.is_cancelled() {
@@ -980,25 +994,28 @@ impl RemoteEvents for ToolSink<'_> {
                 .bind(&self.call_id)
                 .fetch_optional(&mut *tx)
                 .await?;
-                let Some(approval) = approval else {
-                    bail!("project policy changed; exact-action approval is now required");
-                };
-                if !store::actor_authorized(&mut tx, self.runtime.session.project_id,
-                    approval.try_get("resolved_by")?, approval.try_get("approver_membership_id")?,
-                    approval.try_get("approver_membership_version")?, approval.try_get("approver_credential_id")?,
-                    approval.try_get::<Option<String>,_>("approver_credential_kind")?.as_deref()).await? {
-                    bail!("exact-action approver authority was revoked before dispatch");
-                }
-                let context = store::tool_context(&mut tx, self.runtime.session.id, self.runtime.fence.run_id).await?;
-                let binding =
-                    store::approval_binding(&mut tx, self.runtime.fence.run_id, &context, &call).await?;
-                let digest = store::digest(&json!({"call":call,"binding":binding}))?;
-                if approval.try_get::<String, _>("status")? != "consumed"
-                    || approval.try_get::<chrono::DateTime<chrono::Utc>, _>("expires_at")?
-                        <= chrono::Utc::now()
-                    || approval.try_get::<String, _>("digest")? != digest
+                if let Some(approval) = approval {
+                    if !store::actor_authorized(&mut tx, self.runtime.session.project_id,
+                        approval.try_get("resolved_by")?, approval.try_get("approver_membership_id")?,
+                        approval.try_get("approver_membership_version")?, approval.try_get("approver_credential_id")?,
+                        approval.try_get::<Option<String>,_>("approver_credential_kind")?.as_deref()).await? {
+                        bail!("exact-action approver authority was revoked before dispatch");
+                    }
+                    let context = store::tool_context(&mut tx, self.runtime.session.id, self.runtime.fence.run_id).await?;
+                    let binding =
+                        store::approval_binding(&mut tx, self.runtime.fence.run_id, &context, &call).await?;
+                    let digest = store::digest(&json!({"call":call,"binding":binding}))?;
+                    if approval.try_get::<String, _>("status")? != "consumed"
+                        || approval.try_get::<chrono::DateTime<chrono::Utc>, _>("expires_at")?
+                            <= chrono::Utc::now()
+                        || approval.try_get::<String, _>("digest")? != digest
+                    {
+                        bail!("exact-action approval expired or binding changed before dispatch");
+                    }
+                } else if !(auto_covers(&self.runtime.session.policy, &permission)
+                    && store::auto_approver(&mut tx, self.runtime.session.project_id, self.runtime.session.id).await?.is_some())
                 {
-                    bail!("exact-action approval expired or binding changed before dispatch");
+                    bail!("project policy changed or auto mode was turned off; exact-action approval is now required");
                 }
             }
             let requested: bool =

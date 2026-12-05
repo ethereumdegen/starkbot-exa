@@ -147,6 +147,7 @@ pub async fn create_session(
         policy: input.policy,
         created_at: chrono::Utc::now(),
         mode: starkbot_core::SessionMode::Default,
+        auto_approve: false,
     };
     session.title = store::redact_text(&session.title, &state.config);
     validate_session_model(session.model.as_deref(), &state.config)?;
@@ -1360,6 +1361,8 @@ pub struct UpdateSession {
     pub model: Option<String>,
     pub policy: Option<Policy>,
     pub mode: Option<SessionMode>,
+    /// Auto mode on/off. Enabling records the caller as the standing approver.
+    pub auto_approve: Option<bool>,
 }
 
 #[utoipa::path(patch,path="/api/v2/projects/{project_id}/sessions/{id}",request_body=UpdateSession,params(("project_id"=Uuid,Path),("id"=Uuid,Path)),responses((status=200,body=Session)),security(("bearer"=[])))]
@@ -1402,6 +1405,14 @@ pub async fn update_session(
                 "finish or cancel the active run before changing requested permissions or plan mode",
             ));
         }
+    }
+    if let Some(on) = input.auto_approve {
+        sqlx::query("UPDATE sessions SET auto_approve=$3,auto_approved_by=$4,auto_approver_membership_id=$5,auto_approver_membership_version=$6,auto_approver_credential_id=$7,auto_approver_credential_kind=$8 WHERE project_id=$1 AND id=$2")
+            .bind(principal.project_id).bind(id).bind(on)
+            .bind(on.then_some(principal.user_id)).bind(on.then_some(principal.membership_id))
+            .bind(on.then_some(principal.membership_version)).bind(on.then_some(principal.credential_id))
+            .bind(on.then_some(principal.credential_kind.as_str()))
+            .execute(&mut *tx).await?;
     }
     let row=sqlx::query("UPDATE sessions SET title=COALESCE($3,title),archived=COALESCE($4,archived),provider=COALESCE($5,provider),model=COALESCE($6,model),policy=COALESCE($7,policy),mode=COALESCE($8,mode) WHERE project_id=$1 AND id=$2 RETURNING *")
         .bind(principal.project_id).bind(id).bind(input.title.map(|title| store::redact_text(&title, &state.config))).bind(input.archived).bind(input.provider).bind(input.model).bind(input.policy.map(serde_json::to_value).transpose()?).bind(input.mode.map(SessionMode::as_str)).fetch_one(&mut *tx).await?;
