@@ -659,6 +659,12 @@ pub async fn reusable_bot_workspace(
     Ok(sqlx::query_scalar("SELECT b.workspace_id FROM bot_workspaces b JOIN runs r ON r.id=$2 AND r.project_id=b.project_id AND r.integration_id=b.integration_id AND r.integration_version=b.integration_version JOIN project_integrations k ON k.project_id=b.project_id AND k.id=b.integration_id AND k.version=b.integration_version AND k.kind='buildr' AND k.revoked_at IS NULL WHERE b.project_id=$1")
         .bind(project_id).bind(run_id).fetch_optional(&mut **tx).await?)
 }
+/// SQL state of the lease holder `w.lease_session_id` (with `u.run_id`, its newest run
+/// with unresolved remote effects): `active` with a run queued or running; else
+/// `unreconciled` with unresolved remote effects (a run paused awaiting their
+/// reconciliation, or ended with them), naming that run; else `active` with a run
+/// awaiting input (an approval); else `idle`. Judged like `session_idle`.
+pub const LEASE_HOLDER_STATE: &str = "CASE WHEN EXISTS(SELECT 1 FROM runs r WHERE r.session_id=w.lease_session_id AND r.status IN ('queued','running')) THEN 'active' WHEN u.run_id IS NOT NULL THEN 'unreconciled' WHEN EXISTS(SELECT 1 FROM runs r WHERE r.session_id=w.lease_session_id AND r.status='awaiting_input') THEN 'active' ELSE 'idle' END";
 /// Checkouts of `workspace_id`, oldest first, seen by `session_id`: its own branch in
 /// each and who holds each working-tree lease.
 pub async fn workspace_checkouts(
@@ -667,10 +673,8 @@ pub async fn workspace_checkouts(
     workspace_id: Option<Uuid>,
 ) -> Result<Vec<starkbot_core::Checkout>> {
     let Some(workspace_id) = workspace_id else { return Ok(Vec::new()) };
-    // Another session's lease carries that holder's state, judged like `session_idle`:
-    // `active` with a run queued, running or awaiting input; else `unreconciled`, naming
-    // the run to reconcile, with unresolved remote effects; else `idle`.
-    sqlx::query("SELECT w.repo,w.dir,b.branch,w.default_branch,w.lease_session_id,CASE WHEN w.lease_session_id IS NULL OR w.lease_session_id=$1 THEN NULL WHEN EXISTS(SELECT 1 FROM runs r WHERE r.session_id=w.lease_session_id AND r.status IN ('queued','running','awaiting_input')) THEN 'active' WHEN u.run_id IS NOT NULL THEN 'unreconciled' ELSE 'idle' END AS holder,u.run_id AS unresolved_run FROM workspace_checkouts w LEFT JOIN checkout_branches b ON b.workspace_id=w.workspace_id AND b.dir=w.dir AND b.session_id=$1 LEFT JOIN LATERAL (SELECT starkbot_unresolved_run(w.lease_session_id,NULL,NULL) AS run_id WHERE w.lease_session_id<>$1) u ON true WHERE w.workspace_id=$2 ORDER BY w.created_at,w.dir")
+    // Another session's lease carries that holder's state (`LEASE_HOLDER_STATE`).
+    sqlx::query(&format!("SELECT w.repo,w.dir,b.branch,w.default_branch,w.lease_session_id,CASE WHEN w.lease_session_id IS NULL OR w.lease_session_id=$1 THEN NULL ELSE {LEASE_HOLDER_STATE} END AS holder,u.run_id AS unresolved_run FROM workspace_checkouts w LEFT JOIN checkout_branches b ON b.workspace_id=w.workspace_id AND b.dir=w.dir AND b.session_id=$1 LEFT JOIN LATERAL (SELECT starkbot_unresolved_run(w.lease_session_id,NULL,NULL) AS run_id WHERE w.lease_session_id<>$1) u ON true WHERE w.workspace_id=$2 ORDER BY w.created_at,w.dir"))
         .bind(session_id).bind(workspace_id).fetch_all(&mut **tx).await?
         .iter()
         .map(|row| Ok(starkbot_core::Checkout {
@@ -714,10 +718,55 @@ pub async fn session_idle(tx: &mut Transaction<'_, Postgres>, session_id: Uuid) 
     Ok(!active && !has_unresolved(tx, session_id, None, None).await?)
 }
 /// The run of `session_id` the user must reconcile: its newest run with unresolved
-/// remote effects, when it has no run queued, running or awaiting input.
+/// remote effects, when it has no run queued or running (a run awaiting input with
+/// them is paused for their reconciliation).
 pub async fn unreconciled_run(tx: &mut Transaction<'_, Postgres>, session_id: Uuid) -> Result<Option<Uuid>> {
-    Ok(sqlx::query_scalar("SELECT starkbot_unresolved_run($1,NULL,NULL) WHERE NOT EXISTS(SELECT 1 FROM runs WHERE session_id=$1 AND status IN ('queued','running','awaiting_input'))")
+    Ok(sqlx::query_scalar("SELECT starkbot_unresolved_run($1,NULL,NULL) WHERE NOT EXISTS(SELECT 1 FROM runs WHERE session_id=$1 AND status IN ('queued','running'))")
         .bind(session_id).fetch_optional(&mut **tx).await?.flatten())
+}
+/// Complete the unresolved invocation `call_id` of `run_id` with a settled `result`,
+/// only while it is still unresolved and its run is not queued or running; its
+/// checkpoint records the result and `settled` (who or what settled it). The session's
+/// context carries `result` in place of an unknown one. Returns whether it was settled.
+pub async fn settle_invocation(
+    tx: &mut Transaction<'_, Postgres>,
+    run_id: Uuid,
+    call_id: &str,
+    result: &ToolResult,
+    settled: Value,
+) -> Result<bool> {
+    let value = serde_json::to_value(result)?;
+    let session: Option<Uuid> = sqlx::query_scalar("UPDATE tool_invocations i SET state='completed',result=$3,checkpoint=COALESCE(i.checkpoint,'{}'::jsonb)||jsonb_build_object('tool_call_id',i.call_id,'phase','completed','result',$3::jsonb,'settled',$4::jsonb) FROM runs r WHERE i.run_id=$1 AND i.call_id=$2 AND r.project_id=i.project_id AND r.id=i.run_id AND r.status NOT IN ('queued','running') AND COALESCE(starkbot_invocation_unresolved(i),false) RETURNING r.session_id")
+        .bind(run_id).bind(call_id).bind(&value).bind(&settled).fetch_optional(&mut **tx).await?;
+    let Some(session) = session else { return Ok(false) };
+    replace_context_result(tx, session, call_id, result).await?;
+    Ok(true)
+}
+/// Replace the result of tool call `call_id` in `session_id`'s context with `result`
+/// (a settled outcome instead of the unknown one recorded when its run ended), so the
+/// session's next run is not parked on it. Returns whether a result was replaced.
+pub async fn replace_context_result(
+    tx: &mut Transaction<'_, Postgres>,
+    session_id: Uuid,
+    call_id: &str,
+    result: &ToolResult,
+) -> Result<bool> {
+    let context: Option<Value> = sqlx::query_scalar("SELECT context FROM sessions WHERE id=$1 FOR UPDATE")
+        .bind(session_id).fetch_one(&mut **tx).await?;
+    let Some(context) = context else { return Ok(false) };
+    let mut messages: Vec<Message> = serde_json::from_value(context)?;
+    let text = serde_json::to_string(result)?;
+    let mut replaced = false;
+    for message in messages.iter_mut().filter(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some(call_id)) {
+        message.text = text.clone();
+        message.is_error = result.is_error;
+        replaced = true;
+    }
+    if replaced {
+        sqlx::query("UPDATE sessions SET context=$2 WHERE id=$1")
+            .bind(session_id).bind(serde_json::to_value(messages)?).execute(&mut **tx).await?;
+    }
+    Ok(replaced)
 }
 
 pub async fn approval_binding(

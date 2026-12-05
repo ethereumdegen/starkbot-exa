@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Link, Navigate, useLocation, useParams } from 'react-router-dom';
 import { z } from 'zod';
 import { ApiError, api, position, uuid } from './transport';
-import { approvalSchema, boardSchema, date, memberSchema, modelCatalogSchema, pendingSchema, planListSchema, pretty, runSchema, sessionReadSchema, sessionSchema, todoStateSchema, traceSchema, transcriptSchema, type Approval, type ApprovalResolution, type TodoPhase, type TraceEvent } from './models';
+import { approvalSchema, boardSchema, date, memberSchema, modelCatalogSchema, pendingSchema, planListSchema, pretty, runSchema, sessionReadSchema, sessionSchema, todoStateSchema, traceSchema, transcriptSchema, unresolvedOperationSchema, type Approval, type ApprovalResolution, type TodoPhase, type TraceEvent, type UnresolvedOperation } from './models';
 import { ErrorNotice, Loading, SecondarySidebar, useAction, useDialogFocus, useMobileNavigation, useProjectNavigate, useProjectScope, useResource } from './state';
 import { useProject } from './Projects';
 import { SessionSettings } from './AgentSettings';
@@ -11,9 +11,10 @@ import { AgentApprovals } from './AgentApprovals';
 import { AgentComposer } from './AgentComposer';
 import { AgentSidePanel, type PanelTab } from './AgentSidePanel';
 import { TodoHud } from './AgentTodo';
+import { AgentUnresolved } from './AgentUnresolved';
 import type { ToolContext } from './AgentTools';
 import './Agent.css';
-const sessionsSchema=z.array(sessionSchema),runsSchema=z.array(runSchema),inputsSchema=z.array(pendingSchema),approvalsSchema=z.array(approvalSchema),membersSchema=z.array(memberSchema),readSchema=z.array(sessionReadSchema);
+const sessionsSchema=z.array(sessionSchema),runsSchema=z.array(runSchema),inputsSchema=z.array(pendingSchema),approvalsSchema=z.array(approvalSchema),membersSchema=z.array(memberSchema),readSchema=z.array(sessionReadSchema),unresolvedSchema=z.array(unresolvedOperationSchema);
 const contextSchema=z.object({context:z.string().optional(),chatMessage:z.string().optional()});
 const taskBoardSchema=z.object({note:z.object({board_id:z.string()})}),linkedBoardSchema=z.object({board:boardSchema});
 const panelTabSchema=z.enum(['todo','review','plans','evidence']);
@@ -32,6 +33,8 @@ export function AgentPage(){
  const inputs=useResource(resourceId?`${base}/sessions/${resourceId}/inputs`:null,inputsSchema,'session',resourceId);
  const todo=useResource(resourceId?`${base}/sessions/${resourceId}/todo`:null,todoStateSchema,'session',resourceId);
  const plans=useResource(resourceId?`${base}/sessions/${resourceId}/plans`:null,planListSchema,'session',resourceId);
+ // Tool calls whose outcome was never confirmed: the user resolves them (Resolve) in the run status area.
+ const unresolved=useResource(resourceId?`${base}/sessions/${resourceId}/unresolved`:null,unresolvedSchema,'session',resourceId);
  const members=useResource(`${base}/members`,membersSchema);
  const catalog=useResource(`${base}/models`,modelCatalogSchema);
  const [provider,setProvider]=useState(''),[model,setModel]=useState('');
@@ -71,10 +74,10 @@ export function AgentPage(){
   observer.observe(region);observer.observe(main);if(bottom)observer.observe(bottom);
   return()=>observer.disconnect();
  },[valid,mobile]);
- const refresh=async()=>{await Promise.all([session.refresh(),sessions.refresh(),runs.refresh(),transcript.refresh(),inputs.refresh(),approvals.refresh(),todo.refresh(),plans.refresh()]);};
+ const refresh=async()=>{await Promise.all([session.refresh(),sessions.refresh(),runs.refresh(),transcript.refresh(),inputs.refresh(),approvals.refresh(),todo.refresh(),plans.refresh(),unresolved.refresh()]);};
  useEffect(()=>{setMessage(context.success?context.data.context||'':'');setSelectedRun('');setDiff(undefined);inputId.current=uuid();},[sessionId,project.id]);
  useEffect(()=>{setMode(active?'queue':'turn');},[active?.id]);
- useEffect(()=>{if(!active)return;const timer=window.setInterval(()=>void Promise.all([runs.refresh(),transcript.refresh(),approvals.refresh(),inputs.refresh()]).catch(()=>{}),4000);return()=>clearInterval(timer);},[active?.id]);
+ useEffect(()=>{if(!active)return;const timer=window.setInterval(()=>void Promise.all([runs.refresh(),transcript.refresh(),approvals.refresh(),inputs.refresh(),unresolved.refresh()]).catch(()=>{}),4000);return()=>clearInterval(timer);},[active?.id]);
  useEffect(()=>{if(!resourceId)return;let live=true;const mark=async()=>{if(document.visibilityState!=='visible')return;const read=await api(`${base}/sessions/${resourceId}/read`,'GET',undefined,undefined,sessionReadSchema);await transcript.refresh();if(live){await api(`${base}/sessions/${resourceId}/read`,'POST',{position:read.head});await reads.refresh();}};void mark().catch(()=>{});const timer=window.setInterval(()=>void mark().catch(()=>{}),3000);return()=>{live=false;clearInterval(timer);};},[resourceId,base]);
  const create=()=>void action.run(async()=>{const created=await api(`${base}/sessions`,'POST',{},undefined,sessionSchema);navigate(`${rootPath}/${created.id}`,{state:context.success?context.data:null});await sessions.refresh();});
  useEffect(()=>{if(!botMode||sessionId||sessions.loading)return;const existing=sessions.data?.find(item=>!item.archived)||sessions.data?.[0];if(existing){navigate(`${rootPath}/${existing.id}`,{replace:true});}else if(canWrite&&!action.busy){void action.run(async()=>{const created=await api(`${base}/sessions`,'POST',{},undefined,sessionSchema);navigate(`${rootPath}/${created.id}`,{replace:true});await sessions.refresh();});}},[botMode,sessionId,sessions.loading,sessions.data?.length,canWrite,base,rootPath,navigate]);
@@ -116,6 +119,7 @@ export function AgentPage(){
  const toggleAuto=()=>{if(!valid||!canWrite||action.busy)return;void action.run(async()=>{await api(`${base}/sessions/${sessionId}`,'PATCH',{auto_approve:!autoMode});await session.refresh();});};
  useEffect(()=>{const keydown=(event:KeyboardEvent)=>{if(event.altKey&&event.shiftKey&&!event.ctrlKey&&!event.metaKey&&event.code==='KeyP'){event.preventDefault();toggleModeRef.current();}};window.addEventListener('keydown',keydown);return()=>window.removeEventListener('keydown',keydown);},[]);
  const resolve=async(approval:Approval,resolution:ApprovalResolution)=>{await api(`${base}/approvals/${approval.id}/resolve`,'POST',resolution);await refresh();};
+ const resolveOperation=(operation:UnresolvedOperation,outcome:'not_applied'|'applied')=>void action.run(async()=>{await api(`${base}/runs/${operation.run_id}/resolve`,'POST',{tool_call_id:operation.tool_call_id,outcome});await refresh();});
  const saveTodo=async(phases:TodoPhase[],revision:number)=>{
   const cleaned=phases.map(phase=>({name:phase.name.trim(),tasks:phase.tasks.map(task=>({content:task.content.trim(),status:task.status,...(task.status==='blocked'&&task.blocker?.trim()?{blocker:task.blocker.trim()}:{})}))}));
   try{todo.setData(await api(`${base}/sessions/${sessionId}/todo`,'PUT',{phases:cleaned,expected_revision:revision},undefined,todoStateSchema));}
@@ -181,7 +185,8 @@ export function AgentPage(){
     </div>
     <div className="agent-bottom">
      <TodoHud phases={todo.data?.phases||[]} open={panelTab==='todo'} onOpen={()=>setPanel(panelTab==='todo'?null:'todo')}/>
-     {latest&&<div className="agent-run-status"><span className={`agent-status-dot${active?' agent-status-active':''}`} aria-hidden="true"/><span role="status">{latest.status.replaceAll('_',' ')}</span><span className="agent-token-usage">{latest.usage.input_tokens.toLocaleString()} in / {latest.usage.output_tokens.toLocaleString()} out</span>{canWrite&&<details className="agent-run-actions"><summary>Run actions</summary><div><button className="agent-run-actions-close" type="button" onClick={event=>{const details=event.currentTarget.closest('details');if(details){details.open=false;details.querySelector('summary')?.focus({preventScroll:true});}}}>Close run actions</button><button disabled={action.busy} onClick={()=>void action.run(async()=>{await api(`${base}/runs/${latest.id}/reconcile`,'POST',{});await refresh();})}>Reconcile known remote jobs</button>{active&&<button disabled={action.busy} onClick={()=>{if(confirm('Stop new agent work? Existing remote jobs may still run.'))void action.run(async()=>{await api(`${base}/runs/${active.id}/cancel`,'POST',{});await refresh();});}}>Cancel new work</button>}</div></details>}</div>}
+     {!!unresolved.data?.length&&<AgentUnresolved operations={unresolved.data} canWrite={canWrite} busy={action.busy} resolve={resolveOperation}/>}
+     {latest&&<div className="agent-run-status"><span className={`agent-status-dot${active?' agent-status-active':''}`} aria-hidden="true"/><span role="status">{latest.status.replaceAll('_',' ')}</span><span className="agent-token-usage">{latest.usage.input_tokens.toLocaleString()} in / {latest.usage.output_tokens.toLocaleString()} out</span>{canWrite&&<details className="agent-run-actions"><summary>Run actions</summary><div><button className="agent-run-actions-close" type="button" onClick={event=>{const details=event.currentTarget.closest('details');if(details){details.open=false;details.querySelector('summary')?.focus({preventScroll:true});}}}>Close run actions</button><button disabled={action.busy} title="Settle unconfirmed operations from remote evidence: known jobs, file writes (read back) and pull requests (re-issued once; never duplicated)" onClick={()=>void action.run(async()=>{await api(`${base}/runs/${latest.id}/reconcile`,'POST',{});await refresh();})}>Reconcile remote operations</button>{active&&<button disabled={action.busy} onClick={()=>{if(confirm('Stop new agent work? Existing remote jobs may still run.'))void action.run(async()=>{await api(`${base}/runs/${active.id}/cancel`,'POST',{});await refresh();});}}>Cancel new work</button>}</div></details>}</div>}
      {!!pendingApprovals.length&&<div className="agent-approval-alert" role="status"><span>{pendingPlan?pendingApprovals.length===1?'A plan is ready for your review':`A plan and ${pendingApprovals.length-1} more ${pendingApprovals.length===2?'action need':'actions need'} review`:pendingApprovals.length===1?'An action needs your approval':`${pendingApprovals.length} actions need approval`}</span><button id="agent-review-approvals" onClick={()=>{followConversation.current=false;if(pendingPlan&&pendingApprovals.length===1){setPanel('review');return;}if(mobile)setReviewingApprovals(true);else{approvalRegion.current?.scrollIntoView({block:'start'});approvalRegion.current?.focus({preventScroll:true});}}}>{pendingPlan&&pendingApprovals.length===1?'Review plan':`Review ${pendingApprovals.length===1?'approval':'approvals'}`}</button></div>}
      {session.data.archived?<div className="agent-archived" role="status"><ErrorNotice message={action.error}/><p>This conversation is archived.{canWrite?' Unarchive it to continue.':''}</p>{canWrite&&<button disabled={action.busy} onClick={()=>void action.run(async()=>{await api(`${base}/sessions/${sessionId}`,'PATCH',{archived:false});await refresh();})}>Unarchive session</button>}</div>:canWrite?<AgentComposer message={message} change={value=>{setMessage(value);inputId.current=uuid();}} mode={mode} setMode={setMode} runActive={!!active} planMode={planMode} sending={sending} busy={action.busy} sendDisabled={sendDisabled} submit={submit} textarea={textarea} compositionActive={compositionActive} mobile={mobile} error={action.error} unconfiguredProvider={mode==='turn'&&selectedProvider?.configured===false?selectedProvider.name:undefined} settingsPath={`${rootPath}/${sessionId}/settings`} model={model} modelSaveHint={!modelLocked&&modelChanged} skillsPath={`${base}/sessions/${sessionId}/skills`}/>:<p className="agent-readonly">You have view-only access to this conversation. Model and execution details are available in Settings.</p>}
     </div>

@@ -1,7 +1,7 @@
 //! Workspace checkouts (`repo_clone`) against the loopback Buildr simulator: real
 //! local git checkouts and the real remote helper behind Buildr's HTTP routes.
 use super::*;
-use crate::testing::FakeBuildr;
+use crate::testing::{FakeBuildr, PullRequestFault};
 use starkbot_core::{Checkout, ToolResult};
 
 #[derive(Default)]
@@ -819,8 +819,8 @@ async fn pull_request_opens_only_this_sessions_pushed_branch_idempotently() {
     assert_eq!(opened.content["head"], branch);
     assert_eq!(sink.saved.lock().unwrap().as_ref().unwrap()["phase"], "completed");
     let sent = fake.requests_to("POST", "/pull-request");
-    assert_eq!(sent, vec![json!({"title":"Add lessons","body":"Five new lessons","head":branch,"base":null,"draft":false,"repo":"reclipr"})]);
-    assert_eq!(fake.state.lock().unwrap().pull_requests[0]["base"], "main", "base defaults to the repository's default branch");
+    assert_eq!(sent, vec![json!({"title":"Add lessons","body":"Five new lessons","head":branch,"base":"main","draft":false,"repo":"reclipr"})]);
+    assert_eq!(fake.state.lock().unwrap().pull_requests[0]["base"], "main", "base defaults to the checkout's recorded default branch");
     // A deliberate retry returns the open pull request instead of a duplicate.
     let again = run(&executor, &open(None), &bound, &sink).await.unwrap();
     assert_eq!(again.content["created"], false);
@@ -836,6 +836,88 @@ async fn pull_request_opens_only_this_sessions_pushed_branch_idempotently() {
     assert!(refused.is_error);
     assert!(refused.content["error"].as_str().unwrap().contains("No commits between main"), "{:?}", refused.content);
     assert_eq!(refused.content["status"], 502);
+}
+
+/// A checkout of the simulator whose session branch is committed and pushed, recorded
+/// with `default_branch`.
+async fn pushed_branch(fake: &FakeBuildr, executor: &ToolExecutor, sink: &Sink, default_branch: &str) -> ToolContext {
+    fake.seed_checkout("ethereumdegen/reclipr", "reclipr");
+    let recorded = |branch: Option<String>| Checkout { default_branch: Some(default_branch.into()), ..leased(checkout("ethereumdegen/reclipr", "reclipr", branch), SESSION) };
+    std::fs::write(fake.dir("reclipr").join("LESSONS.md"), "lesson 1\n").unwrap();
+    run(executor, &tool("git", json!({"op":"commit","message":"Add lessons"})), &session(Some(fake.workspace), vec![recorded(None)]), sink).await.unwrap();
+    let bound = session(Some(fake.workspace), vec![recorded(Some(format!("starkbot/{SESSION}")))]);
+    run(executor, &tool("git", json!({"op":"push"})), &bound, sink).await.unwrap();
+    bound
+}
+fn open_lessons(base: Option<&str>) -> ToolCall {
+    tool("pull_request", json!({"repo":"ethereumdegen/reclipr","title":"Add lessons","base":base}))
+}
+
+#[tokio::test]
+async fn pull_request_without_base_targets_the_checkouts_recorded_default_branch() {
+    let fake = FakeBuildr::start().await;
+    let (executor, sink) = (executor(&fake), Sink::default());
+    let bound = pushed_branch(&fake, &executor, &sink, "master").await;
+    let opened = run(&executor, &open_lessons(None), &bound, &sink).await.unwrap();
+    assert!(!opened.is_error, "{:?}", opened.content);
+    assert_eq!(opened.content["base"], "master");
+    assert_eq!(fake.requests_to("POST", "/pull-request")[0]["base"], "master", "sent explicitly, not left to Buildr");
+    // A base the user named wins.
+    let named = run(&executor, &open_lessons(Some("develop")), &bound, &sink).await.unwrap();
+    assert_eq!(fake.requests_to("POST", "/pull-request")[1]["base"], "develop");
+    assert_eq!(named.content["base"], "develop");
+}
+
+#[tokio::test]
+async fn pull_request_reissues_once_after_app_platform_replaced_a_502() {
+    let fake = FakeBuildr::start().await;
+    let (executor, sink) = (executor(&fake), Sink::default());
+    let bound = pushed_branch(&fake, &executor, &sink, "main").await;
+    // Opened before Buildr's 502, whose body App Platform replaced (504 + x-do-orig-status):
+    // the re-issue returns that pull request, not a duplicate.
+    fake.state.lock().unwrap().pull_request_faults.push(PullRequestFault::Replaced { opened: true });
+    let opened = run(&executor, &open_lessons(None), &bound, &sink).await.unwrap();
+    assert!(!opened.is_error, "{:?}", opened.content);
+    assert_eq!((&opened.content["created"], &opened.content["number"]), (&json!(false), &json!(1)));
+    assert!(opened.content["message"].as_str().unwrap().contains("HTTP 502: App Platform replaced the response body"), "{:?}", opened.content);
+    assert_eq!(sink.saved.lock().unwrap().as_ref().unwrap()["phase"], "completed");
+    let sent = fake.requests_to("POST", "/pull-request");
+    assert_eq!((sent.len(), &sent[0]), (2, &sent[1]), "the same request, re-issued once");
+    assert_eq!(fake.state.lock().unwrap().pull_requests.len(), 1);
+    // Not opened before the failure: the re-issue opens it.
+    fake.state.lock().unwrap().pull_request_faults.push(PullRequestFault::Replaced { opened: false });
+    let develop = run(&executor, &open_lessons(Some("develop")), &bound, &sink).await.unwrap();
+    assert_eq!((&develop.content["created"], &develop.content["number"]), (&json!(true), &json!(2)));
+    assert_eq!(fake.requests_to("POST", "/pull-request").len(), 4);
+    // Uncertain twice: indeterminate, and never re-issued a third time.
+    for _ in 0..2 {
+        fake.state.lock().unwrap().pull_request_faults.push(PullRequestFault::Replaced { opened: false });
+    }
+    let error = run(&executor, &open_lessons(Some("release")), &bound, &sink).await.unwrap_err();
+    let unknown = error.downcast_ref::<IndeterminateError>().expect("indeterminate");
+    assert!(unknown.0.contains("re-issuing the same request was uncertain too"), "{error}");
+    assert_eq!(fake.requests_to("POST", "/pull-request").len(), 6);
+    assert_eq!(sink.saved.lock().unwrap().as_ref().unwrap()["phase"], "dispatching");
+}
+
+#[tokio::test]
+async fn pull_request_refused_with_4xx_is_a_plain_error_result_and_never_reissued() {
+    let fake = FakeBuildr::start().await;
+    let (executor, sink) = (executor(&fake), Sink::default());
+    let bound = pushed_branch(&fake, &executor, &sink, "main").await;
+    fake.state.lock().unwrap().pull_request_faults.push(PullRequestFault::Refused { status: 422, message: "Validation Failed: base branch main does not exist".into() });
+    let refused = run(&executor, &open_lessons(None), &bound, &sink).await.unwrap();
+    assert!(refused.is_error);
+    assert_eq!((&refused.content["status"], &refused.disposition), (&json!(422), &None));
+    assert!(refused.content["error"].as_str().unwrap().contains("base branch main does not exist"), "{:?}", refused.content);
+    assert_eq!(fake.requests_to("POST", "/pull-request").len(), 1);
+    // After an uncertain first answer, a refusal of the re-issue settles it too.
+    fake.state.lock().unwrap().pull_request_faults.push(PullRequestFault::Replaced { opened: false });
+    fake.state.lock().unwrap().pull_request_faults.push(PullRequestFault::Refused { status: 422, message: "Validation Failed: base branch main does not exist".into() });
+    let refused = run(&executor, &open_lessons(None), &bound, &sink).await.unwrap();
+    assert!(refused.is_error && refused.content["uncertain"].is_string(), "{:?}", refused.content);
+    assert_eq!(fake.requests_to("POST", "/pull-request").len(), 3);
+    assert!(fake.state.lock().unwrap().pull_requests.is_empty());
 }
 
 #[tokio::test]

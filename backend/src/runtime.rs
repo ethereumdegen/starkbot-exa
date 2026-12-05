@@ -710,7 +710,7 @@ impl Runtime for RunRuntime {
         .await?
         {
             tx.commit().await?;
-            return Ok(ToolAction::AwaitingInput("An earlier remote process/mutation has not been reconciled. No new tools will execute; reconcile its known job or inspect externally.".into()));
+            return Ok(ToolAction::AwaitingInput("An earlier remote process/mutation has not been reconciled. No new tools will execute until the user settles it on its run in Starkbot: Reconcile (known jobs, file writes, pull requests) or Resolve (mark each unresolved operation as happened or not).".into()));
         }
         let existing=sqlx::query("SELECT digest,state,checkpoint,result FROM tool_invocations WHERE run_id=$1 AND call_id=$2").bind(self.fence.run_id).bind(&call.id).fetch_optional(&mut *tx).await?;
         let mut recovering = false;
@@ -726,7 +726,7 @@ impl Runtime for RunRuntime {
             }
             if state == "indeterminate" {
                 tx.commit().await?;
-                return Ok(ToolAction::AwaitingInput("Remote mutation has an indeterminate outcome. Inspect the workspace/job externally and cancel this run; it will never be automatically repeated.".into()));
+                return Ok(ToolAction::AwaitingInput("Remote mutation has an indeterminate outcome; it will never be automatically repeated. The user settles it on this run in Starkbot: Reconcile, or Resolve (mark it as happened or not), or cancels the run.".into()));
             }
             if state == "started" {
                 let checkpoint: Option<Value> = row.try_get("checkpoint")?;
@@ -1307,8 +1307,8 @@ impl RemoteEvents for ToolSink<'_> {
             // still write, or its remote job may.
             if !store::session_idle(&mut tx, holder).await? {
                 match store::unreconciled_run(&mut tx, holder).await? {
-                    Some(run) => bail!("session {holder}, which holds the lease of checkout {}, is not working but has unreconciled remote effects in run {run}; ask the user to reconcile that run, then retry (waiting will not help)", checkout.dir),
-                    None => bail!("session {holder}, which holds the lease of checkout {}, is active (a run queued, running or awaiting input); retry after it finishes", checkout.dir),
+                    Some(run) => bail!("session {holder}, which holds the lease of checkout {}, is not working but awaits reconciliation of unresolved remote operations in run {run}; waiting will not help: tell the user to open that session in Starkbot and use Resolve on its run (marking each unresolved operation as happened or not), or to have the bot's owner or an admin use Release lease on that checkout on the bot's page in Starkbot (leases are Starkbot's, not Buildr's: never send the user to Buildr for this), then retry", checkout.dir),
+                    None => bail!("session {holder}, which holds the lease of checkout {}, is active (a run queued, running or awaiting input); retry after it finishes; if that session is stuck, the bot's owner or an admin can use Release lease on that checkout on the bot's page in Starkbot (leases are Starkbot's, not Buildr's: never send the user to Buildr for this)", checkout.dir),
                 }
             }
             // A checkout without git history (the unpublished app, including during its

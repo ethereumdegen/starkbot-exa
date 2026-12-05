@@ -358,14 +358,15 @@ pub struct Checkout {
     #[serde(default)]
     pub lease_session_id: Option<Uuid>,
     /// Another session's lease as the viewing session sees it: whether that holder is
-    /// active (blocks), unreconciled (blocks until its run is reconciled) or idle
-    /// (reclaimable or adoptable). Absent when free or own.
+    /// active (blocks), unreconciled (blocks until the user resolves or reconciles its
+    /// run) or idle (reclaimable or adoptable). Absent when free or own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lease: Option<LeaseHolder>,
 }
-/// The session holding a checkout's lease and its state: `active` (a run queued,
-/// running or awaiting input), `unreconciled` (no such run, but unresolved remote
-/// effects of run `run_id` that could not be settled automatically) or `idle`.
+/// The session holding a checkout's lease and its state: `active` (a run queued or
+/// running, or awaiting input with nothing to reconcile), `unreconciled` (no run queued
+/// or running, and unresolved remote effects of run `run_id` that could not be settled
+/// automatically: that run paused awaiting reconciliation, or ended) or `idle`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, utoipa::ToSchema)]
 pub struct LeaseHolder {
     pub session_id: Uuid,

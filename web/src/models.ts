@@ -20,14 +20,21 @@ export const noteDetail = z.object({note:noteSchema,cursor:z.string().regex(/^\d
 export const policySchema = z.object({allow_provision:z.boolean(),allow_write:z.boolean(),allow_shell:z.boolean(),allow_publish:z.boolean(),allow_public_preview:z.boolean()});
 export const sessionModeSchema = z.enum(['default','plan']);
 export const sessionSchema = z.object({id:z.string().uuid(),user_id:z.string().uuid().nullish(),title:z.string(),provider:z.string().nullable(),model:z.string().nullable(),workspace_id:z.string().uuid().nullish(),project_id:z.string().uuid(),task_id:z.string().uuid().nullish(),archived:z.boolean(),policy:policySchema,mode:sessionModeSchema,auto_approve:z.boolean(),created_at:z.string(),updated_at:z.string().optional(),run_status:z.string().nullish()});
+/** Another session's working-tree lease: `active`, `unreconciled` (awaiting reconciliation of `run_id`'s unresolved operations) or `idle`. */
+export const leaseHolderSchema = z.object({session_id:z.string().uuid(),holder:z.string(),run_id:z.string().uuid().nullish()});
 /** A checkout in the bot's shared workspace; `repo` is `null` for the unpublished `app` directory. */
-export const checkoutSchema = z.object({repo:z.string().nullable(),dir:z.string(),branch:z.string().nullish(),default_branch:z.string().nullish(),lease_session_id:z.string().uuid().nullish()});
+export const checkoutSchema = z.object({repo:z.string().nullable(),dir:z.string(),branch:z.string().nullish(),default_branch:z.string().nullish(),lease_session_id:z.string().uuid().nullish(),lease:leaseHolderSchema.nullish()});
 export const checkoutsSchema = z.array(checkoutSchema);
-/** A bot's persistent Buildr workspace shared by its Agent Chat sessions (`null` when none). */
-export const botWorkspaceSchema = z.object({workspace_id:z.string().uuid(),created_at:z.string(),created_by_session:z.string().uuid(),current_connection:z.boolean(),status:z.string().nullish(),status_error:z.string().nullish(),
- checkouts:z.array(z.object({repo:z.string().nullable(),dir:z.string(),default_branch:z.string().nullish(),created_by_session:z.string().uuid(),lease_session_id:z.string().uuid().nullish(),lease_session_title:z.string().nullish(),branches:z.array(z.string())})),
+/** A bot's persistent Buildr workspace shared by its Agent Chat sessions (`null` when none). `can_release_leases`: the caller is the bot's owner or an admin. */
+export const botWorkspaceSchema = z.object({workspace_id:z.string().uuid(),created_at:z.string(),created_by_session:z.string().uuid(),current_connection:z.boolean(),status:z.string().nullish(),status_error:z.string().nullish(),can_release_leases:z.boolean().optional(),
+ checkouts:z.array(z.object({repo:z.string().nullable(),dir:z.string(),default_branch:z.string().nullish(),created_by_session:z.string().uuid(),lease_session_id:z.string().uuid().nullish(),lease_session_title:z.string().nullish(),lease:leaseHolderSchema.nullish(),branches:z.array(z.string())})),
  sessions:z.array(z.object({id:z.string().uuid(),title:z.string()}))}).nullable();
 export type BotWorkspace = NonNullable<z.infer<typeof botWorkspaceSchema>>;
+/** The result of force-releasing a checkout lease (`POST /bot-workspace/release-lease`). */
+export const leaseReleaseSchema = z.object({dir:z.string(),previous_session_id:z.string().uuid(),cancelled_run_ids:z.array(z.string().uuid()),stopping_run_ids:z.array(z.string().uuid()),abandoned:z.array(z.object({run_id:z.string().uuid(),tool_call_id:z.string(),tool:z.string()})),dirty:z.boolean().nullable(),message:z.string()});
+/** A session's tool call whose outcome was never confirmed (`GET /sessions/{id}/unresolved`); the user resolves it as happened or not. */
+export const unresolvedOperationSchema = z.object({run_id:z.string().uuid(),run_status:z.string(),tool_call_id:z.string(),tool:z.string(),arguments:z.unknown(),detail:z.string().nullish(),created_at:z.string()});
+export type UnresolvedOperation = z.infer<typeof unresolvedOperationSchema>;
 export type Session = z.infer<typeof sessionSchema>;
 export const todoStatusSchema = z.enum(['pending','in_progress','completed','abandoned','blocked']);
 export type TodoStatus = z.infer<typeof todoStatusSchema>;

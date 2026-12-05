@@ -279,10 +279,10 @@ async fn an_unresolved_remote_build_job_stays_unreconciled_and_blocking() {
     let listing=completed(&runtime,"list","repo_list",json!({})).await;
     assert_eq!(listed(&listing.content["checkouts"],"reclipr")["lease"],json!({"session_id":holder,"holder":"unreconciled","run_id":stale_run}));
     let message=listing.content["message"].as_str().unwrap();
-    assert!(message.contains(&format!("ethereumdegen/reclipr (run {stale_run})"))&&message.contains("reconcile the named run"),"{message}");
+    assert!(message.contains(&format!("ethereumdegen/reclipr (session {holder}, run {stale_run})"))&&message.contains("use Resolve on its run")&&message.contains("Release lease"),"{message}");
     let shell=completed(&runtime,"shell","bash",json!({"repo":"app","cmd":"true"})).await;
     let refusal=shell.content["error"].as_str().unwrap();
-    assert!(shell.is_error&&refusal.contains(&format!("unreconciled remote effects in run {stale_run}"))&&refusal.contains("reconcile that run"),"{refusal}");
+    assert!(shell.is_error&&refusal.contains(&format!("unresolved remote operations in run {stale_run}"))&&refusal.contains("use Resolve on its run")&&refusal.contains("not Buildr's"),"{refusal}");
     let (state,_)=invocation(&f,stale_run,"stale-build").await;
     assert_eq!(state,"indeterminate","a remote job is never settled by a file read-back");
     assert!(settled_events(&f,stale_run).await.is_empty());
