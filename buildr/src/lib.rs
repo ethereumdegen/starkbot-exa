@@ -409,7 +409,7 @@ impl BuildrClient {
         let repo = git_repo(checkout)?;
         self.checkout_present(id, checkout).await?;
         let data = self
-            .checkout_helper(id, &checkout.dir, "changes", serde_json::json!({"repo":repo}), false)
+            .checkout_helper(id, &checkout.dir, "changes", serde_json::json!({"repo":repo,"default_branch":checkout.default_branch}), false)
             .await?;
         let fingerprint = data["fingerprint"].as_str().unwrap_or_default();
         if data["repo"] != repo
@@ -418,6 +418,24 @@ impl BuildrClient {
             || fingerprint.len() != 64
             || !fingerprint.bytes().all(|b| b.is_ascii_hexdigit())
         {
+            bail!("remote project verification binding mismatch");
+        }
+        Ok(data)
+    }
+    /// Detach a clean checkout at `origin/<branch>` (fetched by the caller): the fresh
+    /// base for a session without its own branch there. Returns the helper data with
+    /// HEAD. Never discards anything; refuses a dirty tree or an unknown base.
+    pub(crate) async fn sync_checkout_base(
+        &self,
+        id: Uuid,
+        checkout: &starkbot_core::Checkout,
+        branch: &str,
+    ) -> Result<Value> {
+        let repo = git_repo(checkout)?;
+        let data = self
+            .checkout_helper(id, &checkout.dir, "sync_base", serde_json::json!({"repo":repo,"branch":branch}), true)
+            .await?;
+        if data["repo"] != repo || data["branch"] != Value::Null || !data["head"]["sha"].is_string() {
             bail!("remote project verification binding mismatch");
         }
         Ok(data)

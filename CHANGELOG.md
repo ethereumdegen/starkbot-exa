@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Taking over a checkout starts from the current default branch
+
+- A session taking a clean checkout's lease (free, reclaimed from an idle holder or transferred) without its own branch there now moves the tree to the freshly fetched `origin/<default>` on a detached HEAD before the call runs (local default branch, authenticated Buildr `git pull --ff-only`, new helper op `sync_base`). Its first commit then creates `starkbot/<session>` from the current base instead of from the previous holder's unmerged commits, which a live session had mistaken for "already on main". The result carries `checkout_synced {repo, dir, base, sha, previous}` and a `checkout_synced` event is recorded. If the update fails the call is refused ("could not update <repo> to origin/<default>; retry"), nothing is written and the lease is released, so nothing is built on a stale base.
+- A returning session with its own branch there gets that branch checked out. Adopting a dirty tree still changes no branch or HEAD; the adoption notice now states the branch or HEAD and how far it is ahead of or behind `origin/<default>`.
+- `git status` shows the branch header (`## branch...origin/branch [ahead N, behind M]`, or detached) and `HEAD <sha>`. The run prompt says a checkout's HEAD is not necessarily its default branch, and to check `origin/<default>` before concluding something is already on main.
+- The Buildr simulator models GitHub with an upstream clone per checkout (`FakeBuildr::upstream_commit`), simulates `git pull`, and can fail it (`pull_failure`).
+
 ### Uncertain file edits don't stop the run; judges see the test summaries
 
 - The run prompt said to stop and ask the owner to reconcile any indeterminate operation. A live `edit` hit a Buildr 502 burst that also failed its read-back (`state: unknown`); the agent re-read the file and then stopped anyway, citing that rule. A `write`/`edit` reporting `state` unknown or unapplied now means: read the file again and continue, re-applying the change only if it is missing. Shell, build, test, git push, pull requests and publication keep the stop-and-reconcile rule.

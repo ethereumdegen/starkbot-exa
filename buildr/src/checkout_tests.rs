@@ -14,6 +14,9 @@ struct Sink {
     retired: Mutex<Vec<Uuid>>,
     published: Mutex<Vec<(Uuid, String, Value)>>,
     events: Mutex<Vec<(String, Value)>>,
+    synced: Mutex<Vec<Value>>,
+    released: Mutex<Vec<String>>,
+    note: Mutex<Option<Value>>,
     /// Whether other sessions holding leases are idle (the trait default: active).
     idle: bool,
 }
@@ -47,6 +50,19 @@ impl RemoteEvents for Sink {
     async fn take_checkout_lease(&self, workspace: Uuid, checkout: &Checkout) -> Result<()> {
         self.leases.lock().unwrap().push((workspace, checkout.clone()));
         Ok(())
+    }
+    async fn release_own_lease(&self, _: Uuid, checkout: &Checkout) -> Result<()> {
+        self.released.lock().unwrap().push(checkout.dir.clone());
+        Ok(())
+    }
+    async fn checkout_synced(&self, _: Uuid, note: Value) -> Result<()> {
+        self.synced.lock().unwrap().push(note.clone());
+        *self.note.lock().unwrap() = Some(note);
+        Ok(())
+    }
+    fn synced_note(&self) -> Option<Value> {
+        // Shared across calls here, so each note joins exactly one result.
+        self.note.lock().unwrap().take()
     }
     async fn attach_workspace(&self, workspace: Uuid) -> Result<Vec<Checkout>> {
         self.attached.lock().unwrap().push(workspace);
@@ -418,7 +434,11 @@ async fn shared_checkout_lease_refuses_a_dirty_foreign_tree_and_switches_branche
     let wrote = run(&executor, &tool("write", json!({"path":"B.md","content":"B\n"})), &other, &sink).await.unwrap();
     assert!(!wrote.is_error, "{:?}", wrote.content);
     assert_eq!(sink.leases.lock().unwrap().clone(), vec![(fake.workspace, leased(base.clone(), SESSION))], "compare-and-set names the previous holder");
-    assert_eq!(fake.git("reclipr", &["symbolic-ref", "--short", "HEAD"]), "main");
+    // A session without its own branch starts from the freshly fetched origin/main
+    // (detached), never from the previous holder's branch.
+    assert_eq!(fake.git("reclipr", &["rev-parse", "--abbrev-ref", "HEAD"]), "HEAD");
+    assert_eq!(fake.git("reclipr", &["rev-parse", "HEAD"]), fake.git("reclipr", &["rev-parse", "origin/main"]));
+    assert_eq!(wrote.content["checkout_synced"]["base"], "origin/main");
     assert!(!fake.dir("reclipr").join("NOTES.md").exists(), "the other session's commit stays on its branch");
     let other = as_session(OTHER, vec![leased(base.clone(), OTHER)], fake.workspace);
     let committed = run(&executor, &tool("git", json!({"op":"commit","message":"B notes"})), &other, &sink).await.unwrap();
@@ -956,4 +976,67 @@ async fn unbound_workspace_errors_say_whether_attaching_needs_approval() {
         assert!(provision.contains("requires provisioning approval"), "{name}: {provision}");
     }
     assert!(fake.state.lock().unwrap().requests.is_empty(), "no Buildr request without a workspace");
+}
+
+#[tokio::test]
+async fn taking_a_clean_checkout_without_an_own_branch_starts_from_freshly_fetched_origin() {
+    let fake = FakeBuildr::start().await;
+    fake.seed_checkout("ethereumdegen/reclipr", "reclipr");
+    let executor = executor(&fake);
+    let sink = Sink::default();
+    // Another session's unmerged commit is checked out; upstream main moved meanwhile.
+    fake.git("reclipr", &["switch", "--quiet", "-c", &format!("starkbot/{OTHER}")]);
+    std::fs::write(fake.dir("reclipr").join("theirs.txt"), "unmerged\n").unwrap();
+    fake.git("reclipr", &["add", "-A"]);
+    fake.git("reclipr", &["-c", "user.name=t", "-c", "user.email=t@x", "commit", "--quiet", "-m", "Their unmerged work"]);
+    let upstream = fake.upstream_commit("reclipr", "main", "merged.txt", "merged upstream\n");
+    let context = session(Some(fake.workspace), vec![checkout("ethereumdegen/reclipr", "reclipr", None)]);
+    let wrote = run(&executor, &tool("write", json!({"repo":"reclipr","path":"NOTES.md","content":"mine\n"})), &context, &sink).await.unwrap();
+    assert!(!wrote.is_error, "{:?}", wrote.content);
+    assert_eq!(fake.git("reclipr", &["rev-parse", "--abbrev-ref", "HEAD"]), "HEAD", "detached");
+    assert_eq!(fake.git("reclipr", &["rev-parse", "HEAD"]), upstream, "at the freshly fetched origin/main");
+    assert!(!fake.dir("reclipr").join("theirs.txt").exists() && fake.dir("reclipr").join("merged.txt").exists());
+    assert_eq!(wrote.content["checkout_synced"]["sha"], json!(upstream));
+    assert_eq!(wrote.content["checkout_synced"]["previous"], json!(format!("starkbot/{OTHER}")));
+    assert_eq!(fake.requests_to("POST", "/git"), vec![json!({"op":"pull","branch":"main","repo":"reclipr"})]);
+    // The first commit names the session branch on top of that base, without their work.
+    let branch = format!("starkbot/{SESSION}");
+    let committed = run(&executor, &tool("git", json!({"op":"commit","message":"Mine","repo":"reclipr"})), &session(Some(fake.workspace), vec![leased(checkout("ethereumdegen/reclipr", "reclipr", None), SESSION)]), &sink).await.unwrap();
+    assert!(!committed.is_error, "{:?}", committed.content);
+    assert_eq!(fake.git("reclipr", &["log", "--format=%s", &format!("origin/main..{branch}")]), "Mine");
+    // git status shows where the checkout is.
+    let status = run(&executor, &tool("git", json!({"op":"status","repo":"reclipr"})), &context, &sink).await.unwrap();
+    let output = status.content["output"].as_str().unwrap();
+    assert!(output.starts_with(&format!("## {branch}")) && output.contains("HEAD "), "{output}");
+}
+
+#[tokio::test]
+async fn a_failed_base_fetch_refuses_writes_nothing_and_releases_the_lease() {
+    let fake = FakeBuildr::start().await;
+    fake.seed_checkout("ethereumdegen/reclipr", "reclipr");
+    fake.state.lock().unwrap().pull_failure = Some("fatal: unable to access github.com".into());
+    let executor = executor(&fake);
+    let sink = Sink::default();
+    let context = session(Some(fake.workspace), vec![checkout("ethereumdegen/reclipr", "reclipr", None)]);
+    let refused = run(&executor, &tool("write", json!({"repo":"reclipr","path":"NOTES.md","content":"x\n"})), &context, &sink).await.unwrap_err().to_string();
+    assert!(refused.contains("could not update ethereumdegen/reclipr") && refused.contains("origin/main; retry"), "{refused}");
+    assert!(!fake.dir("reclipr").join("NOTES.md").exists());
+    assert_eq!(sink.released.lock().unwrap().clone(), vec!["reclipr".to_owned()]);
+    assert!(sink.synced.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_returning_session_takes_a_clean_tree_back_onto_its_own_branch() {
+    let fake = FakeBuildr::start().await;
+    fake.seed_checkout("ethereumdegen/reclipr", "reclipr");
+    let executor = executor(&fake);
+    let sink = Sink { idle: true, ..Sink::default() };
+    let mine = format!("starkbot/{SESSION}");
+    fake.git("reclipr", &["branch", &mine]);
+    fake.git("reclipr", &["switch", "--quiet", "-c", &format!("starkbot/{OTHER}")]);
+    let context = session(Some(fake.workspace), vec![leased(checkout("ethereumdegen/reclipr", "reclipr", Some(mine.clone())), OTHER)]);
+    let wrote = run(&executor, &tool("write", json!({"repo":"reclipr","path":"NOTES.md","content":"again\n"})), &context, &sink).await.unwrap();
+    assert!(!wrote.is_error, "{:?}", wrote.content);
+    assert_eq!(fake.git("reclipr", &["symbolic-ref", "--short", "HEAD"]), mine);
+    assert!(wrote.content.get("checkout_synced").is_none() && fake.requests_to("POST", "/git").is_empty(), "no fresh-base sync for a returning session");
 }

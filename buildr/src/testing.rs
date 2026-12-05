@@ -43,6 +43,8 @@ pub struct SimState {
     pub pull_requests: Vec<Value>,
     /// Make pull-request creation fail with HTTP 502 and this message (GitHub refusal).
     pub pull_request_refusal: Option<String>,
+    /// Make `git op=pull` fail (exit 1) with this message, as a network error would.
+    pub pull_failure: Option<String>,
     /// GitHub pull requests readable through `GET /workspaces/{id}/pull-request`, in
     /// Buildr's response shape plus `repo` (`owner/name`). Only repositories listed in
     /// `github` are reachable; files' patches define the commentable lines.
@@ -97,6 +99,7 @@ impl FakeBuildr {
             publications: Vec::new(),
             pull_requests: Vec::new(),
             pull_request_refusal: None,
+            pull_failure: None,
             github_pulls: Vec::new(),
             reviews: Vec::new(),
             runs: Vec::new(),
@@ -129,6 +132,16 @@ impl FakeBuildr {
             .lines()
             .map(str::to_owned)
             .collect()
+    }
+    /// Commit `content` to `path` on the simulated GitHub repository's `branch` (as if
+    /// merged upstream after the clone); returns the new commit SHA.
+    pub fn upstream_commit(&self, dir: &str, branch: &str, path: &str, content: &str) -> String {
+        let upstream = upstream_dir(&self.dir(dir));
+        assert!(git(&upstream, &["switch", "--quiet", branch]).status.success());
+        std::fs::write(upstream.join(path), content).unwrap();
+        assert!(git(&upstream, &["add", "-A"]).status.success());
+        assert!(git(&upstream, &["commit", "--quiet", "-m", &format!("Upstream change to {path}")]).status.success());
+        String::from_utf8(git(&upstream, &["rev-parse", "HEAD"]).stdout).unwrap().trim().to_owned()
     }
     /// Requests whose path ends with `suffix`.
     pub fn requests_to(&self, method: &str, suffix: &str) -> Vec<Value> {
@@ -192,6 +205,16 @@ fn create_upstream(dir: &Path, repo: &str) {
     run(&["add", "-A"]);
     run(&["commit", "-m", "Add clip trimming"]);
     run(&["remote", "add", "origin", &format!("https://github.com/{repo}.git")]);
+    // A real clone knows origin/main; GitHub itself is simulated by an upstream clone
+    // beside the workspace that `pull` fetches from (see `FakeBuildr::upstream_commit`).
+    run(&["update-ref", "refs/remotes/origin/main", "refs/heads/main"]);
+    let upstream = upstream_dir(dir);
+    std::fs::create_dir_all(upstream.parent().unwrap()).unwrap();
+    assert!(git(dir, &["clone", "--quiet", ".", upstream.to_str().unwrap()]).status.success());
+}
+/// The simulated GitHub repository of the checkout at `dir`.
+fn upstream_dir(dir: &Path) -> PathBuf {
+    dir.parent().unwrap().join(".upstream").join(dir.file_name().unwrap())
 }
 
 async fn read_request(socket: &mut TcpStream) -> Option<(String, String, Value)> {
@@ -333,6 +356,20 @@ async fn serve(mut socket: TcpStream, workspace: Uuid, state: Arc<Mutex<SimState
                     state.lock().unwrap().pushed.push((dir.to_owned(), branch.clone()));
                     track_push(&local, &branch)
                 }
+                "pull" => {
+                    // Authenticated `git pull --ff-only origin <branch>`, fetched from the
+                    // simulated upstream; `pull_failure` makes it fail like a network error.
+                    let branch = body["branch"].as_str().unwrap_or("main").to_owned();
+                    let failure = state.lock().unwrap().pull_failure.clone();
+                    match failure {
+                        Some(message) => Command::new("/bin/sh").args(["-c", &format!("echo '{message}' >&2; exit 1")]).output().unwrap(),
+                        None => {
+                            let upstream = upstream_dir(&local);
+                            let fetched = git(&local, &["fetch", "--quiet", upstream.to_str().unwrap(), &format!("+refs/heads/{branch}:refs/remotes/origin/{branch}")]);
+                            if fetched.status.success() { git(&local, &["merge", "--ff-only", "--quiet", &format!("refs/remotes/origin/{branch}")]) } else { fetched }
+                        }
+                    }
+                }
                 op => git(&local, &[op]),
             };
             let text = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
@@ -354,6 +391,10 @@ async fn serve(mut socket: TcpStream, workspace: Uuid, state: Arc<Mutex<SimState
                 s.repos.push(json!({"workspace_id":workspace,"dir":dir,"repo_full_name":full_name}));
                 s.pushed.push((dir.clone(), branch.clone()));
                 assert!(track_push(&local, &branch).status.success());
+                // The new GitHub repository, as the simulated upstream later pulls fetch from.
+                let upstream = upstream_dir(&local);
+                std::fs::create_dir_all(upstream.parent().unwrap()).unwrap();
+                assert!(git(&local, &["clone", "--quiet", "--branch", &branch, ".", upstream.to_str().unwrap()]).status.success());
                 let publication = json!({"id":Uuid::new_v4(),"workspace_id":workspace,"dir":dir,"status":"succeeded",
                     "repo_full_name":full_name,"repository_id":s.publications.len() + 1,"html_url":format!("https://github.com/{full_name}"),
                     "branch":branch,"expected_head":head,"observed_remote_sha":head});

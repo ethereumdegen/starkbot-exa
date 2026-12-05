@@ -328,9 +328,22 @@ impl RunRuntime {
             .bind(workspace).bind(&checkout.dir).bind(self.session.id).bind(approved_previous).execute(&mut *tx).await?;
         sqlx::query("UPDATE approvals SET status='consumed' WHERE id=$1").bind(approval_id).execute(&mut *tx).await?;
         let files = adoption.arguments["files"].clone();
+        // Adoption changes no branch or HEAD: say where the tree stands so the model knows its base.
+        let head = changes["head"]["sha"].as_str().unwrap_or("unknown").to_owned();
+        let on = match changes["branch"].as_str() {
+            Some(branch) => format!("branch {} at {head}", store::truncate(branch, 255)),
+            None => format!("a detached HEAD at {head}"),
+        };
+        let base = &changes["base"];
+        let relation = match (base["base"].as_str(), base["known"] == true) {
+            (Some(name), true) => format!("{} commit(s) ahead of and {} behind {name} (as of its last fetch)", base["ahead"], base["behind"]),
+            (Some(name), false) => format!("its relation to {name} is unknown (not fetched)"),
+            _ => "its default branch is unknown".to_owned(),
+        };
         let notice = json!({
             "adopted":true,"repo":label,"dir":checkout.dir,"files":files,"files_total":adoption.arguments["files_total"],
-            "notice":format!("With the user's approval this session now holds checkout {label} (dir {}) together with pre-existing uncommitted changes it did not make{} (listed in files). Review them (git diff, read) before committing: commit them deliberately if they belong to the task, or discard them with bash `git checkout -- <paths>` (deleting untracked files) if they do not.", checkout.dir, approved_previous.map(|holder| format!(", left by session {holder}")).unwrap_or_default()),
+            "branch":changes["branch"],"head":head,"base":base,
+            "notice":format!("With the user's approval this session now holds checkout {label} (dir {}) together with pre-existing uncommitted changes it did not make{} (listed in files). Its branch and HEAD were not changed: it is on {on}, {relation}; a commit builds on that, so check it is the base you want. Review the changes (git diff, read) before committing: commit them deliberately if they belong to the task, or discard them with bash `git checkout -- <paths>` (deleting untracked files) if they do not.", checkout.dir, approved_previous.map(|holder| format!(", left by session {holder}")).unwrap_or_default()),
         });
         sqlx::query("UPDATE tool_invocations SET state='completed',result=$3 WHERE run_id=$1 AND call_id=$2")
             .bind(run).bind(&adoption.id).bind(serde_json::to_value(ToolResult::success(notice.clone()))?).execute(&mut *tx).await?;
@@ -899,6 +912,7 @@ impl Runtime for RunRuntime {
             runtime: self,
             call_id: call.id.clone(),
             cancel: cancel.clone(),
+            synced: std::sync::Mutex::new(None),
         };
         match executor.execute(call, &context, cancel, &sink).await {
             Ok(result) => self.complete(call, with_adoption(result, &adopted)).await,
@@ -947,6 +961,8 @@ struct ToolSink<'a> {
     runtime: &'a RunRuntime,
     call_id: String,
     cancel: CancellationToken,
+    /// This call's `checkout_synced` note, joined to its tool result.
+    synced: std::sync::Mutex<Option<Value>>,
 }
 #[async_trait]
 impl RemoteEvents for ToolSink<'_> {
@@ -1311,6 +1327,32 @@ impl RemoteEvents for ToolSink<'_> {
             json!({"tool_call_id":self.call_id,"workspace_id":workspace_id,"repo":checkout.repo,"dir":checkout.dir,"previous_session_id":checkout.lease_session_id})).await?;
         tx.commit().await?;
         Ok(())
+    }
+    async fn release_own_lease(&self, workspace_id: Uuid, checkout: &Checkout) -> Result<()> {
+        let runtime = self.runtime;
+        let mut tx = runtime.fence.transaction().await?;
+        let released = sqlx::query("UPDATE workspace_checkouts SET lease_session_id=NULL WHERE workspace_id=$1 AND dir=$2 AND lease_session_id=$3")
+            .bind(workspace_id).bind(&checkout.dir).bind(runtime.session.id).execute(&mut *tx).await?.rows_affected();
+        if released == 1 {
+            store::append_event(&mut tx, runtime.fence.run_id, "checkout_lease_released",
+                json!({"tool_call_id":self.call_id,"workspace_id":workspace_id,"repo":checkout.repo,"dir":checkout.dir,"reason":"base_sync_failed"})).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+    async fn checkout_synced(&self, workspace_id: Uuid, note: Value) -> Result<()> {
+        let runtime = self.runtime;
+        let mut tx = runtime.fence.transaction().await?;
+        store::append_event(&mut tx, runtime.fence.run_id, "checkout_synced", json!({
+            "tool_call_id":self.call_id,"workspace_id":workspace_id,"repo":note["repo"],"dir":note["dir"],
+            "base":note["base"],"sha":note["sha"],"previous":note["previous"],
+        })).await?;
+        tx.commit().await?;
+        *self.synced.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(note);
+        Ok(())
+    }
+    fn synced_note(&self) -> Option<Value> {
+        self.synced.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
     async fn lease_holder_idle(&self, holder: Uuid) -> Result<bool> {
         let mut tx = self.runtime.fence.transaction().await?;

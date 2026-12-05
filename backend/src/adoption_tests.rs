@@ -383,3 +383,84 @@ async fn checkout_listings_show_whether_another_sessions_lease_holder_is_idle_or
     assert!(attached.content["message"].as_str().unwrap().contains("asks the user's approval to take them over"));
     drop(fake);f.cleanup().await;
 }
+
+#[tokio::test]
+#[ignore="requires isolated PostgreSQL TEST_DATABASE_URL with CREATEDB/CREATEROLE"]
+async fn adopting_a_dirty_tree_keeps_its_head_and_says_where_it_stands() {
+    let mut f=Fixture::new().await;let fake=FakeBuildr::start().await;
+    let holder=f.session().await;
+    let session=granted_session(&mut f,&fake).await;
+    let(runtime,run)=runtime(&f,session).await;
+    let cloned=result(act(&runtime,&call("clone","repo_clone",json!({"repo":"ethereumdegen/reclipr"}))).await);
+    assert!(!cloned.is_error,"{:?}",cloned.content);
+    // The idle holder left one unmerged commit on its branch, plus uncommitted work.
+    let theirs=format!("starkbot/{holder}");
+    fake.git("reclipr",&["switch","--quiet","-c",&theirs]);
+    std::fs::write(fake.dir("reclipr").join("theirs.txt"),"committed\n").unwrap();
+    fake.git("reclipr",&["add","-A"]);
+    fake.git("reclipr",&["-c","user.name=t","-c","user.email=t@x","commit","--quiet","-m","Their unmerged work"]);
+    std::fs::write(fake.dir("reclipr").join("README.md"),"# uncommitted\n").unwrap();
+    let head=fake.git("reclipr",&["rev-parse","HEAD"]);
+    idle_holder(&f,&fake,holder,"reclipr").await;
+    assert!(matches!(act(&runtime,&write_notes()).await,ToolAction::AwaitingInput(_)));
+    resolve(&f,run,true).await;
+    let wrote=result(act(&runtime,&write_notes()).await);
+    assert!(!wrote.is_error,"{:?}",wrote.content);
+    assert_eq!(fake.git("reclipr",&["symbolic-ref","--short","HEAD"]),theirs,"adoption changes no branch");
+    assert_eq!(fake.git("reclipr",&["rev-parse","HEAD"]),head,"adoption changes no HEAD");
+    let adopted=&wrote.content["adopted_checkout"];
+    let notice=adopted["notice"].as_str().unwrap();
+    assert!(notice.contains(&format!("branch {theirs} at {head}"))&&notice.contains("1 commit(s) ahead of and 0 behind origin/main"),"{notice}");
+    assert_eq!(adopted["base"],json!({"base":"origin/main","known":true,"ahead":1,"behind":0}));
+    assert!(wrote.content.get("checkout_synced").is_none()&&fake.requests_to("POST","/git").is_empty(),"a dirty adoption never syncs");
+    drop(fake);f.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore="requires isolated PostgreSQL TEST_DATABASE_URL with CREATEDB/CREATEROLE"]
+async fn a_failed_base_fetch_refuses_the_call_and_leaves_the_lease_free() {
+    let mut f=Fixture::new().await;let fake=FakeBuildr::start().await;
+    let session=granted_session(&mut f,&fake).await;
+    let(runtime,run)=runtime(&f,session).await;
+    let cloned=result(act(&runtime,&call("clone","repo_clone",json!({"repo":"ethereumdegen/reclipr"}))).await);
+    assert!(!cloned.is_error,"{:?}",cloned.content);
+    fake.state.lock().unwrap().pull_failure=Some("fatal: unable to access github.com".into());
+    let refused=result(act(&runtime,&write_notes()).await);
+    let message=refused.content["error"].as_str().unwrap();
+    assert!(refused.is_error&&message.contains("could not update ethereumdegen/reclipr")&&message.contains("origin/main; retry"),"{message}");
+    assert!(!fake.dir("reclipr").join("NOTES.md").exists());
+    assert_eq!(lease(&f,&fake).await,None,"the lease is released so the next call syncs again");
+    let released:i64=sqlx::query_scalar("SELECT count(*) FROM events WHERE run_id=$1 AND kind='checkout_lease_released'").bind(run).fetch_one(&f.pool).await.unwrap();
+    assert_eq!(released,1);
+    // Once the fetch works, the retried call syncs and writes.
+    fake.state.lock().unwrap().pull_failure=None;
+    let wrote=result(act(&runtime,&call("w2","write",json!({"repo":"reclipr","path":"NOTES.md","content":"task notes\n"}))).await);
+    assert!(!wrote.is_error&&wrote.content["checkout_synced"]["base"]=="origin/main","{:?}",wrote.content);
+    assert_eq!(lease(&f,&fake).await,Some(session));
+    drop(fake);f.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore="requires isolated PostgreSQL TEST_DATABASE_URL with CREATEDB/CREATEROLE"]
+async fn a_returning_session_continues_on_its_own_branch() {
+    let mut f=Fixture::new().await;let fake=FakeBuildr::start().await;
+    let other=f.session().await;
+    let session=granted_session(&mut f,&fake).await;
+    let(runtime,_)=runtime(&f,session).await;
+    let cloned=result(act(&runtime,&call("clone","repo_clone",json!({"repo":"ethereumdegen/reclipr"}))).await);
+    assert!(!cloned.is_error,"{:?}",cloned.content);
+    assert!(!result(act(&runtime,&write_notes()).await).is_error);
+    let committed=result(act(&runtime,&call("c1","git",json!({"op":"commit","message":"Mine","repo":"reclipr"}))).await);
+    assert!(!committed.is_error,"{:?}",committed.content);
+    let mine=format!("starkbot/{session}");
+    // Another (now idle) session took the clean tree to its fresh base meanwhile.
+    fake.git("reclipr",&["switch","--quiet","--detach","origin/main"]);
+    idle_holder(&f,&fake,other,"reclipr").await;
+    let wrote=result(act(&runtime,&call("w2","write",json!({"repo":"reclipr","path":"MORE.md","content":"more\n"}))).await);
+    assert!(!wrote.is_error,"{:?}",wrote.content);
+    assert_eq!(fake.git("reclipr",&["symbolic-ref","--short","HEAD"]),mine);
+    assert_eq!(fake.git("reclipr",&["log","-1","--format=%s"]),"Mine");
+    assert!(wrote.content.get("checkout_synced").is_none());
+    assert_eq!(lease(&f,&fake).await,Some(session));
+    drop(fake);f.cleanup().await;
+}

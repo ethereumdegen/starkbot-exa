@@ -51,6 +51,21 @@ pub trait RemoteEvents: Send + Sync {
     async fn take_checkout_lease(&self, _workspace_id: Uuid, _checkout: &Checkout) -> Result<()> {
         bail!("checkout leases are not supported by this runtime")
     }
+    /// Release this session's own just-taken lease of `checkout` (compare-and-set
+    /// session → none) after its fresh-base sync failed, so the next mutating call
+    /// syncs again instead of building on a stale base.
+    async fn release_own_lease(&self, _workspace_id: Uuid, _checkout: &Checkout) -> Result<()> {
+        Ok(())
+    }
+    /// Record that a checkout was moved to a freshly fetched base for this call
+    /// (event `checkout_synced`); [`RemoteEvents::synced_note`] returns it for the result.
+    async fn checkout_synced(&self, _workspace_id: Uuid, _note: Value) -> Result<()> {
+        Ok(())
+    }
+    /// This call's `checkout_synced` note, joined to its tool result.
+    fn synced_note(&self) -> Option<Value> {
+        None
+    }
     /// Whether `holder` is idle (no queued, running or awaiting-input run and no
     /// unresolved remote effects). Conservatively not idle without durable state.
     async fn lease_holder_idle(&self, _holder: Uuid) -> Result<bool> {
@@ -946,11 +961,23 @@ impl ToolExecutor {
             .default_branch
             .clone()
             .or_else(|| safe_branch(&tree["default_branch"]));
-        let desired = checkout.branch.clone().or_else(|| default.clone());
         let foreign = |branch: &str| {
             branch.starts_with("starkbot/") && Some(branch) != checkout.branch.as_deref()
         };
-        let switch = match (holding, &checkout.branch) {
+        /// What taking (or keeping) the lease does to the shared tree first.
+        enum Move {
+            Stay,
+            /// Check out this session's own branch.
+            Own(String),
+            /// Fresh base: fetch origin/<default> and detach there.
+            Sync(String),
+        }
+        let unknown_default = || format!(
+            "checkout {} is on {}, and its default branch is unknown; inspect it before mutating",
+            checkout.dir,
+            current.unwrap_or("a detached HEAD")
+        );
+        let action = match (holding, &checkout.branch) {
             // A holder whose own branch exists is put back on it from the default or
             // another session's branch (e.g. after an interrupted switch); any other
             // branch means the checkout was moved, which fails verification.
@@ -962,39 +989,100 @@ impl ToolExecutor {
                         current.unwrap_or("a detached HEAD")
                     );
                 }
-                Some(own.clone())
+                Move::Own(own.clone())
             }
-            // The holder may work on any non-session branch until its first commit.
-            (true, _) if !current.is_some_and(foreign) => None,
-            _ if current.is_some() && current == desired.as_deref() => None,
-            (false, _) if desired.is_none() && !current.is_some_and(foreign) => None,
-            _ => Some(desired.clone().with_context(|| format!(
-                "checkout {} is on {}, and its default branch is unknown; inspect it before mutating",
-                checkout.dir,
-                current.unwrap_or("a detached HEAD")
-            ))?),
+            (true, Some(_)) => Move::Stay,
+            // A holder without its own branch keeps its tree (an adopted dirty tree keeps
+            // its HEAD) unless that is clean on another session's branch: then its first
+            // commit would carry their unmerged work, so it gets the fresh base.
+            (true, None) if clean && current.is_some_and(foreign) => {
+                Move::Sync(default.clone().with_context(unknown_default)?)
+            }
+            (true, None) => Move::Stay,
+            // Taking a clean tree: a returning session continues on its own branch; any
+            // other starts from the freshly fetched default branch, never from whatever
+            // HEAD the previous holder left (its unmerged commits).
+            (false, Some(own)) if current == Some(own.as_str()) => Move::Stay,
+            (false, Some(own)) => Move::Own(own.clone()),
+            (false, None) => Move::Sync(default.clone().with_context(unknown_default)?),
         };
-        if let Some(branch) = switch.as_deref().filter(|_| !clean) {
+        if let Move::Own(branch) = &action
+            && !clean
+        {
             bail!(
                 "checkout {label} (dir {}) has uncommitted changes on {} and cannot be switched to {branch}; commit or discard them first",
                 checkout.dir,
                 current.unwrap_or("a detached HEAD")
             );
         }
-        if holding && switch.is_none() {
+        if holding && matches!(action, Move::Stay) {
             return Ok((checkout.dir.clone(), checkout));
         }
         self.dispatching(call, Some(id), cancel, sink).await?;
         if !holding {
             sink.take_checkout_lease(id, checkout).await?;
         }
-        if let Some(branch) = switch {
-            // Verified clean just now and serialized by the lease: no work can be lost.
-            self.client.switch_checkout(id, checkout, &branch).await.with_context(|| {
-                format!("this session now holds the working-tree lease of checkout {}, but switching it to {branch} failed and nothing was written; repeating the call retries the switch", checkout.dir)
-            })?;
+        match action {
+            Move::Stay => {}
+            Move::Own(branch) => {
+                // Verified clean just now and serialized by the lease: no work can be lost.
+                self.client.switch_checkout(id, checkout, &branch).await.with_context(|| {
+                    format!("this session now holds the working-tree lease of checkout {}, but switching it to {branch} failed and nothing was written; repeating the call retries the switch", checkout.dir)
+                })?;
+            }
+            Move::Sync(base) => self.sync_base(id, checkout, current, &base, sink).await?,
         }
         Ok((checkout.dir.clone(), checkout))
+    }
+    /// Move a clean checkout this session now holds to the freshly fetched
+    /// `origin/<base>` on a detached HEAD (its first commit names the session branch):
+    /// switch to the local default branch, fast-forward it with Buildr's authenticated
+    /// `pull`, then detach at `origin/<base>`. Any definite failure releases the lease
+    /// again and refuses the call, so nothing is ever built on a stale base.
+    async fn sync_base(
+        &self,
+        id: Uuid,
+        checkout: &Checkout,
+        current: Option<&str>,
+        base: &str,
+        sink: &dyn RemoteEvents,
+    ) -> Result<()> {
+        let label = checkout.label();
+        let synced = async {
+            if current != Some(base) {
+                self.client.switch_checkout(id, checkout, base).await?;
+            }
+            let pulled = self
+                .client
+                .request("POST", &format!("/api/v1/workspaces/{id}/git"), Some(&json!({"op":"pull","branch":base,"repo":checkout.dir})))
+                .await?;
+            if pulled["exit_code"] != 0 {
+                bail!(
+                    "git pull exited {}: {}",
+                    pulled["exit_code"],
+                    pulled["output"].as_str().unwrap_or_default().chars().take(500).collect::<String>()
+                );
+            }
+            self.client.sync_checkout_base(id, checkout, base).await
+        }
+        .await;
+        let data = match synced {
+            Ok(data) => data,
+            // An interrupted pull may still be running: keep the lease and stay fenced.
+            Err(error) if error.downcast_ref::<IndeterminateError>().is_some() => return Err(error),
+            Err(error) => {
+                sink.release_own_lease(id, checkout).await?;
+                bail!(
+                    "could not update {label} (dir {}) to origin/{base}; retry ({error}). Nothing was written and the checkout's lease was released",
+                    checkout.dir
+                );
+            }
+        };
+        sink.checkout_synced(id, json!({
+            "repo":label,"dir":checkout.dir,"base":format!("origin/{base}"),"sha":data["head"]["sha"],
+            "previous":current,
+            "message":format!("This session had no branch in {label}, so the checkout was moved to the freshly fetched origin/{base} (detached HEAD); your first commit creates your session branch from it."),
+        })).await
     }
     /// The permission `call` needs in its resolved `context`, used for the policy and
     /// exact-action approval decision. `workspace_create` attaching to the bot's existing
@@ -2042,6 +2130,12 @@ impl ToolExecutor {
         result: ToolResult,
         sink: &dyn RemoteEvents,
     ) -> Result<ToolResult> {
+        let mut result = result;
+        if let Some(synced) = sink.synced_note()
+            && let Some(object) = result.content.as_object_mut()
+        {
+            object.insert("checkout_synced".into(), synced);
+        }
         sink.checkpoint(
             json!({"tool_call_id":call.id,"workspace_id":id,"phase":"completed","result":result}),
         )
@@ -2626,7 +2720,9 @@ impl ToolExecutor {
 /// programs disabled. `rev` is pre-validated to a strict revision charset.
 fn safe_git_read(op: &str, limit: Option<usize>, rev: Option<&str>) -> String {
     let operation = match op {
-        "status" => "status --porcelain=v1 --untracked-files=normal".to_owned(),
+        // The `## branch...origin/branch [ahead N, behind M]` header (or `## HEAD (no
+        // branch)`) plus the exact HEAD: a checkout is not necessarily on its default branch.
+        "status" => format!("status --porcelain=v1 --branch --untracked-files=normal && {SAFE_GIT} log -1 --no-decorate --no-show-signature --format='HEAD %H'"),
         "log" => format!(
             "log -n {} --no-decorate --no-show-signature --format=%H%x09%aI%x09%an%x09%s",
             limit.unwrap_or(10)

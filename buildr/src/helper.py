@@ -220,10 +220,47 @@ def changes_state(root, a):
                     digest.update(chunk)
         elif stat.S_ISLNK(info.st_mode):
             digest.update(os.readlink(path))
+    result['base'] = base_relation(a.get('default_branch'))
     result['clean'] = not entries
     result['files'] = entries[:200]
     result['files_total'] = len(entries)
     result['fingerprint'] = digest.hexdigest()
+    return result
+
+def valid_branch(branch):
+    return isinstance(branch, str) and branch and not branch.startswith('-') \
+        and git('check-ref-format', '--branch', branch).returncode == 0
+
+def base_relation(branch):
+    # Where HEAD stands relative to origin/<default branch> as of the last fetch:
+    # commits HEAD has that the base lacks (ahead) and the reverse (behind).
+    if not valid_branch(branch):
+        return None
+    base = 'refs/remotes/origin/' + branch
+    counts = git('rev-list', '--left-right', '--count', base + '...HEAD')
+    if counts.returncode:
+        return {'base': 'origin/' + branch, 'known': False}
+    behind, ahead = (int(n) for n in counts.stdout.split())
+    return {'base': 'origin/' + branch, 'known': True, 'ahead': ahead, 'behind': behind}
+
+def sync_base(root, a):
+    # Put a clean shared tree on a detached HEAD at origin/<default branch>, freshly
+    # fetched by the caller, so a session without its own branch starts from the
+    # current base and not from another session's unmerged commits. Called only while
+    # the calling session holds the checkout's lease; never discards anything.
+    branch = a.get('branch')
+    if not a.get('repo') or not valid_branch(branch):
+        refuse('invalid_branch', 'a valid default branch is required')
+    verify(root, {'repo': a['repo']})
+    if not working_tree_clean():
+        refuse('dirty_tree', 'the working tree has uncommitted changes')
+    base = 'refs/remotes/origin/' + branch
+    if git('rev-parse', '--verify', '--quiet', base + '^{commit}').returncode:
+        refuse('missing_base', 'origin/' + branch + ' is not known in this checkout')
+    if git('switch', '--detach', base).returncode:
+        refuse('switch_failed', 'could not check out origin/' + branch)
+    result = verify(root, {'repo': a['repo']})
+    result['base'] = 'origin/' + branch
     return result
 
 def switch_branch(root, a):
@@ -543,6 +580,8 @@ def run(q):
             return changes_state(root, a)
         if op == 'switch':
             return switch_branch(root, a)
+        if op == 'sync_base':
+            return sync_base(root, a)
         if op == 'skills':
             return skills_index(root)
         if op == 'skill_read':

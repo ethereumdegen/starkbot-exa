@@ -200,20 +200,27 @@ async fn bot_sessions_share_one_workspace_with_working_tree_leases_and_per_sessi
     assert_eq!(fake.git("reclipr",&["symbolic-ref","--short","HEAD"]),branch_a);
     finish(&f,run).await;
 
-    // Now B takes the lease; the tree leaves A's branch for the default branch, and B's
-    // first commit puts it on B's own branch.
+    // Now B takes idle A's clean lease. The tree sits on A's branch with A's unmerged
+    // commit, and main moved upstream: before B's write, the tree moves to the freshly
+    // fetched origin/main (detached), and B's first commit puts it on B's own branch.
+    let upstream=fake.upstream_commit("reclipr","main","UPSTREAM.md","merged elsewhere\n");
     let (runtime,run)=start(&f,b).await;
     let wrote=completed(&runtime,"write","write",json!({"repo":"reclipr","path":"B.md","content":"B\n"})).await;
     assert!(!wrote.is_error,"{:?}",wrote.content);
     assert_eq!(lease(&f,workspace).await,Some(b));
-    assert_eq!(fake.git("reclipr",&["symbolic-ref","--short","HEAD"]),"main");
+    assert_eq!(fake.git("reclipr",&["rev-parse","--abbrev-ref","HEAD"]),"HEAD","detached");
+    assert_eq!(fake.git("reclipr",&["rev-parse","HEAD"]),upstream);
+    assert!(fake.dir("reclipr").join("UPSTREAM.md").exists()&&!fake.dir("reclipr").join("NOTES.md").exists(),"A's unmerged work is not B's base");
+    assert_eq!((&wrote.content["checkout_synced"]["base"],&wrote.content["checkout_synced"]["sha"]),(&json!("origin/main"),&json!(upstream)));
+    let synced:Value=sqlx::query_scalar("SELECT data FROM events WHERE run_id=$1 AND kind='checkout_synced'").bind(run).fetch_one(&f.pool).await.unwrap();
+    assert_eq!((&synced["dir"],&synced["base"],&synced["sha"],&synced["previous"]),(&json!("reclipr"),&json!("origin/main"),&json!(upstream),&json!(branch_a)));
     let acquired:Value=sqlx::query_scalar("SELECT data FROM events WHERE run_id=$1 AND kind='checkout_lease_acquired'").bind(run).fetch_one(&f.pool).await.unwrap();
     assert_eq!(acquired["previous_session_id"],json!(a));
     let committed=completed(&runtime,"commit","git",json!({"op":"commit","message":"B notes","repo":"reclipr"})).await;
     assert!(!committed.is_error,"{:?}",committed.content);
     assert_eq!(fake.git("reclipr",&["symbolic-ref","--short","HEAD"]),branch_b);
     assert_eq!(fake.git("reclipr",&["log","-1","--format=%s",&branch_a]),"A notes");
-    assert_eq!(fake.git("reclipr",&["log","-2","--format=%s",&branch_b]),"B notes\nAdd clip trimming","branches stay per session");
+    assert_eq!(fake.git("reclipr",&["log","-3","--format=%s",&branch_b]),"B notes\nUpstream change to UPSTREAM.md\nAdd clip trimming","branches stay per session, on the fresh base");
     let branches:Vec<(Uuid,String)>=sqlx::query_as("SELECT session_id,branch FROM checkout_branches WHERE workspace_id=$1 ORDER BY created_at").bind(workspace).fetch_all(&f.pool).await.unwrap();
     assert_eq!(branches,vec![(a,branch_a.clone()),(b,branch_b.clone())]);
     finish(&f,run).await;
