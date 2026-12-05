@@ -1,10 +1,10 @@
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Link, useLocation, useParams } from 'react-router-dom';
 import { z } from 'zod';
-import { api, ApiError, errorText, serverOrigin, uuid } from './transport';
+import { api, ApiError, errorText, INSTANCE, serverOrigin, uuid } from './transport';
 import { boardListSchema, boardSnapshot, channelListSchema, channelSnapshot, date, memberSchema, messageSchema, sessionSchema, type ChatMessage } from './models';
-import { ErrorNotice, Loading, useAction, useMobileNavigation, useProjectNavigate, useProjectScope, useResource } from './state';
-import { useProject } from './Projects';
+import { API, ErrorNotice, Loading, useAction, useMobileNavigation, useMountedNavigate, useResource, useWorkspace } from './state';
+import { BotSelect } from './Bots';
 import { ChatComposer } from './ChatComposer';
 import { ChatNavigation, ChatSearch } from './ChatNavigation';
 import './Chat.css';
@@ -30,20 +30,20 @@ function initials(name:string) { return name.trim().split(/\s+/).slice(0,2).map(
 const retainedSends = new Map<string, Record<string, Pending[]>>();
 
 export function ChatPage() {
-  const {projectId,base,command,canWrite,me}=useProjectScope();
-  const sendScope = JSON.stringify([serverOrigin(),projectId,me.user.id]);
+  const {command,canWrite,me}=useWorkspace();
+  const sendScope = JSON.stringify([serverOrigin(),me.user.id]);
   const {channelId} = useParams();
-  const navigate = useProjectNavigate();const location=useLocation();
-  const project = useProject();
-  const members = useResource(`${base}/members`, membersSchema);
-  const channels = useResource(`${base}/channels?limit=100`, channelListSchema, 'project', projectId, 'channels');
+  const navigate = useMountedNavigate();const location=useLocation();
+  const members = useResource(`${API}/members`, membersSchema);
+  const channels = useResource(`${API}/channels?limit=100`, channelListSchema, 'instance', INSTANCE, 'channels');
+  const [starting,setStarting] = useState<{message?:ChatMessage}>();
   const [drawer,setDrawer] = useState(false);
   const [search,setSearch] = useState(false);
   const [activeChannel,setActiveChannel]=useState<z.infer<typeof channelSnapshot>['channel']>();
   const directory=channels.data?.channels||[];
   const visibleChannels=activeChannel&&activeChannel.id===channelId&&!directory.some(channel=>channel.id===channelId)?[activeChannel,...directory]:directory;
   // Memory only, like composer drafts: retained sends survive leaving Chat for Tasks or
-  // Agent Chat, never cross server/account/project, and disappear on reload. The store is
+  // Agent Chat, never cross server/account, and disappear on reload. The store is
   // authoritative because a send can still settle after this page unmounts.
   const [pending,setPending] = useState<Record<string,Pending[]>>(() => retainedSends.get(sendScope) || {});
   useEffect(() => { setPending(retainedSends.get(sendScope) || {}); }, [sendScope]);
@@ -55,31 +55,32 @@ export function ChatPage() {
     setPending(next);
   }, [sendScope]);
   const action = useAction();
+  const general = (directory.find(channel => channel.is_default) || directory[0])?.id;
   useEffect(() => {
-    if (!channelId) navigate({pathname:`/projects/${projectId}/chat/${project.channel_id}`,search:location.search,hash:location.hash}, {replace:true});
-  }, [channelId,projectId,project.channel_id,navigate,location.search,location.hash]);
-  const newSession = async (message?:ChatMessage) => {
+    if (!channelId && general) navigate({pathname:`/chat/${general}`,search:location.search,hash:location.hash}, {replace:true});
+  }, [channelId,general,navigate,location.search,location.hash]);
+  const newSession = async (botId:string, message?:ChatMessage) => {
     const name = visibleChannels.find(channel => channel.id === message?.channel_id)?.name || 'chat';
     const state = message ? {context:`From #${name}, ${message.author_name}:\n${message.body}`,chatMessage:message.id} : undefined;
-    const created = await api(`${base}/sessions`,'POST',{},undefined,sessionSchema);
-    navigate(`/projects/${created.project_id}/agent/${created.id}`, {state});
+    const created = await api(`${API}/bots/${botId}/sessions`,'POST',{},undefined,sessionSchema);
+    navigate(`/bots/${created.bot_id}/agent/${created.id}`, {state});
   };
   return <main className="workspace chat-workspace">
     <ChatNavigation channels={visibleChannels} channelId={channelId}
       error={channels.error || action.error} hasMore={channels.hasMore} busy={action.busy} loading={channels.loading}
       onLoadMore={() => void action.run(channels.loadMore)}
-      onNewSession={() => void action.run(() => newSession())}
+      onNewSession={() => setStarting({})}
       onCreate={async name => {
-        const result = await command('channel.create', projectId, {name});
+        const result = await command('channel.create', INSTANCE, {name});
         await channels.refresh();
-        if (result.channel) navigate(`/projects/${projectId}/chat/${result.channel.id}`);
+        if (result.channel) navigate(`/chat/${result.channel.id}`);
       }} open={drawer} onClose={() => setDrawer(false)}/>
     {channelId ? <ChatRoom key={channelId} channelId={channelId} members={members.data || []} onChannel={setActiveChannel}
       pending={pending[channelId] || []}
       setPending={update => updatePending(channelId,update)}
       paused={drawer || search} channelsOpen={drawer} onChannels={() => setDrawer(true)} onSearch={() => setSearch(true)}
       onRead={() => void channels.refresh().catch(() => {})}
-      onAgent={message => action.run(() => newSession(message))}/>
+      onAgent={message => setStarting({message})}/>
       : <section className="chat-main"><header className="chat-header">
         <button id="chat-channels-toggle" className="chat-mobile-channels" aria-controls="chat-channel-navigation" aria-expanded={drawer} onClick={() => setDrawer(true)}>Channels</button>
         <div className="chat-heading"><h1>Team chat</h1><p>A shared room for your team.</p></div>
@@ -87,19 +88,20 @@ export function ChatPage() {
     {search && <ChatSearch channels={visibleChannels} onClose={() => setSearch(false)}
       onJump={message => {
         setSearch(false);
-        navigate(`/projects/${projectId}/chat/${message.channel_id}#message-${message.id}`);
+        navigate(`/chat/${message.channel_id}#message-${message.id}`);
       }}/>}
+    {starting && <NewSessionDialog message={starting.message} error={action.error} busy={action.busy} close={() => { setStarting(undefined); action.setError(''); }} start={botId => void action.run(() => newSession(botId, starting.message))}/>}
   </main>;
 }
 
 function ChatRoom({channelId,members,pending,setPending,paused,channelsOpen,onChannels,onSearch,onRead,onAgent,onChannel}:{
   channelId:string;members:Member[];pending:Pending[];setPending:(update:(values:Pending[])=>Pending[])=>void;
-  paused:boolean;channelsOpen:boolean;onChannels:()=>void;onSearch:()=>void;onRead:()=>void;onAgent:(message:ChatMessage)=>Promise<unknown>;onChannel:(channel:z.infer<typeof channelSnapshot>['channel'])=>void;
+  paused:boolean;channelsOpen:boolean;onChannels:()=>void;onSearch:()=>void;onRead:()=>void;onAgent:(message:ChatMessage)=>void;onChannel:(channel:z.infer<typeof channelSnapshot>['channel'])=>void;
 }) {
-  const {projectId,base,realtime,command,canWrite,me,admin}=useProjectScope();
+  const {realtime,command,canWrite,me,admin}=useWorkspace();
   const mobile = useMobileNavigation();
   const location = useLocation();
-  const channel = useResource(`${base}/channels/${channelId}`, channelSnapshot, 'channel', channelId);
+  const channel = useResource(`${API}/channels/${channelId}`, channelSnapshot, 'channel', channelId);
   useEffect(()=>{if(channel.data)onChannel(channel.data.channel);},[channel.data,onChannel]);
   const [history,setHistory] = useState<ChatMessage[]>([]);
   const [hasMore,setHasMore] = useState(false);
@@ -172,7 +174,7 @@ function ChatRoom({channelId,members,pending,setPending,paused,channelsOpen,onCh
       let more = snapshot.has_more ?? loaded.length >= 50;
       const read = snapshot.channel.read_position || '0';
       while (more && loaded.length && BigInt(loaded[0].position) > BigInt(read)) {
-        const page = await api(`${base}/channels/${channelId}/messages?before=${loaded[0].position}`, 'GET', undefined, abort.signal, historySchema);
+        const page = await api(`${API}/channels/${channelId}/messages?before=${loaded[0].position}`, 'GET', undefined, abort.signal, historySchema);
         if (!live) return;
         loaded = mergeMessages(page.messages, loaded);
         more = page.has_more ?? page.messages.length >= 50;
@@ -189,7 +191,7 @@ function ChatRoom({channelId,members,pending,setPending,paused,channelsOpen,onCh
     };
     void initialize().catch(reason => { if (live) action.setError(errorText(reason)); });
     return () => { live = false; abort.abort(); };
-  }, [snapshot?.channel.id,initialAttempt,base,channelId,me.user.id]);
+  }, [snapshot?.channel.id,initialAttempt,channelId,me.user.id]);
 
   useEffect(() => {
     if (snapshot && initialized.current) setHistory(current => mergeMessages(current,snapshot.messages));
@@ -292,7 +294,7 @@ function ChatRoom({channelId,members,pending,setPending,paused,channelsOpen,onCh
       let loaded = messages;
       let more = hasMore;
       while (more && loaded.length && !loaded.some(message => message.id === id)) {
-        const page = await api(`${base}/channels/${channelId}/messages?before=${loaded[0].position}`, 'GET', undefined, abort.signal, historySchema);
+        const page = await api(`${API}/channels/${channelId}/messages?before=${loaded[0].position}`, 'GET', undefined, abort.signal, historySchema);
         if (!live) return;
         loaded = mergeMessages(page.messages,loaded);
         more = page.has_more ?? page.messages.length >= 50;
@@ -306,7 +308,7 @@ function ChatRoom({channelId,members,pending,setPending,paused,channelsOpen,onCh
     };
     void open().catch(reason => { if (live) action.setError(errorText(reason)); }).finally(() => { if (live) setLocating(false); });
     return () => { live = false; abort.abort(); };
-  }, [location.hash,location.key,ready,base,channelId]);
+  }, [location.hash,location.key,ready,channelId]);
 
   // Read cursors advance only through messages whose bottom has entered the
   // visible transcript. Hidden tabs, dialogs and offscreen tails aren't reads.
@@ -359,7 +361,7 @@ function ChatRoom({channelId,members,pending,setPending,paused,channelsOpen,onCh
     if (!messages.length || loadingHistory) return;
     setLoadingHistory(true);
     try {
-      const page = await api(`${base}/channels/${channelId}/messages?before=${messages[0].position}`, 'GET', undefined, undefined, historySchema);
+      const page = await api(`${API}/channels/${channelId}/messages?before=${messages[0].position}`, 'GET', undefined, undefined, historySchema);
       const node = viewport.current;
       const visible = node && [...node.querySelectorAll<HTMLElement>('[data-position]')].find(element => element.getBoundingClientRect().bottom > node.getBoundingClientRect().top);
       if (node && visible) anchor.current = {id:visible.id.replace('message-',''),offset:visible.getBoundingClientRect().top-node.getBoundingClientRect().top};
@@ -380,17 +382,17 @@ function ChatRoom({channelId,members,pending,setPending,paused,channelsOpen,onCh
     }
   };
   const copyLink = async (message:ChatMessage) => {
-    await navigator.clipboard.writeText(`${serverOrigin()}/projects/${projectId}/chat/${channelId}#message-${message.id}`);
+    await navigator.clipboard.writeText(`${serverOrigin()}/chat/${channelId}#message-${message.id}`);
     setCopyStatus(`Link copied for ${message.author_name}'s message.`);
   };
-  const names = Object.keys(presence).map(id => members.find(member => member.user_id === id)?.display_name || 'Teammate');
-  const typing = Object.entries(presence).filter(([,person]) => person.typingUntil > Date.now()).map(([id]) => members.find(member => member.user_id === id)?.display_name || 'Teammate');
+  const names = Object.keys(presence).map(id => members.find(member => member.id === id)?.display_name || 'Teammate');
+  const typing = Object.entries(presence).filter(([,person]) => person.typingUntil > Date.now()).map(([id]) => members.find(member => member.id === id)?.display_name || 'Teammate');
   const unreadBelow = !atBottom ? messages.filter(message => BigInt(message.position) > BigInt(readPosition.current) && message.author_id !== me.user.id && !message.deleted_at).length : 0;
   return <section className="chat-main">
     <header className="chat-header">
       <button id="chat-channels-toggle" className="chat-mobile-channels" aria-controls="chat-channel-navigation" aria-expanded={channelsOpen} onClick={onChannels}>Channels</button>
       <div className="chat-heading"><h1>{snapshot ? `# ${snapshot.channel.name}` : 'Team chat'}</h1>
-        <p>{names.length ? names.join(', ') : 'Project conversation'}</p>
+        <p>{names.length ? names.join(', ') : 'Team conversation'}</p>
       </div>
       <button id="chat-search-toggle" aria-haspopup="dialog" onClick={onSearch}>Search</button>
     </header>
@@ -422,7 +424,7 @@ function ChatRoom({channelId,members,pending,setPending,paused,channelsOpen,onCh
                   <MessageActions message={message} mobile={mobile} canWrite={canWrite} canEdit={message.author_id === me.user.id || admin}
                     onReply={() => setReply(message)} onCopy={() => void action.run(() => copyLink(message))}
                     onEdit={() => { setEditing(message); setEditBody(message.body); }} onLink={() => setLinking(message)}
-                    onAgent={() => void onAgent(message)} busy={action.busy}
+                    onAgent={() => onAgent(message)} busy={action.busy}
                     onDelete={() => {
                       if (confirm('Delete this message?')) void action.run(async () => {
                         const result = await command('chat.delete',channelId,{message_id:message.id,expected_version:message.version});
@@ -462,7 +464,7 @@ function ChatRoom({channelId,members,pending,setPending,paused,channelsOpen,onCh
           typingAt.current = Date.now();
           realtime?.send({type:'typing',stream:'channel',resource_id:channelId,data:{name:me.user.display_name}});
         }
-      }}/> : !canWrite && <p className="chat-readonly">You have read-only access to this project.</p>}
+      }}/> : !canWrite && <p className="chat-readonly">You have read-only access to this workspace.</p>}
     <span className="chat-copy-status" role="status">{copyStatus}</span>
     {editing && <div className="modal-backdrop"><section className="modal" role="dialog" aria-modal="true" aria-label="Edit message">
       <h2>Edit message</h2><ErrorNotice message={action.error}/><label>Your draft<textarea autoFocus value={editBody} onChange={event => setEditBody(event.target.value)} maxLength={32000}/></label>
@@ -556,18 +558,29 @@ function MessageActions({message,mobile,canWrite,canEdit,onReply,onCopy,onEdit,o
   </div>;
 }
 
+/** Starts an Agent Chat session on a chosen bot, optionally carrying a chat message as context. */
+function NewSessionDialog({message,error,busy,close,start}:{message?:ChatMessage;error:string;busy:boolean;close:()=>void;start:(botId:string)=>void}) {
+  const [bot,setBot]=useState('');
+  return <div className="modal-backdrop"><section className="modal" role="dialog" aria-modal="true" aria-label="Start an Agent Chat session">
+    <h2>New Agent Chat session</h2>
+    <p className="muted">{message?`The session opens with ${message.author_name}'s message as a draft. Nothing is sent until you start a turn.`:'Sessions belong to a bot and are shared with the whole team.'}</p>
+    <ErrorNotice message={error}/>
+    <form onSubmit={e=>{e.preventDefault();start(bot);}}><BotSelect value={bot} onChange={setBot}/><button className="primary" disabled={busy||!bot}>Start session</button></form>
+    <button onClick={close}>Cancel</button>
+  </section></div>;
+}
 function MessageLinks({message,close}:{message:ChatMessage;close:()=>void}) {
-  const {base,projectId,command}=useProjectScope();const navigate=useProjectNavigate();
-  const boards=useResource(`${base}/boards?limit=100`,boardsSchema,undefined,undefined,'boards');
-  const sessions=useResource(`${base}/sessions?limit=100`,sessionsSchema,undefined,undefined,'id');
-  const [board,setBoard]=useState('');const [session,setSession]=useState('');
+  const {command}=useWorkspace();const navigate=useMountedNavigate();
+  const boards=useResource(`${API}/boards?limit=100`,boardsSchema,undefined,undefined,'boards');
+  const [board,setBoard]=useState('');const [bot,setBot]=useState('');const [session,setSession]=useState('');
+  const sessions=useResource(bot?`${API}/bots/${bot}/sessions?limit=100`:null,sessionsSchema,undefined,undefined,'id');
   const [createdTask,setCreatedTask]=useState<{id:string;boardId:string}>();
   const [title,setTitle]=useState(message.body.slice(0,100));const action=useAction();const contextCommand=useRef(uuid());
   return <div className="modal-backdrop"><section className="modal" role="dialog" aria-modal="true" aria-label="Message task links">
     <h2>Connect this conversation</h2>
     <ErrorNotice message={action.error||boards.error||sessions.error}/><Loading loading={boards.loading||sessions.loading}/>
     <form onSubmit={e=>{e.preventDefault();void action.run(async()=>{
-      const target=await api(`${base}/boards/${encodeURIComponent(board)}`,'GET',undefined,undefined,boardSnapshot);
+      const target=await api(`${API}/boards/${encodeURIComponent(board)}`,'GET',undefined,undefined,boardSnapshot);
       const result=await command('note.create',target.board.id,{title,body:message.body});
       if(!result.note)throw new Error('Server did not return the created task');
       await command('link.create',target.board.id,{note_id:result.note.id,chat_message_id:message.id});
@@ -581,14 +594,15 @@ function MessageLinks({message,close}:{message:ChatMessage;close:()=>void}) {
       {boards.hasMore&&<button type="button" onClick={()=>void action.run(boards.loadMore)}>Load more boards</button>}
       <button disabled={action.busy||!board}>Create task from message</button>
     </form>
-    {createdTask&&<Link to={`/projects/${projectId}/tasks/${createdTask.boardId}?note=${createdTask.id}`}>Open created task</Link>}
+    {createdTask&&<Link to={`/tasks/${createdTask.boardId}?note=${createdTask.id}`}>Open created task</Link>}
     <form onSubmit={e=>{e.preventDefault();void action.run(async()=>{
-      const target=await api(`${base}/sessions/${encodeURIComponent(session)}`,'GET',undefined,undefined,sessionSchema);
-      await api(`${base}/sessions/${target.id}/messages`,'POST',{message:`Selected chat context (${message.id}):\n${message.body}`,command_id:contextCommand.current});
-      close();navigate(`/projects/${projectId}/agent/${target.id}`);
+      const target=await api(`${API}/bots/${bot}/sessions/${encodeURIComponent(session)}`,'GET',undefined,undefined,sessionSchema);
+      await api(`${API}/bots/${target.bot_id}/sessions/${target.id}/messages`,'POST',{message:`Selected chat context (${message.id}):\n${message.body}`,command_id:contextCommand.current});
+      close();navigate(`/bots/${target.bot_id}/agent/${target.id}`);
     });}}>
+      <BotSelect value={bot} onChange={value=>{setBot(value);setSession('');contextCommand.current=uuid();}} label="Agent's bot"/>
       <label>Send selected context to existing agent<select required value={session} onChange={e=>{setSession(e.target.value);contextCommand.current=uuid();}}>
-        <option value="">Select idle session</option>{sessions.data?.map(item=><option value={item.id} key={item.id}>{item.title}</option>)}
+        <option value="">Select idle session</option>{sessions.data?.map(item=><option value={item.id} key={item.id}>{item.title||'Untitled session'}</option>)}
       </select></label>
       <p className="muted">This explicitly starts a turn and may incur model costs. Busy sessions reject direct turns; queue from Agent instead.</p>
       <button disabled={action.busy||!session}>Send context and start turn</button>
@@ -598,12 +612,12 @@ function MessageLinks({message,close}:{message:ChatMessage;close:()=>void}) {
   </section></div>;
 }
 function AttachMessageTask({message}:{message:ChatMessage}) {
-  const {base,projectId,command}=useProjectScope();const [id,setId]=useState('');
+  const {command}=useWorkspace();const [id,setId]=useState('');
   const [linked,setLinked]=useState<{id:string;board:string}>();const action=useAction();
   return <section><h3>Attach to an existing task</h3><ErrorNotice message={action.error}/><form onSubmit={e=>{e.preventDefault();void action.run(async()=>{
-    const detail=await api(`${base}/notes/${encodeURIComponent(id)}`,'GET',undefined,undefined,z.object({note:z.object({id:z.string().uuid(),board_id:z.string().uuid()})}));
-    const target=await api(`${base}/boards/${detail.note.board_id}`,'GET',undefined,undefined,boardSnapshot);
+    const detail=await api(`${API}/notes/${encodeURIComponent(id)}`,'GET',undefined,undefined,z.object({note:z.object({id:z.string().uuid(),board_id:z.string().uuid()})}));
+    const target=await api(`${API}/boards/${detail.note.board_id}`,'GET',undefined,undefined,boardSnapshot);
     await command('link.create',target.board.id,{note_id:detail.note.id,chat_message_id:message.id});
     setLinked({id:detail.note.id,board:target.board.id});
-  });}}><label>Task ID<input required value={id} onChange={e=>setId(e.target.value)}/></label><button disabled={action.busy}>Link message to task</button></form>{linked&&<Link to={`/projects/${projectId}/tasks/${linked.board}?note=${linked.id}`}>Open linked task</Link>}</section>;
+  });}}><label>Task ID<input required value={id} onChange={e=>setId(e.target.value)}/></label><button disabled={action.busy}>Link message to task</button></form>{linked&&<Link to={`/tasks/${linked.board}?note=${linked.id}`}>Open linked task</Link>}</section>;
 }

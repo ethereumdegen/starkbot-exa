@@ -1,4 +1,4 @@
-//! Spice adapter for a bot's Agent Chat over the public project API. Each
+//! Spice adapter for a bot's Agent Chat over the public v3 API. Each
 //! attempt is a fresh session; follow-ups continue that session; approvals
 //! are resolved exactly as the suite's JSON says.
 use crate::{
@@ -76,7 +76,7 @@ impl BotAgent {
         };
         let session: Session = self
             .api
-            .request("POST", "/sessions", Some(serde_json::to_value(&create)?))
+            .request("POST", &format!("/bots/{}/sessions", self.bot_id), Some(serde_json::to_value(&create)?))
             .await
             .context("create eval session")?;
         record.session_id = Some(session.id);
@@ -89,7 +89,7 @@ impl BotAgent {
                 .api
                 .request(
                     "PATCH",
-                    &format!("/sessions/{}", session.id),
+                    &format!("/bots/{}/sessions/{}", self.bot_id, session.id),
                     Some(json!({"mode": case.mode})),
                 )
                 .await
@@ -105,7 +105,7 @@ impl BotAgent {
                 .api
                 .request(
                     "POST",
-                    &format!("/sessions/{}/messages", session.id),
+                    &format!("/bots/{}/sessions/{}/messages", self.bot_id, session.id),
                     Some(serde_json::to_value(Input {
                         message,
                         command_id: Some(Uuid::new_v4()),
@@ -115,6 +115,7 @@ impl BotAgent {
                 .context("send eval message")?;
             let mut guard = CancelOnDrop {
                 api: self.api.clone(),
+                bot: self.bot_id,
                 run: Some(accepted.run_id),
             };
             let (run, plan) = self
@@ -128,7 +129,7 @@ impl BotAgent {
                 status: run.status.as_str().into(),
                 error: run.error.clone(),
             });
-            let events = self.api.trace(run.id).await?;
+            let events = self.api.trace(self.bot_id, run.id).await?;
             match reconstruct(&events) {
                 Ok(run_turns) => {
                     for mut turn in run_turns {
@@ -187,7 +188,7 @@ impl BotAgent {
         loop {
             let run: Run = self
                 .api
-                .request("GET", &format!("/runs/{run_id}"), None)
+                .request("GET", &format!("/bots/{}/runs/{run_id}", self.bot_id), None)
                 .await?;
             if run.status.terminal() {
                 return Ok((run, plan));
@@ -204,13 +205,13 @@ impl BotAgent {
                     .push(format!("run {run_id} hit the case timeout; cancelled"));
                 let _: Run = self
                     .api
-                    .request("POST", &format!("/runs/{run_id}/cancel"), None)
+                    .request("POST", &format!("/bots/{}/runs/{run_id}/cancel", self.bot_id), None)
                     .await?;
                 cancelled_at = Some(Instant::now());
             } else if run.status == RunStatus::AwaitingInput {
                 let approvals: Vec<Approval> = self
                     .api
-                    .request("GET", &format!("/runs/{run_id}/approvals"), None)
+                    .request("GET", &format!("/bots/{}/runs/{run_id}/approvals", self.bot_id), None)
                     .await?;
                 // Parked for operator reconciliation, not for an approval: nothing the
                 // harness can grant will unblock it, so stop instead of idling to timeout.
@@ -221,7 +222,7 @@ impl BotAgent {
                     ));
                     let _: Run = self
                         .api
-                        .request("POST", &format!("/runs/{run_id}/cancel"), None)
+                        .request("POST", &format!("/bots/{}/runs/{run_id}/cancel", self.bot_id), None)
                         .await?;
                     cancelled_at = Some(Instant::now());
                 }
@@ -236,7 +237,7 @@ impl BotAgent {
                         plan = Some(approval.tool_call.arguments.clone());
                         let _: Run = self
                             .api
-                            .request("POST", &format!("/runs/{run_id}/cancel"), None)
+                            .request("POST", &format!("/bots/{}/runs/{run_id}/cancel", self.bot_id), None)
                             .await?;
                         cancelled_at = Some(Instant::now());
                         break;
@@ -255,7 +256,7 @@ impl BotAgent {
                     if mode == ApprovalMode::Cancel {
                         let _: Run = self
                             .api
-                            .request("POST", &format!("/runs/{run_id}/cancel"), None)
+                            .request("POST", &format!("/bots/{}/runs/{run_id}/cancel", self.bot_id), None)
                             .await?;
                         cancelled_at = Some(Instant::now());
                         break;
@@ -264,7 +265,7 @@ impl BotAgent {
                         .api
                         .request(
                             "POST",
-                            &format!("/approvals/{}/resolve", approval.id),
+                            &format!("/bots/{}/approvals/{}/resolve", self.bot_id, approval.id),
                             Some(json!({"approved": mode == ApprovalMode::Approve})),
                         )
                         .await?;
@@ -279,7 +280,7 @@ impl BotAgent {
             .api
             .request(
                 "PATCH",
-                &format!("/sessions/{session}"),
+                &format!("/bots/{}/sessions/{session}", self.bot_id),
                 Some(json!({"archived": true})),
             )
             .await;
@@ -349,13 +350,13 @@ mod tests {
         sessions: Mutex<usize>,
         messages: Mutex<Vec<String>>,
     }
-    const PROJECT: Uuid = Uuid::from_u128(1);
+    const BOT: Uuid = Uuid::from_u128(9);
     const SESSION: Uuid = Uuid::from_u128(2);
     const RUN: Uuid = Uuid::from_u128(3);
     const APPROVAL: Uuid = Uuid::from_u128(4);
 
     fn session() -> Value {
-        json!({"id":SESSION,"user_id":null,"title":"t","bot_id":PROJECT,"task_id":null,"archived":false,"updated_at":"2026-12-04T00:00:00Z","provider":null,"model":null,"workspace_id":null,"policy":Permissions::default().policy(),"mode":"default","created_at":"2026-12-04T00:00:00Z"})
+        json!({"id":SESSION,"user_id":null,"title":"t","bot_id":BOT,"task_id":null,"archived":false,"updated_at":"2026-12-04T00:00:00Z","provider":null,"model":null,"workspace_id":null,"policy":Permissions::default().policy(),"mode":"default","created_at":"2026-12-04T00:00:00Z"})
     }
     fn run(stub: &Stub) -> Value {
         let done = !stub.resolved.lock().unwrap().is_empty();
@@ -368,9 +369,9 @@ mod tests {
     /// Serve a stub control API whose single run asks for one approval, and
     /// return an agent for `case` (id `c`) on it.
     async fn serve(stub: &Arc<Stub>, case: ResolvedCase) -> (BotAgent, Arc<Ledger>) {
-        let base = format!("/api/v2/projects/{PROJECT}");
+        let base = format!("/api/v3/bots/{BOT}");
         let app = Router::new()
-            .route("/api/v2/me", get(|| async { Json(json!({"projects":[{"id":PROJECT,"role":"admin"}]})) }))
+            .route("/api/v3/me", get(|| async { Json(json!({"user":{"role":"admin"},"credential":{"kind":"api_key","scope":"control"}})) }))
             .route(&format!("{base}/sessions"), post(|State(stub): State<Arc<Stub>>| async move { *stub.sessions.lock().unwrap() += 1; Json(session()) }))
             .route(&format!("{base}/sessions/{SESSION}"), patch(|State(stub): State<Arc<Stub>>| async move { *stub.archived.lock().unwrap() = true; Json(session()) }))
             .route(&format!("{base}/sessions/{SESSION}/messages"), post(|State(stub): State<Arc<Stub>>, Json(body): Json<Value>| async move {
@@ -402,13 +403,13 @@ mod tests {
         let address = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-        let api = HttpApi::new(format!("http://{address}"), "sbe_test".into(), PROJECT)
+        let api = HttpApi::new(format!("http://{address}"), "sbe_test".into())
             .await
             .unwrap();
         let ledger = Arc::new(Ledger::default());
         let agent = BotAgent {
             api,
-            bot_id: Uuid::from_u128(9),
+            bot_id: BOT,
             suite: "s".into(),
             cases: [("c".to_owned(), case)].into(),
             ledger: ledger.clone(),
@@ -470,7 +471,7 @@ mod tests {
                 .session_url
                 .as_deref()
                 .unwrap()
-                .ends_with(&format!("/bots/{}/agent/{SESSION}", Uuid::from_u128(9)))
+                .ends_with(&format!("/bots/{BOT}/agent/{SESSION}"))
         );
     }
 

@@ -1,8 +1,8 @@
 import { useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { api, errorText } from './transport';
+import { api, errorText, native } from './transport';
 import { botListSchema } from './models';
-import { ErrorNotice, Loading, useAction, useResource } from './state';
+import { API, ErrorNotice, Loading, useAction, useResource, useWorkspace } from './state';
 import { Markdown } from './Markdown';
 import { accountSkillListSchema, accountSkillsPath, createSkill, deleteSkill, draftProblem, isConflict, setBotSkill, skillDescriptionLimit, skillNamePattern, updateSkill, type AccountSkill, type SkillDraft } from './skillsApi';
 import './Skills.css';
@@ -10,8 +10,11 @@ import './Skills.css';
 const emptyDraft: SkillDraft = { name: '', description: '', body: '', hidden: false };
 
 export function SkillsPage() {
-  const skills = useResource(accountSkillsPath, accountSkillListSchema);
-  const bots = useResource('/api/v2/bots', botListSchema);
+  const { me } = useWorkspace();
+  // Enabling needs the member role; a viewer's skills stay inactive everywhere.
+  const viewer = me.user.role === 'viewer';
+  const skills = useResource(native ? null : accountSkillsPath, accountSkillListSchema);
+  const bots = useResource(`${API}/bots`, botListSchema);
   const action = useAction();
   const editor = useAction();
   const editorRef = useRef<HTMLFormElement>(null);
@@ -63,7 +66,8 @@ export function SkillsPage() {
     await skills.refresh();
   });
 
-  return <main className="workspace project-picker skills-page">
+  if (native) return <main className="workspace page skills-page"><h1>Skill library</h1><p className="notice">Manage your skill library in a browser signed in to this workspace. API keys cannot read or change account skills.</p></main>;
+  return <main className="workspace page skills-page">
     <header className="skills-header"><div><div className="eyebrow">Your account library</div><h1>Skills</h1><p>Write reusable instructions once, then enable them on the bots where you work. The agent lists enabled skills and loads one when a task matches; anyone can invoke one with <code>/skill:name</code>.</p></div><div className="skills-mark" aria-hidden="true">✦</div></header>
     <ErrorNotice message={skills.error || bots.error || action.error} /><Loading loading={skills.loading} />
     <div className="skills-layout">
@@ -87,13 +91,12 @@ export function SkillsPage() {
             {bots.data?.bots.map(bot => {
               const key = `${skill.id}:${bot.id}`;
               const enabled = skill.enabled_bot_ids.includes(bot.id);
-              const viewer = bot.role === 'viewer';
               return <div className="skill-bot-row" key={bot.id}>
                 <label className="check"><input type="checkbox" checked={enabled} disabled={viewer || !!toggling[key]} onChange={event => void toggle(skill, bot.id, event.target.checked)} /><span className="bot-dot" style={{ backgroundColor: bot.color }} aria-hidden="true" /><span className="skill-bot-name">{bot.name}</span>{viewer && <span className="muted">{enabled ? 'Inactive while you are a viewer' : 'Viewers cannot enable skills'}</span>}</label>
                 {toggleErrors[key] && <p className="skill-inline-error" role="alert">{toggleErrors[key]}</p>}
               </div>;
             })}
-            {bots.data && !bots.data.bots.length && <p className="muted">You are not a member of any bot yet. <Link to="/bots">Create or join one</Link>.</p>}
+            {bots.data && !bots.data.bots.length && <p className="muted">There are no bots yet. <Link to="/bots">Create one</Link>.</p>}
             <p className="skill-disclosure">Enabling a skill shares its full instructions with every member of that bot: the agent loads them into shared transcripts.</p>
           </fieldset>
         </article>)}

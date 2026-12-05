@@ -29,6 +29,13 @@ pub fn router() -> Router<AppState> {
         .layer(axum::middleware::map_response(auth::private_response))
 }
 
+#[derive(utoipa::OpenApi)]
+#[openapi(
+    paths(members, update_member, invitations, invite, revoke_invitation, keys, create_key, revoke_key),
+    components(schemas(MemberUpdate, Invite, CreateKey))
+)]
+pub struct TeamDoc;
+
 fn member_view(row: &sqlx::sqlite::SqliteRow) -> sqlx::Result<Value> {
     Ok(json!({
         "id":row.uuid("id")?,"email":row.try_get::<String,_>("email")?,
@@ -38,6 +45,15 @@ fn member_view(row: &sqlx::sqlite::SqliteRow) -> sqlx::Result<Value> {
     }))
 }
 /// Every user of the instance; any signed-in user may read it.
+#[utoipa::path(
+    get, path="/api/v3/members",
+    responses(
+        (status=200,description="Members: id, email, role, disabled, created_at",body=Value),
+        (status=401,description="Authentication required")
+    ),
+    security(("cookie"=[]),("bearer"=[])),
+    tag="Team"
+)]
 async fn members(State(state): State<AppState>, principal: Principal) -> ApiResult<Json<Value>> {
     let mut tx = principal.read(&state).await?;
     let rows = sqlx::query("SELECT * FROM users ORDER BY disabled_at IS NOT NULL,display_name,id")
@@ -46,7 +62,7 @@ async fn members(State(state): State<AppState>, principal: Principal) -> ApiResu
     tx.commit().await?;
     Ok(Json(json!(rows.iter().map(member_view).collect::<sqlx::Result<Vec<_>>>()?)))
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 struct MemberUpdate {
     role: Option<String>,
@@ -56,6 +72,20 @@ struct MemberUpdate {
 /// their API keys (and, when disabling, their browser sessions). The last enabled admin
 /// cannot be demoted or disabled; users listed in `ADMIN_EMAILS` are managed by that
 /// setting, not here.
+#[utoipa::path(
+    patch, path="/api/v3/members/{id}", request_body=MemberUpdate,
+    params(("id"=Uuid, Path, description="Member user id")),
+    responses(
+        (status=200,description="Updated member",body=Value),
+        (status=400,description="Invalid role"),
+        (status=401,description="Authentication required"),
+        (status=403,description="Browser administrator required"),
+        (status=404,description="Member not found"),
+        (status=409,description="Last enabled admin or ADMIN_EMAILS-managed user")
+    ),
+    security(("cookie"=[])),
+    tag="Team"
+)]
 async fn update_member(
     State(state): State<AppState>,
     principal: Principal,
@@ -105,7 +135,7 @@ async fn update_member(
     Ok(Json(result))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 struct Invite {
     email: String,
@@ -113,6 +143,17 @@ struct Invite {
 }
 /// Browser admin only. A seven-day, single-use invitation bound to the email; it is
 /// accepted when that email signs in. A new invitation replaces an outstanding one.
+#[utoipa::path(
+    post, path="/api/v3/invitations", request_body=Invite,
+    responses(
+        (status=200,description="Invitation: id, email, role, expires_at",body=Value),
+        (status=400,description="Invalid email or role"),
+        (status=401,description="Authentication required"),
+        (status=403,description="Browser administrator required")
+    ),
+    security(("cookie"=[])),
+    tag="Team"
+)]
 async fn invite(State(state): State<AppState>, principal: Principal, Json(input): Json<Invite>) -> ApiResult<Json<Value>> {
     principal.browser()?;
     principal.admin()?;
@@ -148,6 +189,17 @@ async fn invite(State(state): State<AppState>, principal: Principal, Json(input)
     tx.commit().await?;
     Ok(Json(json!({"id":id,"email":email,"role":input.role,"expires_at":expires_at,"sign_in_url":sign_in_url})))
 }
+/// Outstanding invitations.
+#[utoipa::path(
+    get, path="/api/v3/invitations",
+    responses(
+        (status=200,description="Invitations: id, email, role, expires_at, created_at",body=Value),
+        (status=401,description="Authentication required"),
+        (status=403,description="Administrator required")
+    ),
+    security(("cookie"=[]),("bearer"=[])),
+    tag="Team"
+)]
 async fn invitations(State(state): State<AppState>, principal: Principal) -> ApiResult<Json<Value>> {
     principal.admin()?;
     let mut tx = principal.read(&state).await?;
@@ -165,6 +217,19 @@ async fn invitations(State(state): State<AppState>, principal: Principal) -> Api
         .collect::<sqlx::Result<Vec<_>>>()?;
     Ok(Json(json!(values)))
 }
+/// Revoke an outstanding invitation.
+#[utoipa::path(
+    delete, path="/api/v3/invitations/{id}",
+    params(("id"=Uuid, Path, description="Invitation id")),
+    responses(
+        (status=200,description="{\"revoked\":true}",body=Value),
+        (status=401,description="Authentication required"),
+        (status=403,description="Browser administrator required"),
+        (status=404,description="Invitation not found")
+    ),
+    security(("cookie"=[])),
+    tag="Team"
+)]
 async fn revoke_invitation(State(state): State<AppState>, principal: Principal, Path(id): Path<Uuid>) -> ApiResult<Json<Value>> {
     principal.browser()?;
     principal.admin()?;
@@ -181,7 +246,7 @@ async fn revoke_invitation(State(state): State<AppState>, principal: Principal, 
     Ok(Json(json!({"revoked":true})))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 struct CreateKey {
     name: String,
@@ -191,6 +256,17 @@ struct CreateKey {
 /// Browser session only (a bearer key cannot mint or escalate credentials). The key is
 /// bound to the user and their current version; its scope is capped by their role. The
 /// secret is returned once.
+#[utoipa::path(
+    post, path="/api/v3/keys", request_body=CreateKey,
+    responses(
+        (status=200,description="Key metadata plus the one-time `secret` (sbe_...)",body=Value),
+        (status=400,description="Invalid name, scope or expiry"),
+        (status=401,description="Authentication required"),
+        (status=403,description="Browser session required or scope exceeds role")
+    ),
+    security(("cookie"=[])),
+    tag="Team"
+)]
 async fn create_key(State(state): State<AppState>, principal: Principal, Json(input): Json<CreateKey>) -> ApiResult<Json<Value>> {
     principal.browser()?;
     check_key_scope(&principal.role, &input.scope)?;
@@ -222,6 +298,15 @@ async fn create_key(State(state): State<AppState>, principal: Principal, Json(in
     Ok(Json(json!({"id":id,"key":key,"name":name,"scope":input.scope,"expires_at":expires_at})))
 }
 /// The caller's keys; admins see every key.
+#[utoipa::path(
+    get, path="/api/v3/keys",
+    responses(
+        (status=200,description="API keys: id, name, scope, user, created_at, expires_at, last_used_at (never the secret)",body=Value),
+        (status=401,description="Authentication required")
+    ),
+    security(("cookie"=[]),("bearer"=[])),
+    tag="Team"
+)]
 async fn keys(State(state): State<AppState>, principal: Principal) -> ApiResult<Json<Value>> {
     let mut tx = principal.read(&state).await?;
     let rows = sqlx::query("SELECT k.*,u.email FROM api_keys k JOIN users u ON u.id=k.user_id WHERE k.user_id=$1 OR $2='admin' ORDER BY k.created_at DESC,k.id LIMIT 200")
@@ -240,6 +325,19 @@ async fn keys(State(state): State<AppState>, principal: Principal) -> ApiResult<
         .collect::<sqlx::Result<Vec<_>>>()?;
     Ok(Json(json!(values)))
 }
+/// Revoke an API key (own key, or any key for admins).
+#[utoipa::path(
+    delete, path="/api/v3/keys/{id}",
+    params(("id"=Uuid, Path, description="API key id")),
+    responses(
+        (status=200,description="{\"revoked\":true}",body=Value),
+        (status=401,description="Authentication required"),
+        (status=403,description="Not permitted"),
+        (status=404,description="Key not found")
+    ),
+    security(("cookie"=[])),
+    tag="Team"
+)]
 async fn revoke_key(State(state): State<AppState>, principal: Principal, Path(id): Path<Uuid>) -> ApiResult<Json<Value>> {
     principal.browser()?;
     let mut tx = principal.write(&state).await?;

@@ -346,6 +346,30 @@ pub async fn read_events(
 pub fn router() -> Router<AppState> {
     Router::new().route("/api/v3/realtime", get(upgrade))
 }
+
+#[derive(utoipa::OpenApi)]
+#[openapi(paths(upgrade))]
+pub struct RealtimeDoc;
+
+/// One WebSocket per client for the whole instance. Browser sessions (and any client sending
+/// `Origin`) must send the exact `PUBLIC_URL` origin. Server frames: `hello`
+/// `{user_id, version: 3, presence_available, durable_transport, replay_retention_seconds}`,
+/// `subscribed`, `event` `{event: {id, stream, resource_id, position, kind, data, created_at}}`,
+/// `resync_required`, `error`. Client frames: `subscribe` `{stream, resource_id, after}` (max 16),
+/// `unsubscribe`, `command` (as `POST /api/v3/commands`), `presence`/`typing`/`drag`
+/// `{stream, resource_id, data}`. Streams: `instance`, `bot`, `channel`, `board`, `session`.
+/// The credential is re-checked every 2 s; revocation or role change closes with 1008.
+#[utoipa::path(
+    get, path="/api/v3/realtime",
+    responses(
+        (status=101,description="Switching Protocols: WebSocket upgrade accepted"),
+        (status=401,description="Authentication required"),
+        (status=403,description="WebSocket Origin must match PUBLIC_URL"),
+        (status=503,description="Realtime capacity reached; retry with backoff")
+    ),
+    security(("cookie"=[]),("bearer"=[])),
+    tag="Realtime"
+)]
 async fn upgrade(
     State(state): State<AppState>,
     principal: Principal,

@@ -34,36 +34,10 @@ jobs:
         run: |
           curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" | tar -xz gitleaks
           ./gitleaks git --no-banner --redact --config .gitleaks.toml .
+  # The whole suite runs on temporary SQLite files: no database or cache service.
   offline:
     runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: postgres:17-alpine
-        env:
-          POSTGRES_USER: starkbot
-          POSTGRES_PASSWORD: ci-local-only
-          POSTGRES_DB: starkbot_ci
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U starkbot -d starkbot_ci"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 12
-      redis:
-        image: redis:8-alpine
-        ports:
-          - 6379:6379
-        options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 12
     env:
-      DATABASE_URL: postgres://starkbot:ci-local-only@localhost:5432/starkbot_ci
-      MIGRATION_DATABASE_URL: postgres://starkbot:ci-local-only@localhost:5432/starkbot_ci
-      TEST_DATABASE_URL: postgres://starkbot:ci-local-only@localhost:5432/postgres
-      TEST_REDIS_URL: redis://localhost:6379/
       CARGO_TERM_COLOR: always
       RUST_BACKTRACE: 1
     steps:
@@ -78,26 +52,75 @@ jobs:
       - name: Build the shared web and desktop UI
         working-directory: web
         run: npm ci --no-audit --no-fund && npm run build
-      - name: Migrate isolated CI database
-        run: cargo run --locked -p starkbot-backend --bin migrate
       - name: Deterministic offline tests (no provider or Buildr credentials)
         run: cargo test --locked --workspace --all-targets
-      - name: PostgreSQL consumer contracts (auth, ownership, SSE, approvals and fencing)
-        run: cargo test --locked -p starkbot-backend -- --include-ignored
       - name: Release build
         run: cargo build --locked --release --workspace
-      - name: Build the Linux image
-        run: docker build --platform linux/amd64 --tag starkbot-exa:ci .
-      - name: Smoke the nonroot image with small-instance limits
-        run: |
-          docker run --detach --name starkbot-image-smoke --memory 512m --cpus 0.5 \
-            --publish 127.0.0.1:18080:8080 starkbot-exa:ci
-          trap 'docker rm --force starkbot-image-smoke' EXIT
-          curl --fail --silent --show-error --retry 12 --retry-connrefused --retry-delay 1 \
-            http://127.0.0.1:18080/health/live | jq --exit-status '.status == "ok"'
-          test "$(docker exec starkbot-image-smoke id -u)" != 0
-          docker exec --user 0 starkbot-image-smoke su starkbot -c \
-            'test "$(id -u)" -ne 0 && test -w "$HOME/.ssh" && test "$(stat -c %a "$HOME/.ssh")" = 700'
+  # Builds the image, smoke-tests it (deploy/docker/smoke.sh, including Litestream restore),
+  # and publishes ghcr.io/ethereumdegen/starkbot-exa for linux/amd64 and linux/arm64 on
+  # pushes to single-tenant-sqlite (single-tenant-<sha10>, single-tenant), main (latest,
+  # sha-<sha10>) and v* tags (<version>, <major>.<minor>). The Rust stage cross-compiles
+  # on the runner (Dockerfile, --platform=$BUILDPLATFORM); QEMU only runs the final
+  # stage's package install for arm64. See docs/hosting.md, "Building the image".
+  image:
+    needs: offline
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Lint the deploy scripts
+        run: shellcheck deploy/docker/*.sh deploy/digitalocean/*.sh
+      - name: Validate docker-compose.yml
+        run: cp .env.example .env && docker compose config --quiet && rm .env
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - name: Build the linux/amd64 image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: starkbot-exa:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Smoke the image (non-root, /data volume, backup, Litestream restore)
+        run: deploy/docker/smoke.sh starkbot-exa:ci
+      - name: Short commit
+        id: commit
+        run: echo "sha10=${GITHUB_SHA::10}" >> "$GITHUB_OUTPUT"
+      - name: Image tags
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/ethereumdegen/starkbot-exa
+          flavor: latest=false
+          tags: |
+            type=raw,value=single-tenant-${{ steps.commit.outputs.sha10 }},enable=${{ github.ref == 'refs/heads/single-tenant-sqlite' }}
+            type=raw,value=single-tenant,enable=${{ github.ref == 'refs/heads/single-tenant-sqlite' }}
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
+            type=raw,value=sha-${{ steps.commit.outputs.sha10 }},enable=${{ github.ref == 'refs/heads/main' }}
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+      - name: Log in to GHCR
+        if: github.event_name == 'push' && github.repository == 'ethereumdegen/starkbot-exa' && steps.meta.outputs.tags != ''
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish linux/amd64 and linux/arm64
+        if: github.event_name == 'push' && github.repository == 'ethereumdegen/starkbot-exa' && steps.meta.outputs.tags != ''
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
   live:
     if: github.event_name == 'workflow_dispatch' && inputs.live == true
     needs: offline

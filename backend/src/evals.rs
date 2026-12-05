@@ -1,12 +1,13 @@
-//! Eval-suite runs. `starkbot-evals suite` creates a `running` run with a project
-//! API key, replaces its results document after every attempt (and at least once a
-//! minute as a heartbeat), and finishes it with the final results.json; project
-//! members read them in the bot's Evals page. A `running` run that stops hearing
-//! from its harness for [`ABANDON_AFTER_MINUTES`] is marked `abandoned`, a final
-//! status like `passed`/`failed`/`error`.
+//! Eval-suite runs of a bot. `starkbot-evals suite` creates a `running` run with a
+//! control-scoped API key, replaces its results document after every attempt (and at
+//! least once a minute as a heartbeat), and finishes it with the final results.json;
+//! everyone reads them in the bot's Evals page. A `running` run that stops hearing from
+//! its harness for [`ABANDON_AFTER_MINUTES`] is marked `abandoned`, a final status like
+//! `passed`/`failed`/`error`.
 use crate::{
     AppState,
     auth::{ApiError, ApiResult, Principal},
+    db::{self, RowExt},
 };
 use axum::{
     Json, Router,
@@ -17,7 +18,7 @@ use axum::{
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sqlx::{Row, postgres::PgRow};
+use sqlx::{Row, SqliteConnection, sqlite::SqliteRow};
 use uuid::Uuid;
 
 /// Largest accepted results document (serialized JSON bytes); the table enforces it too.
@@ -28,14 +29,14 @@ const STATUSES: [&str; 4] = ["running", "passed", "failed", "error"];
 /// harness's one-minute heartbeat) is older than this is `abandoned`: its harness
 /// was killed, crashed or went offline. Ten heartbeats of slack ride out slow
 /// uploads and brief outages.
-pub const ABANDON_AFTER_MINUTES: u32 = 10;
+pub const ABANDON_AFTER_MINUTES: i64 = 10;
 
 pub fn router() -> Router<AppState> {
     // Results documents far exceed the global request body limit.
     let limit = DefaultBodyLimit::max(MAX_RESULTS + 64 * 1024);
     Router::new()
-        .route("/eval-runs", get(list).post(create).layer(limit))
-        .route("/eval-runs/{id}", get(detail).put(update).layer(limit))
+        .route("/api/v3/bots/{bot_id}/evals", get(list).post(create).layer(limit))
+        .route("/api/v3/bots/{bot_id}/evals/{eval_id}", get(detail).put(update).layer(limit))
 }
 
 #[derive(utoipa::OpenApi)]
@@ -46,8 +47,13 @@ pub fn router() -> Router<AppState> {
 pub struct EvalDoc;
 
 #[derive(Deserialize)]
-struct ResourcePath {
-    id: Uuid,
+struct BotPath {
+    bot_id: Uuid,
+}
+#[derive(Deserialize)]
+struct EvalPath {
+    bot_id: Uuid,
+    eval_id: Uuid,
 }
 
 #[derive(Deserialize, utoipa::IntoParams)]
@@ -99,7 +105,7 @@ pub struct EvalRunSummary {
 #[derive(Serialize, utoipa::ToSchema)]
 pub struct EvalRun {
     id: Uuid,
-    project_id: Uuid,
+    bot_id: Uuid,
     suite: String,
     status: String,
     /// As in the summary.
@@ -127,41 +133,38 @@ fn too_large() -> ApiError {
     )
 }
 
-/// Minimal shape check: the UI relies on `cases` and `totals`, nothing else.
-fn results(value: &Value) -> ApiResult<()> {
+/// Minimal shape check: the UI relies on `cases` and `totals`, nothing else. Returns the
+/// serialized document that is stored (its byte length is what the table checks).
+fn results(value: &Value) -> ApiResult<String> {
     if !value.is_object() || !value["cases"].is_array() || !value["totals"].is_object() {
-        return Err(ApiError::bad(
-            "results must be an object with a cases array and a totals object",
-        ));
+        return Err(ApiError::bad("results must be an object with a cases array and a totals object"));
     }
-    if serde_json::to_vec(value).map_or(true, |bytes| bytes.len() > MAX_RESULTS) {
+    let text = serde_json::to_string(value)?;
+    if text.len() > MAX_RESULTS {
         return Err(too_large());
     }
-    Ok(())
+    Ok(text)
 }
 
-/// The table's size check measures Postgres' own JSON rendering, which can be
-/// slightly larger than the request's; report it as the same limit.
+/// The table's size check backs up [`results`]; report a violation as the same limit.
 fn stored(error: sqlx::Error) -> ApiError {
     match &error {
-        sqlx::Error::Database(db) if db.code().as_deref() == Some("23514") => too_large(),
+        sqlx::Error::Database(db) if db.is_check_violation() => too_large(),
         _ => error.into(),
     }
 }
 
-fn summary(row: &PgRow) -> ApiResult<EvalRunSummary> {
+fn summary(row: &SqliteRow) -> ApiResult<EvalRunSummary> {
     let status: String = row.try_get("status")?;
     Ok(EvalRunSummary {
-        id: row.try_get("id")?,
+        id: row.uuid("id")?,
         suite: row.try_get("suite")?,
         reason: reason(&status, row.try_get("error")?),
         status,
-        totals: row.try_get::<Option<Value>, _>("totals")?.unwrap_or(Value::Null),
-        jev_usage: row
-            .try_get::<Option<Value>, _>("jev_usage")?
-            .unwrap_or(Value::Null),
-        created_at: row.try_get("created_at")?,
-        updated_at: row.try_get("updated_at")?,
+        totals: row.try_get("totals")?,
+        jev_usage: row.try_get("jev_usage")?,
+        created_at: row.time("created_at")?,
+        updated_at: row.time("updated_at")?,
     })
 }
 
@@ -179,42 +182,48 @@ fn abandoned() -> String {
     )
 }
 
-/// Persist `abandoned` on this project's stale `running` runs (only `id`'s, when
-/// given) before reading or updating them, so every response agrees with the
-/// threshold. `updated_at` stays the harness's last contact. Rows locked by an
-/// in-flight update are skipped: that update refreshes them.
-async fn abandon_stale(
-    connection: &mut sqlx::PgConnection,
-    project_id: Uuid,
-    id: Option<Uuid>,
-) -> ApiResult<()> {
-    sqlx::query(&format!(
-        "UPDATE eval_runs SET status='abandoned' WHERE id IN (SELECT id FROM eval_runs WHERE project_id=$1 AND ($2::uuid IS NULL OR id=$2) AND status='running' AND updated_at < now() - interval '{ABANDON_AFTER_MINUTES} minutes' FOR UPDATE SKIP LOCKED)"
-    ))
-    .bind(project_id)
-    .bind(id)
-    .execute(connection)
-    .await?;
+/// Persist `abandoned` on this bot's stale `running` runs (only `id`'s, when given)
+/// before reading or updating them, so every response agrees with the threshold.
+/// `updated_at` stays the harness's last contact. Runs in the caller's write
+/// transaction, so no upload can interleave.
+async fn abandon_stale(c: &mut SqliteConnection, bot_id: Uuid, id: Option<Uuid>) -> ApiResult<()> {
+    sqlx::query("UPDATE eval_runs SET status='abandoned' WHERE bot_id=$1 AND ($2 IS NULL OR id=$2) AND status='running' AND updated_at<$3")
+        .bind(db::id(bot_id))
+        .bind(db::opt_id(id))
+        .bind(db::ts(db::now() - chrono::Duration::minutes(ABANDON_AFTER_MINUTES)))
+        .execute(&mut *c)
+        .await?;
     Ok(())
 }
 
-const SUMMARY: &str = "id,suite,status,results->>'error' AS error,results->'totals' AS totals,results->'jev_usage' AS jev_usage,created_at,updated_at";
+async fn bot_exists(c: &mut SqliteConnection, bot_id: Uuid) -> ApiResult<()> {
+    let found: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM bots WHERE id=$1)")
+        .bind(db::id(bot_id))
+        .fetch_one(&mut *c)
+        .await?;
+    if found { Ok(()) } else { Err(ApiError::not_found()) }
+}
+
+/// `error` as text (like Postgres `->>`); `totals`/`jev_usage` as JSON text (`null` when absent).
+const SUMMARY: &str = "id,suite,status,CAST(json_extract(results,'$.error') AS TEXT) AS error,json_quote(json_extract(results,'$.totals')) AS totals,json_quote(json_extract(results,'$.jev_usage')) AS jev_usage,created_at,updated_at";
 
 /// Start a run (normally `running`). Control authority required.
 #[utoipa::path(
-    post, path="/api/v2/projects/{project_id}/eval-runs",
-    params(("project_id"=Uuid,Path)), request_body=CreateEvalRun,
+    post, path="/api/v3/bots/{bot_id}/evals",
+    params(("bot_id"=Uuid,Path)), request_body=CreateEvalRun,
     responses(
         (status=201,body=EvalRunSummary),
         (status=400,description="Invalid suite, status or results shape"),
-        (status=403,description="Project control authority required"),
+        (status=403,description="Control authority required"),
+        (status=404,description="No such bot"),
         (status=413,description="Results document exceeds 4 MiB")
     ),
-    tag="Evals", security(("bearer"=[]))
+    tag="Evals", security(("cookie"=[]),("bearer"=[]))
 )]
 async fn create(
     State(state): State<AppState>,
     principal: Principal,
+    Path(BotPath { bot_id }): Path<BotPath>,
     Json(input): Json<CreateEvalRun>,
 ) -> ApiResult<(StatusCode, Json<EvalRunSummary>)> {
     principal.control()?;
@@ -223,67 +232,82 @@ async fn create(
         return Err(ApiError::bad("suite must contain 1..200 printable characters"));
     }
     status(&input.status)?;
-    results(&input.results)?;
-    let mut tx = principal.transaction(&state).await?;
-    let row = sqlx::query(&format!("INSERT INTO eval_runs(id,project_id,suite,status,results,created_by,credential_id) VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING {SUMMARY}"))
-        .bind(Uuid::new_v4()).bind(principal.project_id).bind(suite).bind(&input.status).bind(&input.results)
-        .bind(principal.user_id).bind(principal.credential_id)
-        .fetch_one(&mut *tx).await.map_err(stored)?;
+    let document = results(&input.results)?;
+    let now = db::ts(db::now());
+    let mut tx = principal.write(&state).await?;
+    bot_exists(&mut tx, bot_id).await?;
+    let row = sqlx::query(&format!("INSERT INTO eval_runs(id,bot_id,suite,status,results,created_by,credential_id,created_at,updated_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$8) RETURNING {SUMMARY}"))
+        .bind(db::id(Uuid::new_v4()))
+        .bind(db::id(bot_id))
+        .bind(suite)
+        .bind(&input.status)
+        .bind(&document)
+        .bind(db::id(principal.user_id))
+        .bind(db::id(principal.credential_id))
+        .bind(&now)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(stored)?;
     let run = summary(&row)?;
     tx.commit().await?;
     Ok((StatusCode::CREATED, Json(run)))
 }
 
-/// Replace a running run's results and status. Only the creating credential or a
-/// project admin may update; finished and abandoned runs are immutable. A harness
-/// that comes back after its run was abandoned (e.g. a laptop waking from sleep)
-/// is refused too: viewers already saw the run end, and reviving it would let a
-/// final status flip back to `running`.
+/// Replace a running run's results and status. Only the creating credential or an
+/// admin may update; finished and abandoned runs are immutable. A harness that comes
+/// back after its run was abandoned (e.g. a laptop waking from sleep) is refused too:
+/// viewers already saw the run end, and reviving it would let a final status flip back
+/// to `running`.
 #[utoipa::path(
-    put, path="/api/v2/projects/{project_id}/eval-runs/{id}",
-    params(("project_id"=Uuid,Path),("id"=Uuid,Path)), request_body=UpdateEvalRun,
+    put, path="/api/v3/bots/{bot_id}/evals/{eval_id}",
+    params(("bot_id"=Uuid,Path),("eval_id"=Uuid,Path)), request_body=UpdateEvalRun,
     responses(
         (status=200,body=EvalRunSummary),
-        (status=403,description="Only the creating credential or a project admin"),
-        (status=404,description="No such run in this project"),
+        (status=403,description="Only the creating credential or an admin"),
+        (status=404,description="No such run of this bot"),
         (status=409,description="The run already finished or was abandoned"),
         (status=413,description="Results document exceeds 4 MiB")
     ),
-    tag="Evals", security(("bearer"=[]))
+    tag="Evals", security(("cookie"=[]),("bearer"=[]))
 )]
 async fn update(
     State(state): State<AppState>,
     principal: Principal,
-    Path(ResourcePath { id }): Path<ResourcePath>,
+    Path(EvalPath { bot_id, eval_id: id }): Path<EvalPath>,
     Json(input): Json<UpdateEvalRun>,
 ) -> ApiResult<Json<EvalRunSummary>> {
     principal.control()?;
     status(&input.status)?;
-    results(&input.results)?;
-    let mut tx = principal.transaction(&state).await?;
-    abandon_stale(&mut tx, principal.project_id, Some(id)).await?;
-    let current = sqlx::query("SELECT status,credential_id FROM eval_runs WHERE id=$1 AND project_id=$2 FOR UPDATE")
-        .bind(id).bind(principal.project_id).fetch_optional(&mut *tx).await?
+    let document = results(&input.results)?;
+    let mut tx = principal.write(&state).await?;
+    abandon_stale(&mut tx, bot_id, Some(id)).await?;
+    let current = sqlx::query("SELECT status,credential_id FROM eval_runs WHERE id=$1 AND bot_id=$2")
+        .bind(db::id(id))
+        .bind(db::id(bot_id))
+        .fetch_optional(&mut *tx)
+        .await?
         .ok_or_else(ApiError::not_found)?;
-    if current.try_get::<Option<Uuid>, _>("credential_id")? != Some(principal.credential_id)
-        && principal.role != "admin"
-    {
+    if current.opt_uuid("credential_id")? != Some(principal.credential_id) && principal.role != "admin" {
         return Err(ApiError::forbidden());
     }
     match current.try_get::<String, _>("status")?.as_str() {
         "running" => {}
         "abandoned" => {
+            // The sweep above is kept.
             tx.commit().await?;
-            return Err(ApiError::conflict(format!(
-                "eval run was abandoned: {}",
-                abandoned()
-            )));
+            return Err(ApiError::conflict(format!("eval run was abandoned: {}", abandoned())));
         }
         _ => return Err(ApiError::conflict("eval run already finished")),
     }
-    let row = sqlx::query(&format!("UPDATE eval_runs SET status=$3,results=$4,updated_at=now() WHERE id=$1 AND project_id=$2 RETURNING {SUMMARY}"))
-        .bind(id).bind(principal.project_id).bind(&input.status).bind(&input.results)
-        .fetch_one(&mut *tx).await.map_err(stored)?;
+    let row = sqlx::query(&format!("UPDATE eval_runs SET status=$3,results=$4,updated_at=$5 WHERE id=$1 AND bot_id=$2 RETURNING {SUMMARY}"))
+        .bind(db::id(id))
+        .bind(db::id(bot_id))
+        .bind(&input.status)
+        .bind(&document)
+        .bind(db::ts(db::now()))
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(stored)?;
     let run = summary(&row)?;
     tx.commit().await?;
     Ok(Json(run))
@@ -292,54 +316,61 @@ async fn update(
 /// Newest runs first, without their results documents. Stale `running` runs are
 /// marked `abandoned` first.
 #[utoipa::path(
-    get, path="/api/v2/projects/{project_id}/eval-runs",
-    params(("project_id"=Uuid,Path),ListQuery),
-    responses((status=200,body=[EvalRunSummary])),
-    tag="Evals", security(("bearer"=[]))
+    get, path="/api/v3/bots/{bot_id}/evals",
+    params(("bot_id"=Uuid,Path),ListQuery),
+    responses((status=200,body=[EvalRunSummary]),(status=404,description="No such bot")),
+    tag="Evals", security(("cookie"=[]),("bearer"=[]))
 )]
 async fn list(
     State(state): State<AppState>,
     principal: Principal,
+    Path(BotPath { bot_id }): Path<BotPath>,
     Query(query): Query<ListQuery>,
 ) -> ApiResult<Json<Vec<EvalRunSummary>>> {
-    let mut tx = principal.transaction(&state).await?;
-    abandon_stale(&mut tx, principal.project_id, None).await?;
-    let rows = sqlx::query(&format!("SELECT {SUMMARY} FROM eval_runs WHERE project_id=$1 ORDER BY created_at DESC,id DESC LIMIT $2"))
-        .bind(principal.project_id).bind(query.limit.unwrap_or(50).clamp(1, 100))
-        .fetch_all(&mut *tx).await?;
+    let mut tx = principal.write(&state).await?;
+    bot_exists(&mut tx, bot_id).await?;
+    abandon_stale(&mut tx, bot_id, None).await?;
+    let rows = sqlx::query(&format!("SELECT {SUMMARY} FROM eval_runs WHERE bot_id=$1 ORDER BY created_at DESC,id DESC LIMIT $2"))
+        .bind(db::id(bot_id))
+        .bind(query.limit.unwrap_or(50).clamp(1, 100))
+        .fetch_all(&mut *tx)
+        .await?;
     tx.commit().await?;
     Ok(Json(rows.iter().map(summary).collect::<Result<_, _>>()?))
 }
 
 /// One run with its results document (`abandoned` once stale, as in the list).
 #[utoipa::path(
-    get, path="/api/v2/projects/{project_id}/eval-runs/{id}",
-    params(("project_id"=Uuid,Path),("id"=Uuid,Path)),
-    responses((status=200,body=EvalRun),(status=404,description="No such run in this project")),
-    tag="Evals", security(("bearer"=[]))
+    get, path="/api/v3/bots/{bot_id}/evals/{eval_id}",
+    params(("bot_id"=Uuid,Path),("eval_id"=Uuid,Path)),
+    responses((status=200,body=EvalRun),(status=404,description="No such run of this bot")),
+    tag="Evals", security(("cookie"=[]),("bearer"=[]))
 )]
 async fn detail(
     State(state): State<AppState>,
     principal: Principal,
-    Path(ResourcePath { id }): Path<ResourcePath>,
+    Path(EvalPath { bot_id, eval_id: id }): Path<EvalPath>,
 ) -> ApiResult<Json<EvalRun>> {
-    let mut tx = principal.transaction(&state).await?;
-    abandon_stale(&mut tx, principal.project_id, Some(id)).await?;
-    let row = sqlx::query("SELECT * FROM eval_runs WHERE id=$1 AND project_id=$2")
-        .bind(id).bind(principal.project_id).fetch_optional(&mut *tx).await?
+    let mut tx = principal.write(&state).await?;
+    abandon_stale(&mut tx, bot_id, Some(id)).await?;
+    let row = sqlx::query("SELECT * FROM eval_runs WHERE id=$1 AND bot_id=$2")
+        .bind(db::id(id))
+        .bind(db::id(bot_id))
+        .fetch_optional(&mut *tx)
+        .await?
         .ok_or_else(ApiError::not_found)?;
     tx.commit().await?;
     let status: String = row.try_get("status")?;
     let results: Value = row.try_get("results")?;
     Ok(Json(EvalRun {
-        id: row.try_get("id")?,
-        project_id: row.try_get("project_id")?,
+        id: row.uuid("id")?,
+        bot_id: row.uuid("bot_id")?,
         suite: row.try_get("suite")?,
         reason: reason(&status, results["error"].as_str().map(str::to_owned)),
         status,
         results,
-        created_by: row.try_get("created_by")?,
-        created_at: row.try_get("created_at")?,
-        updated_at: row.try_get("updated_at")?,
+        created_by: row.opt_uuid("created_by")?,
+        created_at: row.time("created_at")?,
+        updated_at: row.time("updated_at")?,
     }))
 }

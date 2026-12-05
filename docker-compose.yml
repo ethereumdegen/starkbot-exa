@@ -1,0 +1,43 @@
+# starkbot-exa with Docker Compose: one container, everything durable in /data.
+#   cp .env.example .env   # fill in PUBLIC_URL, FUTUREAUTH_SECRET_KEY, ADMIN_EMAILS
+#   docker compose up -d
+# Automatic HTTPS with Caddy: set STARKBOT_DOMAIN and COMPOSE_PROFILES=https in .env
+# (the domain's DNS must point at this host; ports 80 and 443 open). See docs/hosting.md.
+name: starkbot-exa
+
+services:
+  starkbot:
+    image: ${STARKBOT_IMAGE:-ghcr.io/ethereumdegen/starkbot-exa:single-tenant}
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DATA_DIR: /data
+    volumes:
+      # A named volume by default; set STARKBOT_DATA to a host path (for example /data on a
+      # dedicated disk) for a bind mount. A bind-mounted directory must be owned by uid 10001.
+      - ${STARKBOT_DATA:-starkbot-data}:/data
+    ports:
+      # Local only by default; Caddy reaches the app over the compose network.
+      - ${STARKBOT_PORT:-127.0.0.1:8080}:8080
+    # Graceful shutdown (the run worker stops and releases its lease) before SIGKILL.
+    stop_grace_period: 60s
+
+  caddy:
+    profiles: [https]
+    image: caddy:2
+    restart: unless-stopped
+    depends_on:
+      - starkbot
+    command: caddy reverse-proxy --from ${STARKBOT_DOMAIN:-localhost} --to starkbot:8080
+    ports:
+      - 80:80
+      - 443:443
+      - 443:443/udp
+    volumes:
+      - caddy-data:/data
+      - caddy-config:/config
+
+volumes:
+  starkbot-data:
+  caddy-data:
+  caddy-config:

@@ -1,14 +1,14 @@
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
-import type { z } from 'zod';
-import { errorText } from './transport';
-import type { botSchema, Me } from './models';
-import { ErrorNotice, Loading, useAction, useResource } from './state';
+import { errorText, native } from './transport';
+import { ErrorNotice, Loading, useAction, useBotScope, useResource, useWorkspace } from './state';
 import { Markdown } from './Markdown';
 import { botSkillsPath, botSkillsSchema, setBotSkill } from './skillsApi';
 import './Skills.css';
 
-export function BotSkillsPage({ bot, me }: { bot: z.infer<typeof botSchema>; me: Me }) {
+export function BotSkillsPage() {
+  const { me } = useWorkspace();
+  const { bot } = useBotScope();
   const skills = useResource(botSkillsPath(bot.id), botSkillsSchema);
   const action = useAction();
   const [confirmDisable, setConfirmDisable] = useState<string | null>(null);
@@ -24,8 +24,8 @@ export function BotSkillsPage({ bot, me }: { bot: z.infer<typeof botSchema>; me:
   };
   const disable = (skillId: string) => action.run(async () => { await setBotSkill(bot.id, skillId, false); setConfirmDisable(null); await skills.refresh(); });
 
-  return <main className="workspace project-picker skills-page">
-    <header className="skills-header"><div><div className="eyebrow"><span className="bot-dot" style={{ backgroundColor: bot.color }} aria-hidden="true" /> {bot.name}</div><h1>Bot skills</h1><p>Skills members have enabled on this bot. The agent lists them in every session of this bot's projects and loads one when a task matches; invoke one directly with <code>/skill:name</code>.</p></div><div className="skills-mark" aria-hidden="true">✦</div></header>
+  return <main className="workspace page skills-page">
+    <header className="skills-header"><div><div className="eyebrow"><span className="bot-dot" style={{ backgroundColor: bot.color }} aria-hidden="true" /> {bot.name}</div><h1>Bot skills</h1><p>Skills members have enabled on this bot. The agent lists them in every session of this bot and loads one when a task matches; invoke one directly with <code>/skill:name</code>.</p></div><div className="skills-mark" aria-hidden="true">✦</div></header>
     <ErrorNotice message={skills.error || action.error} /><Loading loading={skills.loading} />
     {data && <div className="skills-layout">
       <section className="skill-list" aria-label="Active skills">
@@ -49,14 +49,14 @@ export function BotSkillsPage({ bot, me }: { bot: z.infer<typeof botSchema>; me:
       </section>
       <section className="skill-editor" aria-label="Your skills">
         <div><div className="eyebrow">Your library</div><h2>Your skills</h2><p className="muted">Manage content in your <Link to="/skills">skill library</Link>.</p></div>
-        {data.can_enable ? <>
+        {data.can_enable && !native ? <>
           {data.mine.map(skill => <div className="skill-bot-row" key={skill.skill_id}>
             <label className="check"><input type="checkbox" checked={skill.enabled} disabled={!!toggling[skill.skill_id]} onChange={event => void toggle(skill.skill_id, event.target.checked)} /><span className="skill-bot-name">/{skill.name}</span><span className="muted skill-own-description">{skill.description}</span></label>
             {toggleErrors[skill.skill_id] && <p className="skill-inline-error" role="alert">{toggleErrors[skill.skill_id]}</p>}
           </div>)}
           {!data.mine.length && <p className="muted">You have no skills yet. <Link to="/skills">Create one</Link>.</p>}
-          <p className="skill-disclosure">Enabling a skill shares its full instructions with every member of {bot.name}: the agent loads them into shared transcripts.</p>
-        </> : <p className="notice">You have read-only access to this bot. Members and admins can enable their own skills here.</p>}
+          <p className="skill-disclosure">Enabling a skill shares its full instructions with everyone who uses {bot.name}: the agent loads them into shared transcripts.</p>
+        </> : <p className="notice">{native ? 'Enable and disable skills in a browser signed in to this workspace.' : 'You have read-only access to this bot. Members and admins can enable their own skills here.'}</p>}
       </section>
     </div>}
   </main>;

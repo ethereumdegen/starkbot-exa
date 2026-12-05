@@ -1,11 +1,68 @@
-use starkbot_backend::{AppState, app, config::Config};
+use clap::{Parser, Subcommand};
+use starkbot_backend::{AppState, app, backup, config::Config};
+use std::path::PathBuf;
+
+/// The starkbot-exa server (the default) and its operator commands.
+#[derive(Parser)]
+#[command(name = "web", version)]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+#[derive(Subcommand)]
+enum Command {
+    /// Serve the web app and API (the default).
+    Serve,
+    /// Write a consistent snapshot of `${DATA_DIR}/starkbot.db` while the server runs
+    /// (SQLite `VACUUM INTO` over a read-only connection) and print the written paths.
+    Backup {
+        /// Output directory (created with mode 0700). Default `${DATA_DIR}/backups`.
+        #[arg(long, short)]
+        output: Option<PathBuf>,
+        /// Also copy `${DATA_DIR}/keys.json`, the generated encryption keys. Without
+        /// them, restored connection secrets and Secrets Store values cannot be decrypted.
+        #[arg(long)]
+        include_keys: bool,
+    },
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
+        .with_writer(std::io::stderr)
         .init();
+    match Cli::parse().command.unwrap_or(Command::Serve) {
+        Command::Serve => serve().await,
+        Command::Backup { output, include_keys } => {
+            // Only DATA_DIR and the key variables matter here: the rest of the server
+            // configuration is not validated, and nothing in DATA_DIR is created.
+            let env = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+            let data_dir = PathBuf::from(env("DATA_DIR").unwrap_or_else(|| starkbot_backend::config::DEFAULT_DATA_DIR.into()));
+            let output = output.unwrap_or_else(|| data_dir.join(backup::BACKUPS_DIR));
+            let written = backup::to_dir(
+                &data_dir,
+                &output,
+                include_keys,
+                env("INTEGRATION_ENCRYPTION_KEY").as_deref(),
+                env("SECRET_STORE_ENCRYPTION_KEY").as_deref(),
+            )
+            .await?;
+            println!("{}", written.database.display());
+            if let Some(keys) = &written.keys {
+                println!("{}", keys.display());
+            }
+            if let Some(notice) = backup::notice(&written.keys_not_saved) {
+                eprint!("warning: {notice}");
+            }
+            Ok(())
+        }
+    }
+}
+
+async fn serve() -> anyhow::Result<()> {
     let config = Config::from_env()?;
     let missing = config.missing();
     if !missing.is_empty() {

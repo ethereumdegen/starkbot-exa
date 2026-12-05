@@ -22,7 +22,7 @@ export function AgentApprovals({approvals, region, dialog, closeDialog, error, b
    {approval.tool_call.name === 'publish_repository' && <p>Approves publishing the workspace's <code>app</code> checkout to a new GitHub repository: Git initialization, staging and commit, creation of the repository and push of the exact source snapshot below. Private unless visibility explicitly says public; public makes this source visible to everyone. Provisioning consent does not approve publication.</p>}
    <details open={approval.status === 'pending'}><summary>Exact action details</summary><pre>{pretty(approval.tool_call.arguments)}</pre>{approval.tool_call.name === 'publish_repository' && <><p>Target checkout, workspace and owned publication branch</p><pre>{pretty(approval.binding)}</pre></>}</details>
    {approval.status === 'pending' && canWrite && <div className="inline-actions">{[true, false].map(approved => <button className={approved ? 'primary' : ''} key={String(approved)} disabled={busy} onClick={() => run(() => resolve(approval, {approved}))}>{approved ? 'Approve this exact action' : 'Deny'}</button>)}</div>}
-   {approval.status === 'pending' && !canWrite && <p className="muted">A project member with write access must resolve this approval.</p>}
+   {approval.status === 'pending' && !canWrite && <p className="muted">A member with write access must resolve this approval.</p>}
   </section>)}
  </section>;
 }

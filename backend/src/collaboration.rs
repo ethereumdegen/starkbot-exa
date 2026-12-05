@@ -302,7 +302,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/v3/notes/{id}", get(note))
         .route("/api/v3/notes/{id}/revisions", get(note_revisions))
 }
-#[utoipa::path(post,path="/api/v3/commands",request_body=Command,responses((status=200,body=Value),(status=409,description="Version conflict includes error.current and error.draft; command retries return original receipt")),security(("bearer"=[])))]
+#[utoipa::path(post,path="/api/v3/commands",request_body=Command,responses((status=200,body=Value),(status=409,description="Version conflict includes error.current and error.draft; command retries return original receipt")),tag="Chat and boards",security(("cookie"=[]),("bearer"=[])))]
 async fn command(State(state): State<AppState>, principal: Principal, Json(cmd): Json<Command>) -> ApiResult<Json<Value>> {
     Ok(Json(execute(&state, &principal, cmd).await?))
 }
@@ -395,7 +395,7 @@ async fn channel_value(c: &mut SqliteConnection, p: &Principal, id: Uuid) -> Api
     Ok(Channel::from_row(&row)?)
 }
 
-#[utoipa::path(get,path="/api/v3/channels",params(DirectoryPage),responses((status=200,body=Value)),security(("bearer"=[])))]
+#[utoipa::path(get,path="/api/v3/channels",params(DirectoryPage),responses((status=200,body=Value)),tag="Chat and boards",security(("cookie"=[]),("bearer"=[])))]
 async fn channels(State(state): State<AppState>, p: Principal, Query(page): Query<DirectoryPage>) -> ApiResult<Json<Value>> {
     let mut tx = p.read(&state).await?;
     // One snapshot gives directory entries and unread counters together.
@@ -442,7 +442,7 @@ async fn message_page(c: &mut SqliteConnection, id: Uuid, page: &Page) -> ApiRes
     let cursor = head(c, "channel", id).await?.to_string();
     Ok(json!({"messages":values,"cursor":cursor,"has_more":has_more,"next_before":next_before}))
 }
-#[utoipa::path(get,path="/api/v3/channels/{id}",responses((status=200,body=Value)),security(("bearer"=[])))]
+#[utoipa::path(get,path="/api/v3/channels/{id}",params(("id"=Uuid,Path)),responses((status=200,body=Value)),tag="Chat and boards",security(("cookie"=[]),("bearer"=[])))]
 async fn channel(State(state): State<AppState>, p: Principal, Path(id): Path<Uuid>) -> ApiResult<Json<Value>> {
     let mut tx = p.read(&state).await?;
     let ch = channel_value(&mut tx, &p, id).await?;
@@ -451,7 +451,7 @@ async fn channel(State(state): State<AppState>, p: Principal, Path(id): Path<Uui
     tx.commit().await?;
     Ok(Json(value))
 }
-#[utoipa::path(get,path="/api/v3/channels/{id}/messages",params(Page),responses((status=200,body=Value)),security(("bearer"=[])))]
+#[utoipa::path(get,path="/api/v3/channels/{id}/messages",params(("id"=Uuid,Path),Page),responses((status=200,body=Value)),tag="Chat and boards",security(("cookie"=[]),("bearer"=[])))]
 async fn messages(State(state): State<AppState>, p: Principal, Path(id): Path<Uuid>, Query(page): Query<Page>) -> ApiResult<Json<Value>> {
     let mut tx = p.read(&state).await?;
     let value = message_page(&mut tx, id, &page).await?;
@@ -482,7 +482,7 @@ pub async fn search_messages(
         .await?;
     Ok(rows.iter().map(ChatMessage::from_row).collect::<sqlx::Result<_>>()?)
 }
-#[utoipa::path(get,path="/api/v3/chat/search",params(Search),responses((status=200,body=Value)),security(("bearer"=[])))]
+#[utoipa::path(get,path="/api/v3/chat/search",params(Search),responses((status=200,body=Value)),tag="Chat and boards",security(("cookie"=[]),("bearer"=[])))]
 async fn search(State(state): State<AppState>, p: Principal, Query(query): Query<Search>) -> ApiResult<Json<Value>> {
     let before = query
         .before
@@ -494,7 +494,7 @@ async fn search(State(state): State<AppState>, p: Principal, Query(query): Query
     tx.commit().await?;
     Ok(Json(json!(values)))
 }
-#[utoipa::path(get,path="/api/v3/boards",params(DirectoryPage),responses((status=200,body=Value)),security(("bearer"=[])))]
+#[utoipa::path(get,path="/api/v3/boards",params(DirectoryPage),responses((status=200,body=Value)),tag="Chat and boards",security(("cookie"=[]),("bearer"=[])))]
 async fn boards(State(state): State<AppState>, p: Principal, Query(page): Query<DirectoryPage>) -> ApiResult<Json<Value>> {
     let mut tx = p.read(&state).await?;
     let limit = page.limit.unwrap_or(50).clamp(1, 100);
@@ -510,7 +510,7 @@ async fn boards(State(state): State<AppState>, p: Principal, Query(page): Query<
     tx.commit().await?;
     Ok(Json(json!({"boards":values,"has_more":has_more,"next_after":next_after})))
 }
-#[utoipa::path(get,path="/api/v3/boards/{id}",params(BoardPage),responses((status=200,body=Value)),security(("bearer"=[])))]
+#[utoipa::path(get,path="/api/v3/boards/{id}",params(("id"=Uuid,Path),BoardPage),responses((status=200,body=Value)),tag="Chat and boards",security(("cookie"=[]),("bearer"=[])))]
 async fn board(State(state): State<AppState>, p: Principal, Path(id): Path<Uuid>, Query(page): Query<BoardPage>) -> ApiResult<Json<Value>> {
     let mut tx = p.read(&state).await?;
     let board = board_value(&mut tx, id).await?;
@@ -532,7 +532,7 @@ async fn board(State(state): State<AppState>, p: Principal, Path(id): Path<Uuid>
     tx.commit().await?;
     Ok(Json(json!({"board":board,"columns":columns,"notes":notes,"cursor":cursor,"has_more":has_more,"next_before":next_before})))
 }
-#[utoipa::path(get,path="/api/v3/notes/{id}",responses((status=200,body=Value)),security(("bearer"=[])))]
+#[utoipa::path(get,path="/api/v3/notes/{id}",params(("id"=Uuid,Path)),responses((status=200,body=Value)),tag="Chat and boards",security(("cookie"=[]),("bearer"=[])))]
 async fn note(State(state): State<AppState>, p: Principal, Path(id): Path<Uuid>) -> ApiResult<Json<Value>> {
     let mut tx = p.read(&state).await?;
     let note = note_value(&mut tx, id).await?;
@@ -570,7 +570,7 @@ async fn note(State(state): State<AppState>, p: Principal, Path(id): Path<Uuid>)
     tx.commit().await?;
     Ok(Json(json!({"note":note,"comments":comments,"links":{"messages":linked_messages,"sessions":sessions},"cursor":cursor})))
 }
-#[utoipa::path(get,path="/api/v3/notes/{id}/revisions",responses((status=200,body=Value)),security(("bearer"=[])))]
+#[utoipa::path(get,path="/api/v3/notes/{id}/revisions",params(("id"=Uuid,Path)),responses((status=200,body=Value)),tag="Chat and boards",security(("cookie"=[]),("bearer"=[])))]
 async fn note_revisions(State(state): State<AppState>, p: Principal, Path(id): Path<Uuid>) -> ApiResult<Json<Value>> {
     let mut tx = p.read(&state).await?;
     exists(&mut tx, "note", id).await?;

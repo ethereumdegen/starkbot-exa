@@ -40,6 +40,25 @@ pub fn router() -> Router<AppState> {
         .layer(axum::middleware::map_response(crate::auth::private_response))
 }
 
+#[derive(utoipa::OpenApi)]
+#[openapi(
+    paths(
+        list,
+        create,
+        detail,
+        update,
+        secret_grant,
+        set_secret_grant,
+        revoke_secret_grant,
+        secrets,
+        create_secret,
+        update_secret,
+        revoke_secret
+    ),
+    components(schemas(BotInput, BotUpdate, SecretInput, GrantInput))
+)]
+pub struct BotDoc;
+
 const BOT_COLUMNS: &str = "id,name,color,created_by,created_at,updated_at";
 
 fn bot_view(row: &SqliteRow) -> ApiResult<Value> {
@@ -61,6 +80,16 @@ pub async fn list_bots(tx: &mut SqliteConnection) -> ApiResult<Vec<Value>> {
     rows.iter().map(bot_view).collect()
 }
 
+/// All bots, oldest first.
+#[utoipa::path(
+    get, path="/api/v3/bots",
+    responses(
+        (status=200,description="{bots: [{id, name, color, created_by, created_at, updated_at}], has_more: false}",body=Value),
+        (status=401,description="Authentication required")
+    ),
+    security(("cookie"=[]),("bearer"=[])),
+    tag="Bots"
+)]
 async fn list(State(state): State<AppState>, principal: Principal) -> ApiResult<Json<Value>> {
     let mut tx = principal.read(&state).await?;
     let bots = list_bots(&mut tx).await?;
@@ -68,6 +97,18 @@ async fn list(State(state): State<AppState>, principal: Principal) -> ApiResult<
     Ok(Json(json!({"bots":bots,"has_more":false})))
 }
 
+/// One bot.
+#[utoipa::path(
+    get, path="/api/v3/bots/{bot_id}",
+    params(("bot_id"=Uuid, Path, description="Bot id")),
+    responses(
+        (status=200,description="{id, name, color, created_by, created_at, updated_at}",body=Value),
+        (status=401,description="Authentication required"),
+        (status=404,description="Bot not found")
+    ),
+    security(("cookie"=[]),("bearer"=[])),
+    tag="Bots"
+)]
 async fn detail(State(state): State<AppState>, principal: Principal, Path(bot_id): Path<Uuid>) -> ApiResult<Json<Value>> {
     let mut tx = principal.read(&state).await?;
     let row = sqlx::query(&format!("SELECT {BOT_COLUMNS} FROM bots WHERE id=$1"))
@@ -79,7 +120,7 @@ async fn detail(State(state): State<AppState>, principal: Principal, Path(bot_id
     Ok(Json(bot_view(&row)?))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 struct BotInput {
     name: String,
@@ -106,6 +147,18 @@ async fn emit_instance(tx: &mut SqliteConnection, kind: &str, data: Value) -> Ap
     Ok(())
 }
 
+/// Browser members and admins create a bot.
+#[utoipa::path(
+    post, path="/api/v3/bots", request_body=BotInput,
+    responses(
+        (status=201,description="{id, name, color, created_by, created_at, updated_at}",body=Value),
+        (status=400,description="Invalid name or color"),
+        (status=401,description="Authentication required"),
+        (status=403,description="Browser session with member or admin role required")
+    ),
+    security(("cookie"=[])),
+    tag="Bots"
+)]
 async fn create(State(state): State<AppState>, principal: Principal, Json(input): Json<BotInput>) -> ApiResult<(StatusCode, Json<Value>)> {
     principal.browser()?;
     principal.control()?;
@@ -143,7 +196,7 @@ async fn manages(tx: &mut SqliteConnection, principal: &Principal, bot_id: Uuid)
     Ok(principal.admin().is_ok() || (principal.control().is_ok() && row.opt_uuid("created_by")? == Some(principal.user_id)))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 struct BotUpdate {
     name: Option<String>,
@@ -151,6 +204,19 @@ struct BotUpdate {
 }
 
 /// Admins, and the bot's creator while still a member or admin, rename or recolor it.
+#[utoipa::path(
+    patch, path="/api/v3/bots/{bot_id}", request_body=BotUpdate,
+    params(("bot_id"=Uuid, Path, description="Bot id")),
+    responses(
+        (status=200,description="Updated bot",body=Value),
+        (status=400,description="Invalid name or color"),
+        (status=401,description="Authentication required"),
+        (status=403,description="Not an admin or the bot's creator"),
+        (status=404,description="Bot not found")
+    ),
+    security(("cookie"=[])),
+    tag="Bots"
+)]
 async fn update(
     State(state): State<AppState>,
     principal: Principal,
@@ -217,6 +283,16 @@ fn encrypt_secret(state: &AppState, vault_id: Uuid, secret_id: Uuid, name: &str,
 }
 
 /// The caller's own vault inventory (metadata only, never values).
+#[utoipa::path(
+    get, path="/api/v3/secrets",
+    responses(
+        (status=200,description="Secrets: [{id, name, metadata, key_version, created_at, updated_at}]",body=Value),
+        (status=401,description="Authentication required"),
+        (status=403,description="Browser session required")
+    ),
+    security(("cookie"=[])),
+    tag="Secrets"
+)]
 async fn secrets(State(state): State<AppState>, principal: Principal) -> ApiResult<Json<Value>> {
     principal.browser()?;
     let mut tx = principal.read(&state).await?;
@@ -230,10 +306,11 @@ async fn secrets(State(state): State<AppState>, principal: Principal) -> ApiResu
     Ok(Json(Value::Array(rows.iter().map(secret_view).collect::<ApiResult<Vec<_>>>()?)))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 struct SecretInput {
     name: String,
+    #[schema(write_only)]
     value: String,
 }
 
@@ -263,6 +340,19 @@ async fn vault_id(tx: &mut SqliteConnection, user_id: Uuid) -> ApiResult<Uuid> {
     Ok(id)
 }
 
+/// Store a secret in the caller's vault (browser only). The value is never returned.
+#[utoipa::path(
+    post, path="/api/v3/secrets", request_body=SecretInput,
+    responses(
+        (status=201,description="{id, name, metadata, key_version, created_at, updated_at}",body=Value),
+        (status=400,description="Invalid secret name or value"),
+        (status=401,description="Authentication required"),
+        (status=403,description="Browser session required"),
+        (status=503,description="Encryption key unavailable")
+    ),
+    security(("cookie"=[])),
+    tag="Secrets"
+)]
 async fn create_secret(
     State(state): State<AppState>,
     principal: Principal,
@@ -292,6 +382,20 @@ async fn create_secret(
     Ok((StatusCode::CREATED, Json(result)))
 }
 
+/// Replace a secret's name and value (browser only); bumps key_version.
+#[utoipa::path(
+    put, path="/api/v3/secrets/{id}", request_body=SecretInput,
+    params(("id"=Uuid, Path, description="Secret id")),
+    responses(
+        (status=200,description="{id, name, metadata, key_version, created_at, updated_at}",body=Value),
+        (status=400,description="Invalid secret name or value"),
+        (status=401,description="Authentication required"),
+        (status=403,description="Browser session required"),
+        (status=404,description="Secret not found")
+    ),
+    security(("cookie"=[])),
+    tag="Secrets"
+)]
 async fn update_secret(
     State(state): State<AppState>,
     principal: Principal,
@@ -326,6 +430,19 @@ async fn update_secret(
     Ok(Json(result))
 }
 
+/// Revoke a secret in the caller's vault (browser only).
+#[utoipa::path(
+    delete, path="/api/v3/secrets/{id}",
+    params(("id"=Uuid, Path, description="Secret id")),
+    responses(
+        (status=204,description="Revoked"),
+        (status=401,description="Authentication required"),
+        (status=403,description="Browser session required"),
+        (status=404,description="Secret not found")
+    ),
+    security(("cookie"=[])),
+    tag="Secrets"
+)]
 async fn revoke_secret(State(state): State<AppState>, principal: Principal, Path(id): Path<Uuid>) -> ApiResult<StatusCode> {
     principal.browser()?;
     let mut tx = principal.write(&state).await?;
@@ -346,7 +463,7 @@ async fn revoke_secret(State(state): State<AppState>, principal: Principal, Path
     Ok(StatusCode::NO_CONTENT)
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 struct GrantInput {
     scope: String,
@@ -371,6 +488,17 @@ async fn grant_vault(tx: &mut SqliteConnection, principal: &Principal, bot_id: U
 }
 
 /// The caller's grant of their vault to the bot, or null.
+#[utoipa::path(
+    get, path="/api/v3/bots/{bot_id}/secrets/grant",
+    params(("bot_id"=Uuid, Path, description="Bot id")),
+    responses(
+        (status=200,description="{id, scope, expires_at, created_at} or null",body=Value),
+        (status=401,description="Authentication required"),
+        (status=403,description="Browser session required")
+    ),
+    security(("cookie"=[])),
+    tag="Secrets"
+)]
 async fn secret_grant(State(state): State<AppState>, principal: Principal, Path(bot_id): Path<Uuid>) -> ApiResult<Json<Value>> {
     principal.browser()?;
     let mut tx = principal.read(&state).await?;
@@ -386,6 +514,20 @@ async fn secret_grant(State(state): State<AppState>, principal: Principal, Path(
     Ok(Json(row.as_ref().map(grant_view).transpose()?.unwrap_or(Value::Null)))
 }
 
+/// Grant (or replace the grant of) the caller's vault to a bot they manage.
+#[utoipa::path(
+    put, path="/api/v3/bots/{bot_id}/secrets/grant", request_body=GrantInput,
+    params(("bot_id"=Uuid, Path, description="Bot id")),
+    responses(
+        (status=200,description="{id, scope, expires_at, created_at}",body=Value),
+        (status=400,description="scope must be metadata or use"),
+        (status=401,description="Authentication required"),
+        (status=403,description="Browser session required or bot not managed by caller"),
+        (status=404,description="Bot not found")
+    ),
+    security(("cookie"=[])),
+    tag="Secrets"
+)]
 async fn set_secret_grant(
     State(state): State<AppState>,
     principal: Principal,
@@ -417,6 +559,19 @@ async fn set_secret_grant(
     Ok(Json(result))
 }
 
+/// Revoke the caller's vault grant to the bot.
+#[utoipa::path(
+    delete, path="/api/v3/bots/{bot_id}/secrets/grant",
+    params(("bot_id"=Uuid, Path, description="Bot id")),
+    responses(
+        (status=204,description="Revoked"),
+        (status=401,description="Authentication required"),
+        (status=403,description="Browser session required or bot not managed by caller"),
+        (status=404,description="Bot not found")
+    ),
+    security(("cookie"=[])),
+    tag="Secrets"
+)]
 async fn revoke_secret_grant(State(state): State<AppState>, principal: Principal, Path(bot_id): Path<Uuid>) -> ApiResult<StatusCode> {
     principal.browser()?;
     let mut tx = principal.write(&state).await?;

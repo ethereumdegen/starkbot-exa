@@ -28,7 +28,7 @@ pub struct SuiteConfig {
 pub struct Target {
     /// Deployment origin, e.g. `https://starkbot-exa-eqas8.ondigitalocean.app`.
     pub url: String,
-    /// Bot whose Agent Chat is evaluated; the API key must belong to its agent project.
+    /// Bot whose Agent Chat is evaluated; the API key needs a control (or admin) scope.
     pub bot_id: Uuid,
     #[serde(default = "default_api_key_env")]
     pub api_key_env: String,

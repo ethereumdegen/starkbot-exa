@@ -6,7 +6,7 @@ import { OrphanToolResult, ToolCallView, type ToolContext } from './AgentTools';
 export function AgentTranscript({entries, members, context}: {entries: TranscriptEntry[]; members: z.infer<typeof memberSchema>[]; context: ToolContext}) {
  const calls = new Set(entries.flatMap(entry => entry.tool_calls.map(call => call.id)));
  const results = new Map(entries.flatMap(entry => entry.role === 'tool' && entry.tool_call_id ? [[entry.tool_call_id, entry] as const] : []));
- const author = (entry: TranscriptEntry) => entry.role === 'assistant' ? 'Agent' : entry.author_name || members.find(member => member.user_id === entry.user_id)?.display_name || entry.user_id || entry.role;
+ const author = (entry: TranscriptEntry) => entry.role === 'assistant' ? 'Agent' : entry.author_name || members.find(member => member.id === entry.user_id)?.display_name || entry.user_id || entry.role;
  return <div className="agent-messages" role="log" aria-label="Shared agent transcript" aria-relevant="additions text">
   {entries.map((entry, index) => {
    if (entry.role === 'tool') return entry.tool_call_id && calls.has(entry.tool_call_id) ? null : <article className="agent-message agent-message-tool" key={index}><OrphanToolResult entry={entry}/></article>;

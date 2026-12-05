@@ -16,8 +16,8 @@ export type BotSkills = z.infer<typeof botSkillsSchema>;
 
 export type SkillDraft = { name: string; description: string; body: string; hidden: boolean };
 
-export const accountSkillsPath = '/api/v2/skills';
-export const botSkillsPath = (botId: string) => `/api/v2/bots/${encodeURIComponent(botId)}/skills`;
+export const accountSkillsPath = '/api/v3/skills';
+export const botSkillsPath = (botId: string) => `/api/v3/bots/${encodeURIComponent(botId)}/skills`;
 
 export function createSkill(draft: SkillDraft) { return api(accountSkillsPath, 'POST', draft, undefined, accountSkillSchema); }
 export function updateSkill(id: string, draft: SkillDraft, expectedUpdatedAt: string) { return api(`${accountSkillsPath}/${encodeURIComponent(id)}`, 'PATCH', { ...draft, expected_updated_at: expectedUpdatedAt }, undefined, accountSkillSchema); }

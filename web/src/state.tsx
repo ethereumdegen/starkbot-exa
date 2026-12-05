@@ -2,40 +2,53 @@ import { createContext, useCallback, useContext, useEffect, useRef, useState, ty
 import { useLocation, useNavigate, type NavigateOptions, type To } from 'react-router-dom';
 import { z } from 'zod';
 import { api, ApiError, errorText, Realtime, uuid, type Stream, type Data } from './transport';
-import { commandResult, type Me } from './models';
-interface ProjectState { projectId:string; me:Me; realtime:Realtime | null; status:string; base:string; root:string; canWrite:boolean; admin:boolean; refreshAuthority:()=>Promise<void>; command:(operation:string,resource_id:string,payload:Data,id?:string)=>Promise<z.infer<typeof commandResult>> }
-const ProjectScopeContext = createContext<ProjectState | null>(null);
-export function ProjectProvider({projectId,role,me,root,refreshAuthority,children}:{projectId:string;role:'admin'|'member'|'viewer';me:Me;root?:string;refreshAuthority:()=>Promise<void>;children:ReactNode}) {
+import { commandResult, type Bot, type Me } from './models';
+/** Every instance route lives under `/api/v3` (one instance = one team; no tenant segment). */
+export const API = '/api/v3';
+interface WorkspaceState { me:Me; realtime:Realtime | null; status:string; canWrite:boolean; admin:boolean; refreshAuthority:()=>Promise<void>; command:(operation:string,resource_id:string,payload:Data,id?:string)=>Promise<z.infer<typeof commandResult>> }
+const WorkspaceContext = createContext<WorkspaceState | null>(null);
+/** The signed-in instance: one realtime socket, the caller's role and the collaboration command channel. */
+export function WorkspaceProvider({me,refreshAuthority,children}:{me:Me;refreshAuthority:()=>Promise<void>;children:ReactNode}) {
   const [status,setStatus] = useState('Connecting');
   const [realtime,setRealtime] = useState<Realtime|null>(null);
   const unresolved=useRef(new Map<string,string>());
-  const base = `/api/v2/projects/${projectId}`;
-  const workspaceRoot = root || `/projects/${projectId}`;
-  useEffect(() => { const connection = new Realtime(projectId,setStatus); setRealtime(connection); return () => { connection.close(); }; },[projectId]);
+  useEffect(() => { const connection = new Realtime(setStatus); setRealtime(connection); return () => { connection.close(); }; },[]);
   const command = useCallback(async(operation:string,resource_id:string,payload:Data,id?:string)=>{
     const fingerprint=JSON.stringify([operation,resource_id,payload]);
     const existing=unresolved.current.get(fingerprint);
     if(!id&&!existing&&unresolved.current.size>=256)throw new Error('Too many commands have unknown outcomes. Reconnect and reconcile before sending more.');
     const commandId=id||existing||uuid();
     unresolved.current.set(fingerprint,commandId);
-    try{const result=await api(`${base}/commands`,'POST',{id:commandId,operation,resource_id,payload},undefined,commandResult);unresolved.current.delete(fingerprint);return result;}
+    try{const result=await api(`${API}/commands`,'POST',{id:commandId,operation,resource_id,payload},undefined,commandResult);unresolved.current.delete(fingerprint);return result;}
     catch(reason){if(reason instanceof ApiError&&reason.status>=400&&reason.status<500)unresolved.current.delete(fingerprint);throw reason;}
-  },[base]);
-  return <ProjectScopeContext.Provider value={{projectId,me,realtime,status,base,root:workspaceRoot,canWrite:role !== 'viewer',admin:role === 'admin',refreshAuthority,command}}>{children}</ProjectScopeContext.Provider>;
+  },[]);
+  // Member and admin actions also need a control/admin credential (API keys carry a scope; browser sessions are admin-scoped).
+  const canWrite=me.user.role!=='viewer'&&me.credential.scope!=='read';
+  const admin=me.user.role==='admin'&&me.credential.scope==='admin';
+  return <WorkspaceContext.Provider value={{me,realtime,status,canWrite,admin,refreshAuthority,command}}>{children}</WorkspaceContext.Provider>;
 }
-export function useProjectScope() { const project = useContext(ProjectScopeContext); if (!project) throw new Error('Project context missing'); return project; }
-export function ProjectConnection() {
-  const {status,refreshAuthority}=useProjectScope();const refresh=useRef(refreshAuthority);refresh.current=refreshAuthority;
+export function useWorkspace() { const workspace = useContext(WorkspaceContext); if (!workspace) throw new Error('Workspace context missing'); return workspace; }
+interface BotScope { bot:Bot; base:string; root:string; manage:boolean }
+const BotContext = createContext<BotScope | null>(null);
+/** One bot's pages: `base` is its API root (`/api/v3/bots/{id}`), `root` its route; `manage` mirrors the server's bot-manager rule (an admin, or its creator with member authority). */
+export function BotProvider({bot,children}:{bot:Bot;children:ReactNode}) {
+  const {me,admin,canWrite}=useWorkspace();
+  return <BotContext.Provider value={{bot,base:`${API}/bots/${bot.id}`,root:`/bots/${bot.id}`,manage:admin||(canWrite&&bot.created_by===me.user.id)}}>{children}</BotContext.Provider>;
+}
+export function useBotScope() { const scope = useContext(BotContext); if (!scope) throw new Error('Bot context missing'); return scope; }
+export function WorkspaceConnection() {
+  const {status,refreshAuthority}=useWorkspace();const refresh=useRef(refreshAuthority);refresh.current=refreshAuthority;
   useEffect(()=>{if(status.startsWith('Connected'))void refresh.current().catch(()=>{});},[status]);
   return <span className={`connection${status.startsWith('Connected')?' online':''}`} role="status" title={status} aria-label={status}><span className="primary-label">{status}</span></span>;
 }
-export function useProjectNavigate() {
+/** `navigate` that ignores calls after the page unmounted (an async action finishing late). */
+export function useMountedNavigate() {
   const navigate=useNavigate();const active=useRef(true);
   useEffect(()=>{active.current=true;return()=>{active.current=false;};},[]);
   return useCallback((to:To,options?:NavigateOptions)=>{if(active.current)navigate(to,options);},[navigate]);
 }
 export function useResource<T>(path:string|null,schema:z.ZodType<T,z.ZodTypeDef,unknown>,stream?:Stream,resourceId?:string,pagination?:'header'|'tail'|'id'|'read-state'|'channels'|'boards'|'notes') {
-  const {realtime} = useContext(ProjectScopeContext) || {realtime:null};
+  const {realtime} = useContext(WorkspaceContext) || {realtime:null};
   const [data,setData] = useState<T>(); const [error,setError] = useState(''); const [loading,setLoading] = useState(true);
   const [loadedPath,setLoadedPath] = useState<string|null>();const [errorPath,setErrorPath]=useState<string|null>();
   const loader = useRef<()=>Promise<void>>(async()=>{});

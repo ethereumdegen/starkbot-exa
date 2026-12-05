@@ -1,11 +1,10 @@
-//! Opt-in consumer checks against a REAL isolated project. Requires
-//! STARKBOT_URL, STARKBOT_PROJECT_ID, STARKBOT_API_KEY, and
-//! STARKBOT_EVAL_ISOLATED_PROJECT equal to that project UUID. The revocation
-//! check additionally requires an actual admin browser session supplied
+//! Opt-in consumer checks against a REAL test instance (never production:
+//! fixtures are retained). Requires `--live`, STARKBOT_URL and STARKBOT_API_KEY.
+//! The revocation check additionally requires an actual browser session supplied
 //! through STARKBOT_EVAL_SESSION and STARKBOT_EVAL_CSRF; no identity is forged.
-//! All created channels/boards/tasks are retained as evidence. No new project,
-//! model judge, production fixture, local execution or invented baseline is used.
-use crate::{http::HttpApi, isolated_project, private_directory, required, write_json};
+//! All created channels/boards/tasks are retained as evidence. No model judge,
+//! production fixture, local execution or invented baseline is used.
+use crate::{http::HttpApi, private_directory, required, write_json};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -21,10 +20,7 @@ fn id(value: &Value, field: &str) -> Result<Uuid> {
 async fn command(api: &HttpApi, body: &Value, expected: u16) -> Result<Value> {
     let response = api
         .client
-        .post(format!(
-            "{}/api/v2/projects/{}/commands",
-            api.base, api.project_id
-        ))
+        .post(format!("{}/api/v3/commands", api.base))
         .bearer_auth(&api.token)
         .json(body)
         .send()
@@ -40,46 +36,35 @@ async fn command(api: &HttpApi, body: &Value, expected: u16) -> Result<Value> {
 pub async fn run(live: bool, output: PathBuf) -> Result<()> {
     if !live {
         bail!(
-            "collaboration requires --live and an explicitly isolated test project; creates real retained collaboration resources and a temporary issued key"
+            "collaboration requires --live and a test instance; creates real retained collaboration resources and a temporary issued key"
         );
     }
-    let project_id = isolated_project(
-        &required("STARKBOT_PROJECT_ID")?,
-        &required("STARKBOT_EVAL_ISOLATED_PROJECT")?,
-    )?;
     let session = required("STARKBOT_EVAL_SESSION")?;
     let csrf = required("STARKBOT_EVAL_CSRF")?;
     if session.chars().any(char::is_whitespace) || session.contains(';') {
         bail!("Expected one opaque browser session token");
     }
-    let api = HttpApi::new(
-        required("STARKBOT_URL")?,
-        required("STARKBOT_API_KEY")?,
-        project_id,
-    )
-    .await?;
+    let api = HttpApi::new(required("STARKBOT_URL")?, required("STARKBOT_API_KEY")?).await?;
     private_directory(&output)?;
     let marker = format!("evaluation-{}", Uuid::new_v4());
-    let project: Value = api.request("GET", "", None).await?;
-    if id(&project, "project")? != project_id {
-        bail!("Project metadata identity mismatch");
-    }
-    let default_channel = Uuid::parse_str(
-        project["channel_id"]
-            .as_str()
-            .context("Project has no default channel")?,
-    )?;
+    let channels: Value = api.request("GET", "/channels?limit=100", None).await?;
+    let default_channel = channels["channels"]
+        .as_array()
+        .context("Missing channel directory")?
+        .iter()
+        .find(|channel| channel["is_default"] == true)
+        .map(|channel| id(&json!({ "channel": channel }), "channel"))
+        .transpose()?
+        .context("Instance has no default channel")?;
     let default: Value = api
         .request("GET", &format!("/channels/{default_channel}"), None)
         .await?;
-    if default["channel"]["name"] != project["name"]
-        || default["channel"]["project_id"].as_str() != Some(project_id.to_string().as_str())
-    {
-        bail!("Project does not have its exact-name, project-bound default channel");
+    if default["channel"]["is_default"] != true {
+        bail!("Default channel snapshot does not report is_default");
     }
-    // Dedicated retained fixtures keep pre-existing project conversations untouched.
+    // Dedicated retained fixtures keep pre-existing instance conversations untouched.
     let channel = api
-        .command("channel.create", project_id, json!({"name":marker}))
+        .command("channel.create", Uuid::nil(), json!({"name":marker}))
         .await?;
     let channel_id = id(&channel, "channel")?;
     let send = json!({"id":Uuid::new_v4(),"operation":"chat.send","resource_id":channel_id,"payload":{"body":marker}});
@@ -101,7 +86,7 @@ pub async fn run(live: bool, output: PathBuf) -> Result<()> {
         bail!("Retry created a duplicate or changed the committed message");
     }
     let board = api
-        .command("board.create", project_id, json!({"name":marker}))
+        .command("board.create", Uuid::nil(), json!({"name":marker}))
         .await?;
     let board_id = id(&board, "board")?;
     let note = api
@@ -128,23 +113,24 @@ pub async fn run(live: bool, output: PathBuf) -> Result<()> {
     }
     write_json(
         output.join("collaboration.json"),
-        &json!({"project_id":project_id,"project":project,"default_channel":default,"channel":channel,"command":send,"result":first,"replay":replay,"collision":collision_result,"snapshot":snapshot,"board":board,"note":note,"edited":edited,"conflict":conflict_result,"task":task,"judge":"none: actual API status, durable identity, snapshot and conflict assertions"}),
+        &json!({"default_channel":default,"channel":channel,"command":send,"result":first,"replay":replay,"collision":collision_result,"snapshot":snapshot,"board":board,"note":note,"edited":edited,"conflict":conflict_result,"task":task,"judge":"none: actual API status, durable identity, snapshot and conflict assertions"}),
     )?;
 
-    // Only a real admin cookie can issue/revoke a key. Revoke before reporting
+    // Only a real browser session can issue/revoke a key. Revoke before reporting
     // any subsequent assertion failure; never retain the one-time secret.
-    let key_url = format!("{}/api/v2/projects/{project_id}/keys", api.base);
+    let key_url = format!("{}/api/v3/keys", api.base);
     let issue = api
         .client
         .post(&key_url)
         .header("cookie", format!("starkbot_session={session}"))
         .header("x-csrf-token", &csrf)
+        .header("origin", &api.base)
         .json(&json!({"name":marker,"scope":"control","expires_in_days":1}))
         .send()
         .await?;
     if !issue.status().is_success() {
         bail!(
-            "Real admin session could not issue evaluation key: {}",
+            "Real browser session could not issue evaluation key: {}",
             issue.status()
         );
     }
@@ -155,16 +141,13 @@ pub async fn run(live: bool, output: PathBuf) -> Result<()> {
         .context("Missing one-time issued key")?;
     let authorized = api
         .client
-        .get(format!(
-            "{}/api/v2/projects/{project_id}/channels",
-            api.base
-        ))
+        .get(format!("{}/api/v3/channels", api.base))
         .bearer_auth(key)
         .send()
         .await;
     let revoke = api.client.delete(format!("{key_url}/{key_id}"))
         .header("cookie",format!("starkbot_session={session}"))
-        .header("x-csrf-token",&csrf).send().await.with_context(|| format!("Evaluation key {key_id} revocation is unconfirmed; revoke it in project settings before retrying"))?;
+        .header("x-csrf-token",&csrf).header("origin",&api.base).send().await.with_context(|| format!("Evaluation key {key_id} revocation is unconfirmed; revoke it in API key settings before retrying"))?;
     if !revoke.status().is_success() {
         bail!("Evaluation key {key_id} could not be revoked; manually revoke it before retrying");
     }
@@ -176,19 +159,16 @@ pub async fn run(live: bool, output: PathBuf) -> Result<()> {
     }
     let denied_read = api
         .client
-        .get(format!(
-            "{}/api/v2/projects/{project_id}/channels",
-            api.base
-        ))
+        .get(format!("{}/api/v3/channels", api.base))
         .bearer_auth(key)
         .send()
         .await?
         .status();
-    let denied_write = api.client.post(format!("{}/api/v2/projects/{project_id}/commands",api.base)).bearer_auth(key)
+    let denied_write = api.client.post(format!("{}/api/v3/commands",api.base)).bearer_auth(key)
         .json(&json!({"id":Uuid::new_v4(),"operation":"chat.send","resource_id":channel_id,"payload":{"body":"must not commit"}})).send().await?.status();
     let denied_identity = api
         .client
-        .get(format!("{}/api/v2/me", api.base))
+        .get(format!("{}/api/v3/me", api.base))
         .bearer_auth(key)
         .send()
         .await?
@@ -212,11 +192,11 @@ pub async fn run(live: bool, output: PathBuf) -> Result<()> {
     }
     write_json(
         output.join("revocation.json"),
-        &json!({"project_id":project_id,"key_id":key_id,"issued_read_status":authorized.as_u16(),"revoked":true,"denied_read":denied_read.as_u16(),"denied_write":denied_write.as_u16(),"denied_identity":denied_identity.as_u16(),"durable_state_unchanged":true}),
+        &json!({"key_id":key_id,"issued_read_status":authorized.as_u16(),"revoked":true,"denied_read":denied_read.as_u16(),"denied_write":denied_write.as_u16(),"denied_identity":denied_identity.as_u16(),"durable_state_unchanged":true}),
     )?;
     write_json(
         output.join("report.json"),
-        &json!({"passed":true,"project_id":project_id,"collaboration":true,"command_deduplication":true,"conflict_preserves_committed_edit":true,"real_key_revocation":true,"model_calls":0,"judge":"none","fixtures_retained":true}),
+        &json!({"passed":true,"collaboration":true,"command_deduplication":true,"conflict_preserves_committed_edit":true,"real_key_revocation":true,"model_calls":0,"judge":"none","fixtures_retained":true}),
     )?;
     Ok(())
 }

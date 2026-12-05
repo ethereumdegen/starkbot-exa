@@ -2,6 +2,8 @@
 
 Branch `single-tenant-sqlite`. Production (`main`, multi-tenant Postgres) is untouched until we switch.
 
+**Keeping up with `main`:** merge `origin/main` into this branch at every phase boundary (last: `6da3a05`, through `72bfc17`). Files rewritten here (backend modules, schema, auth) take this branch's side and get upstream's changes ported by meaning, not text; everything else merges normally.
+
 ## Decisions
 
 | Area | Decision |
@@ -10,10 +12,10 @@ Branch `single-tenant-sqlite`. Production (`main`, multi-tenant Postgres) is unt
 | Sign-in | [futureauth](https://github.com/ethereumdegen/futureauth-sdk) email one-time codes (and magic links), with the SDK's SQLite backend storing users/sessions/codes in our database. Google OIDC is removed. |
 | Who may join | Emails in `ADMIN_EMAILS` become admins on first sign-in. Everyone else needs an email-bound invitation from an admin, or an email domain listed in `ALLOWED_EMAIL_DOMAINS` (joins as member). Anyone else is refused after code verification and gets no session. |
 | Database | One SQLite file, `${DATA_DIR}/starkbot.db`, WAL mode. One fresh schema; the Postgres migration history is not carried over. Fresh start: no import of existing Postgres data. |
-| Secrets | `INTEGRATION_ENCRYPTION_KEY` and `SECRET_STORE_ENCRYPTION_KEY` are generated into `${DATA_DIR}/keys.json` (mode 0600) on first boot unless set in the environment; environment values win. |
+| Secrets | `INTEGRATION_ENCRYPTION_KEY` and `SECRET_STORE_ENCRYPTION_KEY` are generated into `${DATA_DIR}/keys.json` (mode 0600) on first boot unless set in the environment; environment values win. With Litestream both must be set in the environment (it replicates only the database); the entrypoint refuses to start otherwise, or when they differ from an existing `keys.json`. Keys are never stored in the database (a replica would then carry ciphertext and key together). |
 | Realtime | Single process: the in-process broadcast plus database catch-up. Redis is removed; presence/typing are kept in memory. |
 | Hosting | Hermes-style: everything durable lives in `/data`; the image is stateless and prebuilt (`ghcr.io/ethereumdegen/starkbot-exa`, amd64 + arm64); exactly one instance. Targets: Render (image + disk), DigitalOcean Droplet + volume (script), Fly.io (volume), Docker Compose. Optional Litestream replication to S3-compatible storage (DigitalOcean Spaces, R2, S3). DigitalOcean App Platform is unsupported (no volumes). |
-| Backups | `starkbot-exa backup` and an admin download produce a consistent single-file snapshot (SQLite online backup); Litestream when configured; platform disk snapshots otherwise. |
+| Backups | `web backup` (subcommand of the server binary) and the admin download `GET /api/v3/admin/backup` produce a consistent single-file snapshot (`VACUUM INTO` on a read-only connection), optionally with `keys.json`; Litestream when configured; platform disk snapshots otherwise. |
 
 ## Required configuration
 
@@ -25,7 +27,7 @@ Branch `single-tenant-sqlite`. Production (`main`, multi-tenant Postgres) is unt
 | `DATA_DIR` | no (default `/data` in the image, `./data` locally) | Database, keys, backups |
 | `ALLOWED_EMAIL_DOMAINS` | no | Domains whose users may join as members without an invitation |
 | `FUTUREAUTH_API_URL`, `FUTUREAUTH_PROJECT_NAME` | no | Defaults `https://future-auth.com`, `starkbot-exa` |
-| `LITESTREAM_REPLICA_URL` + S3 credentials | no | Enables continuous replication |
+| `LITESTREAM_REPLICA_URL` (+ `LITESTREAM_ACCESS_KEY_ID`, `LITESTREAM_SECRET_ACCESS_KEY`, optional `LITESTREAM_ENDPOINT`, `LITESTREAM_REGION`) | no | Enables continuous replication (then both encryption keys are required in the environment) |
 | existing `STARKBOT_MAX_TURNS`, `STARKBOT_CONTEXT_BYTES`, `STARKBOT_MAX_RUN_SECS`, `BUILDR_BASE_URL`, provider base URLs | no | Unchanged |
 
 ## SQLite conventions (all code follows these)
@@ -76,7 +78,40 @@ Branch `single-tenant-sqlite`. Production (`main`, multi-tenant Postgres) is unt
 
 ## API v3 routes
 
-Every route below needs a signed-in principal (browser session or API key); "role" is the minimum instance role (`viewer` < `member` < `admin`), and member/admin actions also need a `control`/`admin`-scoped key when called with an API key. Browser unsafe methods need `x-csrf-token` plus an exact `Origin`. The auth/team routes are listed under "Auth" above.
+Every route below needs a signed-in principal (browser session or API key) unless its role is "public"; "role" is the minimum instance role (`viewer` < `member` < `admin`), and member/admin actions also need a `control`/`admin`-scoped key when called with an API key ("browser": API keys get 403). Browser unsafe methods need `x-csrf-token` plus an exact `Origin`. `GET /api/v3/openapi.json` documents every mounted route (`openapi.rs` merges each module's utoipa `*Doc`; the test `openapi::tests` fails when a mounted path or method is undocumented, or a documented one is not mounted).
+
+### Auth, team and API keys (`auth.rs`, `team.rs`)
+
+Request and response shapes are under "Auth (phase A)" above.
+
+| Method | Path | Role |
+| --- | --- | --- |
+| POST | `/api/v3/auth/code`, `/api/v3/auth/code/verify` | public |
+| POST | `/api/v3/auth/magic-link`, `/api/v3/auth/magic-link/verify` | public |
+| GET | `/api/v3/auth/session`, `/api/v3/auth/csrf`, `/api/v3/auth/sessions` | any, browser |
+| POST | `/api/v3/auth/sign-out`, `/api/v3/auth/sessions/revoke-all` | any, browser |
+| DELETE | `/api/v3/auth/sessions/{id}` | any, browser (own sessions) |
+| GET | `/api/v3/me` | any |
+| POST | `/api/v3/device/start`, `/api/v3/device/poll` | public |
+| POST | `/api/v3/device/approve` | any, browser (key scope capped by role) |
+| GET | `/api/v3/members` | viewer |
+| PATCH | `/api/v3/members/{id}` | admin, browser |
+| GET | `/api/v3/invitations` | admin |
+| POST | `/api/v3/invitations` | admin, browser |
+| DELETE | `/api/v3/invitations/{id}` | admin, browser |
+| GET | `/api/v3/keys` | any (own keys) |
+| POST | `/api/v3/keys` | any, browser (scope capped by role) |
+| DELETE | `/api/v3/keys/{id}` | any, browser (own keys) |
+
+### Health, contract and backup (`health.rs`, `openapi.rs`, `backup.rs`)
+
+| Method | Path | Role | Notes |
+| --- | --- | --- | --- |
+| GET | `/health/live`, `/api/v3/health/live` | public | `{status:"ok"}` |
+| GET | `/health/ready`, `/api/v3/health/ready` | public | 200 or 503 `{ready, missing}` |
+| GET | `/api/v3/openapi.json` | public | OpenAPI 3.1; security schemes `bearer` (`sbe_` key) and `cookie` (`starkbot_session`) |
+| GET | `/docs` | public | HTML pointer to the contract |
+| GET | `/api/v3/admin/backup` | admin (admin scope) | `?include_keys=` (default false) → `application/x-tar` attachment: `starkbot.db` (a consistent snapshot, `backup.rs`), `keys.json` when requested, `BACKUP_NOTICE.txt` naming any encryption key the archive lacks (environment keys are never included) |
 
 ### Team chat and task boards (`collaboration.rs`)
 
@@ -152,19 +187,64 @@ An account skill is active on a bot iff it is enabled there and its owner is an 
 | PUT | `/api/v3/bots/{bot_id}/skills/{skill_id}` | browser; owner with member role to enable, owner or admin to disable | `{enabled}` → 204; 409 `skill_name_conflict` |
 | GET | `/api/v3/bots/{bot_id}/sessions/{session_id}/skills` | viewer | skills invocable with `/skill:` (active account skills + the transcript's repository index) |
 
+### Agent Chat (`api.rs`)
+
+A bot's sessions and runs, reached only through that bot (another bot's id → 404). Paths below abbreviate `/api/v3/bots/{bot_id}/sessions/{session_id}` as `…/{session_id}` and `/api/v3/bots/{bot_id}/runs/{run_id}` as `…/{run_id}`. Bodies are the `starkbot_core` types (`Session`, `CreateSession`, `Input`, `Accepted`, `Run`, `Event`, `Approval`, `ResolveApproval`, `PendingInput`, `SessionReadState`, `Checkout`), now with `bot_id` instead of `project_id`.
+
+| Method | Path | Role | Notes |
+| --- | --- | --- | --- |
+| GET | `/api/v3/bots/{bot_id}/sessions` | viewer | `?after=<session id>&limit=` (≤100), newest first |
+| POST | `/api/v3/bots/{bot_id}/sessions` | member | `{title?, task_id?, provider?, model?, policy?}` → 201; no model → catalog default; `task_id` links that note (`board.link_created`) |
+| GET | `/api/v3/bots/{bot_id}/sessions/read-state` | viewer | the caller's `{session_id, position, head, unread}` per session; `?after=&limit=` |
+| GET | `…/{session_id}` | viewer | |
+| PATCH | `…/{session_id}` | member | `{title?, archived?, provider?+model? (before any run or consumed context), policy?, mode? (no active run), auto_approve?}`; enabling auto mode pins the caller (`auto_approved_by`, `auto_approver_user_version`, credential) |
+| GET / POST | `…/{session_id}/read` | viewer | read position / `{position}` advance (never backwards, never past the session stream head) |
+| GET | `…/{session_id}/runs` | viewer | `?after=<run id>&limit=`, newest first |
+| GET | `…/{session_id}/messages` | viewer | forward `?after=<message id>` or `?tail=true&before=<message id>`; `x-prev-cursor`/`x-next-cursor` |
+| POST | `…/{session_id}/messages` | member | `{message, command_id?}` → 202 `{session_id, run_id}`: queues a run pinned to the caller and the live connections, wakes the worker. Same `command_id` + same input → same run, else 409. 409 archived / active run / unresolved remote effects; 403 `budget_exhausted`; leading `/skill:<name>` validated |
+| GET / POST | `…/{session_id}/inputs` | viewer / member | pending inputs (≤32) / queue one → 202 (`session.input_queued` on the `bot` and `session` streams) |
+| DELETE | `…/{session_id}/inputs/{input_id}` | member | withdraw → 204 (`session.input_deleted`) |
+| GET | `…/{session_id}/diff` | viewer | `?repo=`; read-only Buildr `git diff` of a checkout |
+| GET | `…/{session_id}/checkouts` | viewer | the bound workspace's checkouts with this session's branch and lease holders |
+| GET / PUT | `…/{session_id}/todo` | viewer / member | `{phases, revision}` / `{phases, expected_revision}` (no active run; compare-and-set; the edit joins the transcript as a reminder) |
+| GET | `…/{session_id}/plans` | viewer | `propose_plan` reviews, newest first (≤100) |
+| POST | `…/{session_id}/release-workspace` | member | detach (no active run, publication or unresolved effect); releases only leases whose tree Buildr verifies clean; audited `workspace_released` |
+| GET | `/api/v3/bots/{bot_id}/workspace` | viewer | the bot workspace (checkouts, branches, lease holders, attached sessions, live status through the owning connection) or `null` |
+| GET | `…/{run_id}` | viewer | |
+| GET | `…/{run_id}/trace` | viewer | `?after=<event id>&limit=` (≤1000) |
+| GET | `…/{run_id}/events` | viewer | SSE (`Last-Event-ID`/`after`); ends after a terminal or awaiting-input replay or when the credential no longer holds unchanged |
+| POST | `…/{run_id}/steer` | member | `{message, command_id?}` → 202; resumes an awaiting-input run without pending approval or indeterminate call; ≤32 pending |
+| POST | `…/{run_id}/cancel` | member | queued/awaiting-input → `cancelled` now (interrupted tool calls completed, `run_end`); running → `cancel_requested` |
+| POST | `…/{run_id}/reconcile` | member | paused/ended runs only; observes known Buildr jobs and reads back unconfirmed writes (`settle::{stale, observe, record}`, `Scope::Run`) before the write transaction; never resumes; audited `remote_jobs_reconciled` |
+| GET | `…/{run_id}/approvals` | viewer | `?after=<approval id>&limit=`; pending past expiry reads `expired` |
+| POST | `/api/v3/bots/{bot_id}/approvals/{approval_id}/resolve` | member | `{approved, note?}` on an awaiting-input run: digest re-checked against the current binding, initiating authority re-checked when approving; writes `status`, `resolved_by`, `approver_user_version`, `approver_credential_id/kind`, `note`; approved `propose_plan` leaves plan mode; a denial records an error tool result; the run is requeued and the worker woken |
+
+Session changes publish `session.created`/`session.updated` on the `bot` and `session` streams.
+
+### Evals (`evals.rs`)
+
+| Method | Path | Role | Notes |
+| --- | --- | --- | --- |
+| GET | `/api/v3/bots/{bot_id}/evals` | viewer | `?limit=` (1..100, default 50) summaries `{id, suite, status, reason, totals, jev_usage, created_at, updated_at}`, newest first |
+| POST | `/api/v3/bots/{bot_id}/evals` | member | `{suite, status (running/passed/failed/error), results {cases[], totals{}}}` → 201 |
+| GET | `/api/v3/bots/{bot_id}/evals/{eval_id}` | viewer | the run with its results document and `bot_id` |
+| PUT | `/api/v3/bots/{bot_id}/evals/{eval_id}` | member; the creating credential or an admin | `{status, results}`; 409 once finished or abandoned |
+
+Results are at most 4 MiB (413; these routes accept bodies up to 4 MiB + 64 KiB, the global limit is 96 KiB). Before every read or update, `running` runs not updated for 10 minutes become `abandoned` (inside the write transaction). Summary fields come from `json_extract` on `results`.
+
 ### Run execution (`runtime.rs`, `worker.rs`, `settle.rs`)
 
-No routes. `lib::app` starts `worker::start` (claim → `drive` → `finish`; woken by `AppState::wake` or every 500 ms); `lib::routes` is the router without background tasks (tests). The Agent Chat routes that queue runs, resolve approvals, toggle auto/plan mode and reconcile runs belong to `api.rs`; its port should call `state.wake.notify_one()` after queuing, resolve approvals by writing `status`, `resolved_by`, `approver_user_version`, `approver_credential_id`, `approver_credential_kind` (and `note`), and use `settle::{stale, observe, record}` with `Scope::Run` for reconciliation, `runtime::{denial_message, plan_arguments, ADOPTION_TOOL}`, `skills::{parse_invocation, validate_invocation, available}`, `integrations::{state_for_session, state_for_remote_run, state_for_remote_session, instance_buildr}`, `store::attach_session_workspace` (session ↔ bot workspace guard) for any session `workspace_id` write.
+No routes. `lib::app` starts `worker::start` (claim → `drive` → `finish`; woken by `AppState::wake` or every 500 ms); `lib::routes` is the router without background tasks (tests). The Agent Chat routes (`api.rs`) queue runs, resolve approvals, toggle auto/plan mode and reconcile runs; they call `state.wake.notify_one()` after queuing or resuming, use `settle::{stale, observe, record}` with `Scope::Run`, `runtime::{denial_message, plan_arguments, ADOPTION_TOOL}`, `skills::{parse_invocation, validate_invocation}` and `integrations::{state_for_session, state_for_run, state_for_remote_run, state_for_remote_session, instance_buildr}`. Releasing a workspace only clears `sessions.workspace_id`; binding one goes through `store::attach_session_workspace`.
 
 ## Port status
 
 Phase A (done): `db.rs`, `keys.rs`, `config.rs`, `auth.rs`, `team.rs` (members, invitations, keys; replaces `projects.rs`), `outbox.rs` (realtime event writes), `store.rs` (fully ported), `scheduler.rs` (claim, pending-input promotion, `renew`/`heartbeat`, `release`, `finish`, `supervise`), `health.rs` (live/ready/error normalization, moved out of `api.rs`), `validate.rs`, `model_catalog.rs`, `lib.rs`/`bin/web.rs` boot. Deleted: `identity.rs` (Google OIDC; replaced by `auth.rs`), `projects.rs` (replaced by `team.rs`), `bin/migrate.rs` (migrations run at boot), the Postgres migrations, the `redis` and `jsonwebtoken` dependencies.
 
-Removed from the module tree, still on disk, for phase B (all still Postgres; none is compiled):
+Phase B (done): every module is back in the tree and on SQLite.
 
 | Item | Notes for the port |
 | --- | --- |
-| `api.rs` | Agent Chat routes → `/api/v3/bots/{bot_id}/...`. `live`/`ready`/`normalize_error` now live in `health.rs`; delete the copies. Use `Principal::write/read`, `store::*` (already SQLite), drop `store::command_lock`. Restore `/api/v3/openapi.json` and `/docs` (removed with it). |
+| `api.rs` | **Ported (phase B).** Routes in "API v3 routes" (Agent Chat). Reads in one `Principal::read` snapshot, writes in one `Principal::write` transaction (principal re-verified); remote Buildr checks before it. `store::command_lock` is gone: command-id idempotency is re-checked inside the write transaction (unique `runs`/`steering`/`pending_inputs` `(user_id, command_id)`). Context appends use `json_insert(…,'$[#]',…)`; JSON predicates use `json_extract`. `live`/`ready`/`normalize_error` copies deleted (`health.rs`). OpenAPI and `/docs` restored in `openapi.rs`. |
 | `runtime.rs` | **Ported (phase B).** Every write through `Fence::transaction` (lease holder/token/expiry and run fence/status re-checked); `effect_transaction` before new effects. No write transaction is held across a model or Buildr request. Tool journal, dispatch checkpoint (authority, budget, policy, consumed approval digest re-checked in the checkpoint transaction), indeterminate pause, adoption with fingerprints, lease take/transfer/reclaim and publication journal unchanged; the publication upsert's JSON predicates are evaluated in Rust in the same write transaction. The former `bot_workspaces_guard`/history and `sessions_workspace_guard` triggers are `store::record_bot_workspace` and `store::attach_session_workspace`. Writers call `validate::checkout_repo/checkout_dir/branch_name`. |
 | `worker.rs` | **Ported (phase B).** `worker::start` (from `lib::app`), `drive` uses `scheduler::heartbeat` and, on shutdown, `scheduler::release`. Model-facing text lives in `backend/prompts.ron` (`prompts.rs`, upstream ADR 0001 / `72bfc17`). |
 | `collaboration.rs` | **Ported (phase B).** Routes in "API v3 routes". Responses are Rust structs (`Channel`, `ChatMessage`, `Board`, `Column`, `Note`, `Comment`, `NoteRevision`); `lock_resource` is gone (the single writer serializes commands, `Principal::read` gives one snapshot). Instance activity kinds renamed `project.*` → `instance.*`. |
@@ -173,13 +253,23 @@ Removed from the module tree, still on disk, for phase B (all still Postgres; no
 | `bots.rs` | **Ported (phase B).** Routes in "API v3 routes"; no projects, memberships or agent-project fields in responses. |
 | `skills.rs` | **Ported (phase B).** Routes in "API v3 routes"; the per-session skills route moved here from `api.rs`. |
 | `settle.rs` | **Ported (phase B).** |
-| `evals.rs` | `eval_runs.bot_id`; JSON predicates via `json_extract`. |
-| `bin/admin-key.rs` | Excluded by `autobins = false` in `backend/Cargo.toml`; the Postgres role provisioning goes away; decide what (if anything) an admin CLI still needs, then add a `[[bin]]` entry. |
+| `evals.rs` | **Ported (phase B).** Routes in "API v3 routes" (Evals). |
+| `bin/admin-key.rs` | **Deleted (phase B).** It provisioned the Postgres runtime role and administered project keys. Headless bootstrap is `ADMIN_EMAILS` (first sign-in is admin); keys come from `POST /api/v3/keys` or device login; backups from `web backup` / `GET /api/v3/admin/backup` (`backup.rs`). `web` is the only binary. |
 | `AppState` fields | Re-added: `realtime` hub, `buildr`/`executor` (always `None` on the instance state; set per run from its pinned connection), `wake`, `scheduler_done`. `config_errors` is gone. |
-| Tests | Phase D ports `tests.rs`, `test_support.rs` and the remaining `*_tests.rs`. SQLite replacements already exist for: `adoption_tests.rs` → `checkout_lease_tests.rs`; `reconcile_tests.rs` (runtime/lease-check paths; the `/runs/{id}/reconcile` cases need `api.rs`), `auto_mode_tests.rs`, `plan_mode_tests.rs` (runtime parts), parts of `bot_workspace_tests.rs` and `tests.rs` (fencing, approvals) → `exec_tests.rs`; `skills_tests.rs`, `bot_settings_tests.rs` → `instance_tests.rs`. |
-| Hosting | `Dockerfile` and `render.yaml` still build/run `migrate` and `admin-key` (phase E). |
+| Tests | Phase D ports `tests.rs`, `test_support.rs` and the remaining `*_tests.rs`. SQLite replacements already exist for: `adoption_tests.rs` → `checkout_lease_tests.rs`; `reconcile_tests.rs` (runtime/lease-check paths; the `/runs/{run_id}/reconcile` HTTP cases are still to port), `auto_mode_tests.rs`, `plan_mode_tests.rs` (runtime parts), parts of `bot_workspace_tests.rs` and `tests.rs` (fencing, approvals) → `exec_tests.rs`; `skills_tests.rs`, `bot_settings_tests.rs` → `instance_tests.rs`. New in phase B: `api_tests.rs` (session/run lifecycle, approvals, cancel, inputs, steering, read positions, viewer and key-scope refusals, evals) and `openapi::tests` (mounted routes = documented routes). |
+| Hosting | **Done (phase E)**, except the README. See "Hosting (phase E)" below. |
 
 futureauth: `backend/Cargo.toml` pins `git = "https://github.com/ethereumdegen/futureauth-sdk", rev = "7281772"` (TEMP: switch to crates.io 0.6.0 when published). Its tables (`"user"`, `session`, `verification`) are created by `FutureAuth::ensure_tables` at boot.
+
+## Hosting (phase E)
+
+Full operator guide: `docs/hosting.md`.
+
+- **Image** (`Dockerfile`): `linux/amd64` + `linux/arm64`. The web and Rust stages run on `$BUILDPLATFORM` and cross-compile for `$TARGETARCH` (Debian cross gcc + `rustup target`), so no compiler runs under QEMU. Runtime: Debian slim, uid 10001, `VOLUME /data` (owned by 10001), `DATA_DIR=/data`, `web` + `litestream` (0.5.19, sha256-pinned per arch) + `deploy/docker/entrypoint.sh`; no `migrate` binary.
+- **Entrypoint**: runs the given command; for the server with `LITESTREAM_REPLICA_URL` set it checks the env keys, writes the Litestream config (`LITESTREAM_ENDPOINT`/`REGION` optional), restores `starkbot.db` from the replica when missing (`-if-db-not-exists -if-replica-exists`), then `litestream replicate -exec`.
+- **Backup**: `backup.rs` (`snapshot`, `to_dir`, the route and `BackupDoc`), `web backup [--output DIR] [--include-keys]` in `bin/web.rs`, `keys::not_in_file`. A subcommand rather than a second `[[bin]]`: one executable in the image, shared `DATA_DIR`/key handling.
+- **CI** (`.github/workflows/ci.yml`): `secrets` (gitleaks), `offline` (`cargo test --workspace --all-targets`, release build; no Postgres/Redis), `image` (shellcheck, `docker compose config`, amd64 build, `deploy/docker/smoke.sh` incl. a Litestream file-replica restore, then multi-arch push to `ghcr.io/ethereumdegen/starkbot-exa`: `single-tenant-<sha10>` + `single-tenant` from this branch, `latest` + `sha-<sha10>` from `main`, semver from `v*` tags), `live` (unchanged).
+- **Targets**: `render.yaml` (image + 1 GB disk at `/data`, `0.5c-512mb`, `/health/ready`, generated encryption keys), `deploy/digitalocean/deploy.sh` (doctl; Droplet + volume + cloud-init Docker/Caddy, env over SSH), `fly.toml` (one Machine, `--ha=false`, volume), `docker-compose.yml` (+ Caddy profile `https`), `.env.example`.
 
 ## Phases
 

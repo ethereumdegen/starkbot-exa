@@ -1,23 +1,102 @@
+//! Agent Chat: a bot's sessions, runs, approvals, steering, queued inputs, plans, todos
+//! and its shared workspace, under `/api/v3/bots/{bot_id}/...`. Every user reads every
+//! bot's Agent Chat; contributing (sessions, messages, steering, approvals, cancel,
+//! reconcile, workspace release) needs control authority (member/admin with a
+//! control/admin credential). Writes run in one `BEGIN IMMEDIATE` transaction in which
+//! the principal is re-verified (`Principal::write`); remote Buildr checks happen before
+//! it, never inside. Queuing or resuming a run wakes the worker (`AppState::wake`).
 use crate::{
     AppState,
     auth::{ApiError, ApiResult, Principal},
+    db::{self, RowExt},
     store,
 };
 use axum::{
-    Json,
+    Json, Router,
     extract::{Path, Query, State},
     http::{HeaderMap, HeaderValue, StatusCode},
     response::{
         IntoResponse, Response, Sse,
         sse::{Event as SseEvent, KeepAlive},
     },
+    routing::{delete, get, post},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::Row;
+use sqlx::{Row, SqliteConnection, sqlite::SqliteRow};
 use starkbot_core::*;
 use std::{convert::Infallible, time::Duration};
 use uuid::Uuid;
+
+pub fn router() -> Router<AppState> {
+    const SESSION: &str = "/api/v3/bots/{bot_id}/sessions/{session_id}";
+    const RUN: &str = "/api/v3/bots/{bot_id}/runs/{run_id}";
+    Router::new()
+        .route("/api/v3/bots/{bot_id}/sessions", get(sessions).post(create_session))
+        .route("/api/v3/bots/{bot_id}/sessions/read-state", get(read_state))
+        .route(SESSION, get(session).patch(update_session))
+        .route(&format!("{SESSION}/read"), get(read_session).post(mark_session_read))
+        .route(&format!("{SESSION}/runs"), get(session_runs))
+        .route(&format!("{SESSION}/messages"), get(messages).post(send))
+        .route(&format!("{SESSION}/inputs"), get(inputs).post(queue_input))
+        .route(&format!("{SESSION}/inputs/{{input_id}}"), delete(delete_input))
+        .route(&format!("{SESSION}/diff"), get(diff))
+        .route(&format!("{SESSION}/checkouts"), get(checkouts))
+        .route(&format!("{SESSION}/todo"), get(todo).put(update_todo))
+        .route(&format!("{SESSION}/plans"), get(plans))
+        .route(&format!("{SESSION}/release-workspace"), post(release_workspace))
+        .route("/api/v3/bots/{bot_id}/workspace", get(bot_workspace))
+        .route(RUN, get(run))
+        .route(&format!("{RUN}/trace"), get(trace))
+        .route(&format!("{RUN}/events"), get(events))
+        .route(&format!("{RUN}/steer"), post(steer))
+        .route(&format!("{RUN}/cancel"), post(cancel))
+        .route(&format!("{RUN}/reconcile"), post(reconcile))
+        .route(&format!("{RUN}/approvals"), get(approvals))
+        .route("/api/v3/bots/{bot_id}/approvals/{approval_id}/resolve", post(resolve))
+}
+
+#[derive(utoipa::OpenApi)]
+#[openapi(
+    paths(
+        create_session, sessions, session, update_session, read_state, read_session, mark_session_read,
+        session_runs, messages, send, inputs, queue_input, delete_input, diff, checkouts, todo, update_todo,
+        plans, release_workspace, bot_workspace, run, trace, events, steer, cancel, reconcile, approvals, resolve
+    ),
+    components(schemas(
+        Session, Checkout, LeaseHolder, BotWorkspace, BotWorkspaceCheckout, AttachedSession, SessionMode,
+        CreateSession, Policy, Input, Accepted, PendingInput, SessionReadState, UpdateSession, SessionTodo,
+        UpdateTodo, SessionPlan, MarkSessionRead, Run, RunStatus, Usage, Event, Message, ToolCall, Approval,
+        ResolveApproval, ErrorBody, ErrorDetail
+    ))
+)]
+pub struct AgentChatDoc;
+
+#[derive(Deserialize)]
+pub struct BotPath {
+    pub bot_id: Uuid,
+}
+#[derive(Deserialize)]
+pub struct SessionPath {
+    pub bot_id: Uuid,
+    pub session_id: Uuid,
+}
+#[derive(Deserialize)]
+pub struct RunPath {
+    pub bot_id: Uuid,
+    pub run_id: Uuid,
+}
+#[derive(Deserialize)]
+pub struct ApprovalPath {
+    pub bot_id: Uuid,
+    pub approval_id: Uuid,
+}
+#[derive(Deserialize)]
+pub struct InputPath {
+    pub bot_id: Uuid,
+    pub session_id: Uuid,
+    pub input_id: Uuid,
+}
 
 #[derive(Default, Deserialize, utoipa::IntoParams)]
 pub struct Page {
@@ -37,12 +116,24 @@ impl Page {
     fn cursor(&self) -> ApiResult<i64> {
         self.after
             .as_deref()
-            .map(|s| {
-                s.parse::<i64>()
-                    .map_err(|_| ApiError::bad("after must be a nonnegative event/message id"))
-            })
+            .map(|s| s.parse::<i64>().map_err(|_| ApiError::bad("after must be a nonnegative event/message id")))
             .transpose()
             .map(|n| n.unwrap_or(0).max(0))
+    }
+}
+#[derive(Default, Deserialize, utoipa::IntoParams)]
+pub struct MessagePage {
+    pub limit: Option<i64>,
+    pub after: Option<String>,
+    pub before: Option<i64>,
+    pub tail: Option<bool>,
+}
+
+/// A 503 for a failed store helper; the cause goes to the log, not the client.
+fn failed(message: &'static str) -> impl FnOnce(anyhow::Error) -> ApiError {
+    move |error| {
+        tracing::warn!(error = %error, "{message}");
+        ApiError::unavailable(message)
     }
 }
 fn validate_inference(provider: Option<&str>, model: Option<&str>) -> ApiResult<()> {
@@ -51,9 +142,7 @@ fn validate_inference(provider: Option<&str>, model: Option<&str>) -> ApiResult<
         (Some("openai" | "anthropic"), Some(model))
             if !model.is_empty()
                 && model.len() <= 128
-                && model.chars().all(|c| {
-                    c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':' | '/')
-                }) =>
+                && model.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':' | '/')) =>
         {
             Ok(())
         }
@@ -65,18 +154,9 @@ fn validate_inference(provider: Option<&str>, model: Option<&str>) -> ApiResult<
 fn validate_session_model(model: Option<&str>, config: &crate::config::Config) -> ApiResult<()> {
     let binding = serde_json::to_string(&json!({"model":model}))?;
     if store::redact_text(&binding, config) != binding {
-        return Err(ApiError::bad(
-            "protected credential data cannot be used in a session binding",
-        ));
+        return Err(ApiError::bad("protected credential data cannot be used in a session binding"));
     }
     Ok(())
-}
-#[derive(Default, Deserialize, utoipa::IntoParams)]
-pub struct MessagePage {
-    pub limit: Option<i64>,
-    pub after: Option<String>,
-    pub before: Option<i64>,
-    pub tail: Option<bool>,
 }
 fn validate_input(input: &Input) -> ApiResult<()> {
     if input.message.trim().is_empty() || input.message.len() > 32_768 {
@@ -85,201 +165,365 @@ fn validate_input(input: &Input) -> ApiResult<()> {
         Ok(())
     }
 }
-#[derive(Deserialize)]
-pub struct ProjectResource {
-    pub id: Uuid,
+
+async fn bot_exists(c: &mut SqliteConnection, bot_id: Uuid) -> ApiResult<()> {
+    let found: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM bots WHERE id=$1)")
+        .bind(db::id(bot_id))
+        .fetch_one(&mut *c)
+        .await?;
+    if found { Ok(()) } else { Err(ApiError::not_found()) }
 }
-pub async fn owned_session(
-    state: &AppState,
-    principal: &Principal,
-    id: Uuid,
-) -> ApiResult<Session> {
-    let mut tx = principal.transaction(state).await?;
-    let row = sqlx::query("SELECT * FROM sessions WHERE id=$1 AND project_id=$2")
-        .bind(id)
-        .bind(principal.project_id)
-        .fetch_optional(&mut *tx)
+/// The session `id` of `bot_id`; 404 for another bot's session.
+async fn session_in(c: &mut SqliteConnection, bot_id: Uuid, id: Uuid) -> ApiResult<Session> {
+    let row = sqlx::query("SELECT * FROM sessions WHERE id=$1 AND bot_id=$2")
+        .bind(db::id(id))
+        .bind(db::id(bot_id))
+        .fetch_optional(&mut *c)
         .await?
         .ok_or_else(ApiError::not_found)?;
     Ok(store::session(&row)?)
 }
-pub async fn owned_run(state: &AppState, principal: &Principal, id: Uuid) -> ApiResult<Run> {
-    let mut tx = principal.transaction(state).await?;
-    let row = sqlx::query("SELECT * FROM runs WHERE id=$1 AND project_id=$2")
-        .bind(id)
-        .bind(principal.project_id)
-        .fetch_optional(&mut *tx)
+/// The run `id` of one of `bot_id`'s sessions; 404 otherwise.
+async fn run_in(c: &mut SqliteConnection, bot_id: Uuid, id: Uuid) -> ApiResult<Run> {
+    let row = sqlx::query("SELECT r.* FROM runs r JOIN sessions s ON s.id=r.session_id WHERE r.id=$1 AND s.bot_id=$2")
+        .bind(db::id(id))
+        .bind(db::id(bot_id))
+        .fetch_optional(&mut *c)
         .await?
         .ok_or_else(ApiError::not_found)?;
     Ok(store::run(&row)?)
 }
+async fn reload_run(c: &mut SqliteConnection, id: Uuid) -> ApiResult<Run> {
+    let row = sqlx::query("SELECT * FROM runs WHERE id=$1").bind(db::id(id)).fetch_one(&mut *c).await?;
+    Ok(store::run(&row)?)
+}
+pub async fn owned_session(state: &AppState, principal: &Principal, bot_id: Uuid, id: Uuid) -> ApiResult<Session> {
+    let mut tx = principal.read(state).await?;
+    let session = session_in(&mut tx, bot_id, id).await?;
+    tx.commit().await?;
+    Ok(session)
+}
+pub async fn owned_run(state: &AppState, principal: &Principal, bot_id: Uuid, id: Uuid) -> ApiResult<Run> {
+    let mut tx = principal.read(state).await?;
+    let run = run_in(&mut tx, bot_id, id).await?;
+    tx.commit().await?;
+    Ok(run)
+}
+async fn session_run_active(c: &mut SqliteConnection, session: Uuid) -> ApiResult<bool> {
+    Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM runs WHERE session_id=$1 AND status IN ('queued','running','awaiting_input'))")
+        .bind(db::id(session))
+        .fetch_one(&mut *c)
+        .await?)
+}
+/// Refused once this UTC month's reported input plus output tokens reach the instance's
+/// `monthly_token_limit`.
+async fn execution_allowed(c: &mut SqliteConnection) -> ApiResult<()> {
+    let budget = crate::integrations::budget_in_tx(c).await?;
+    if let Some(limit) = budget.monthly_token_limit {
+        let (input, output) = store::month_usage(c).await.map_err(failed("could not read this month's token usage"))?;
+        if u64::try_from(input.saturating_add(output)).unwrap_or(0) >= limit {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "budget_exhausted",
+                "instance monthly token budget is exhausted",
+            ));
+        }
+    }
+    Ok(())
+}
+/// Appends a transcript row; `None` when an identical tool result already exists.
+async fn insert_message(
+    c: &mut SqliteConnection,
+    session: Uuid,
+    run: Uuid,
+    user: Option<Uuid>,
+    message: &Value,
+) -> ApiResult<Option<i64>> {
+    Ok(sqlx::query_scalar("INSERT INTO messages(session_id,run_id,user_id,message,created_at) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING RETURNING id")
+        .bind(db::id(session))
+        .bind(db::id(run))
+        .bind(db::opt_id(user))
+        .bind(message)
+        .bind(db::ts(db::now()))
+        .fetch_optional(&mut *c)
+        .await?)
+}
+/// Appends one message to the session's provider context.
+async fn append_context(c: &mut SqliteConnection, session: Uuid, message: &Value) -> ApiResult<()> {
+    sqlx::query("UPDATE sessions SET context=json_insert(COALESCE(context,'[]'),'$[#]',json($2)),updated_at=$3 WHERE id=$1")
+        .bind(db::id(session))
+        .bind(message)
+        .bind(db::ts(db::now()))
+        .execute(&mut *c)
+        .await?;
+    Ok(())
+}
+async fn set_run_queued(c: &mut SqliteConnection, run: Uuid) -> ApiResult<()> {
+    sqlx::query("UPDATE runs SET status='queued',error=NULL WHERE id=$1").bind(db::id(run)).execute(&mut *c).await?;
+    store::sync_run_status(c, run).await.map_err(failed("could not record the run status"))?;
+    Ok(())
+}
+async fn audit(c: &mut SqliteConnection, principal: &Principal, action: &str, resource: Uuid, data: &Value) -> ApiResult<()> {
+    sqlx::query("INSERT INTO audit_log(user_id,action,resource_id,data,created_at) VALUES($1,$2,$3,$4,$5)")
+        .bind(db::id(principal.user_id))
+        .bind(action)
+        .bind(db::id(resource))
+        .bind(data)
+        .bind(db::ts(db::now()))
+        .execute(&mut *c)
+        .await?;
+    Ok(())
+}
 
-#[utoipa::path(post,path="/api/v2/projects/{project_id}/sessions",request_body=CreateSession,params(("project_id"=Uuid,Path)),responses((status=201,body=Session),(status=503,body=ErrorBody)),security(("bearer"=[])))]
+// ── sessions ─────────────────────────────────────────────────────────────────
+
+/// Start a session in the bot's Agent Chat (control authority). Without a provider and
+/// model the catalog default is used. A `task_id` links the session to that task-board note.
+#[utoipa::path(post,path="/api/v3/bots/{bot_id}/sessions",request_body=CreateSession,params(("bot_id"=Uuid,Path)),responses((status=201,body=Session),(status=403,body=ErrorBody),(status=404,body=ErrorBody)),tag="Agent Chat",security(("cookie"=[]),("bearer"=[])))]
 pub async fn create_session(
     State(state): State<AppState>,
     principal: Principal,
+    Path(BotPath { bot_id }): Path<BotPath>,
     Json(mut input): Json<CreateSession>,
 ) -> ApiResult<(StatusCode, Json<Session>)> {
-    let principal = principal.refresh(&state).await?;
     principal.control()?;
     validate_inference(input.provider.as_deref(), input.model.as_deref())?;
     if input.provider.is_none() && input.model.is_none() {
         input.provider = Some(crate::model_catalog::DEFAULT_PROVIDER.into());
         input.model = Some(crate::model_catalog::DEFAULT_MODEL.into());
     }
-    let id = Uuid::new_v4();
     let title = input.title.unwrap_or_else(|| "Untitled session".into());
     if title.trim().is_empty() || title.len() > 160 {
         return Err(ApiError::bad("title must contain 1..160 bytes"));
     }
-    let mut session = Session {
-        id,
-        user_id: Some(principal.user_id),
-        title,
-        project_id: principal.project_id,
-        task_id: input.task_id,
-        archived: false,
-        run_status: None,
-        updated_at: chrono::Utc::now(),
-        provider: input.provider,
-        model: input.model,
-        workspace_id: None,
-        policy: input.policy,
-        created_at: chrono::Utc::now(),
-        mode: starkbot_core::SessionMode::Default,
-        auto_approve: false,
-    };
-    session.title = store::redact_text(&session.title, &state.config);
-    validate_session_model(session.model.as_deref(), &state.config)?;
-    let mut tx = principal.transaction(&state).await?;
-    let task_board = if let Some(note) = session.task_id {
-        let board: Uuid =
-            sqlx::query_scalar("SELECT n.board_id FROM notes n JOIN boards b ON b.project_id=n.project_id AND b.id=n.board_id WHERE n.project_id=$1 AND n.id=$2")
-                .bind(principal.project_id)
-                .bind(note)
+    let title = store::redact_text(&title, &state.config);
+    validate_session_model(input.model.as_deref(), &state.config)?;
+    let id = Uuid::new_v4();
+    let now = db::ts(db::now());
+    let mut tx = principal.write(&state).await?;
+    bot_exists(&mut tx, bot_id).await?;
+    let board = match input.task_id {
+        Some(note) => Some(
+            sqlx::query("SELECT board_id FROM notes WHERE id=$1")
+                .bind(db::id(note))
                 .fetch_optional(&mut *tx)
                 .await?
-                .ok_or_else(ApiError::not_found)?;
-        crate::collaboration::lock_resource(&mut tx, principal.project_id, "board", board, true)
-            .await?;
-        sqlx::query("SELECT id FROM notes WHERE project_id=$1 AND id=$2 AND board_id=$3")
-            .bind(principal.project_id)
-            .bind(note)
-            .bind(board)
-            .fetch_one(&mut *tx)
-            .await?;
-        Some(board)
-    } else {
-        None
+                .ok_or_else(ApiError::not_found)?
+                .uuid("board_id")?,
+        ),
+        None => None,
     };
-    let row=sqlx::query("INSERT INTO sessions(id,project_id,user_id,title,task_id,provider,model,policy,context) VALUES($1,$2,$3,$4,$5,$6,$7,$8,'[]') RETURNING *")
-        .bind(id).bind(principal.project_id).bind(principal.user_id).bind(&session.title).bind(session.task_id)
-        .bind(&session.provider).bind(&session.model)
-        .bind(serde_json::to_value(&session.policy)?).fetch_one(&mut *tx).await?;
-    if let Some(note) = session.task_id {
-        sqlx::query("INSERT INTO note_session_links(project_id,note_id,session_id,created_by) VALUES($1,$2,$3,$4)")
-            .bind(principal.project_id).bind(note).bind(id).bind(principal.user_id).execute(&mut *tx).await?;
-        crate::realtime::emit(
-            &mut tx,
-            principal.project_id,
-            "board",
-            task_board.ok_or_else(ApiError::not_found)?,
-            "board.link_created",
-            json!({"note_id":note,"session_id":id,"user_id":principal.user_id}),
-        )
-        .await
-        .map_err(|_| ApiError::unavailable("could not publish task link"))?;
+    let row = sqlx::query("INSERT INTO sessions(id,bot_id,user_id,title,task_id,provider,model,policy,context,updated_at,created_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,'[]',$9,$9) RETURNING *")
+        .bind(db::id(id))
+        .bind(db::id(bot_id))
+        .bind(db::id(principal.user_id))
+        .bind(&title)
+        .bind(db::opt_id(input.task_id))
+        .bind(&input.provider)
+        .bind(&input.model)
+        .bind(serde_json::to_value(&input.policy)?)
+        .bind(&now)
+        .fetch_one(&mut *tx)
+        .await?;
+    if let (Some(note), Some(board)) = (input.task_id, board) {
+        sqlx::query("INSERT INTO note_session_links(note_id,session_id,created_by,created_at) VALUES($1,$2,$3,$4)")
+            .bind(db::id(note))
+            .bind(db::id(id))
+            .bind(db::id(principal.user_id))
+            .bind(&now)
+            .execute(&mut *tx)
+            .await?;
+        crate::outbox::emit(&mut tx, "board", board, "board.link_created", json!({"link":{"note_id":note,"session_id":id}}))
+            .await
+            .map_err(failed("could not publish task link"))?;
     }
     let saved = store::session(&row)?;
-    store::session_update(&mut tx, &saved, "session.created")
-        .await
-        .map_err(|_| ApiError::unavailable("could not publish session"))?;
+    store::session_update(&mut tx, &saved, "session.created").await.map_err(failed("could not publish session"))?;
     tx.commit().await?;
     Ok((StatusCode::CREATED, Json(saved)))
 }
-#[utoipa::path(get,path="/api/v2/projects/{project_id}/sessions",params(("project_id"=Uuid,Path),Page),responses((status=200,body=[Session])),security(("bearer"=[])))]
+
+/// The bot's sessions, newest first (`after` = the last session id of the previous page).
+#[utoipa::path(get,path="/api/v3/bots/{bot_id}/sessions",params(("bot_id"=Uuid,Path),Page),responses((status=200,body=[Session]),(status=404,body=ErrorBody)),tag="Agent Chat",security(("cookie"=[]),("bearer"=[])))]
 pub async fn sessions(
     State(state): State<AppState>,
     principal: Principal,
+    Path(BotPath { bot_id }): Path<BotPath>,
     Query(page): Query<Page>,
 ) -> ApiResult<Json<Vec<Session>>> {
-    let mut tx = principal.transaction(&state).await?;
-    let rows=sqlx::query("SELECT * FROM sessions WHERE project_id=$1 AND ($2::uuid IS NULL OR (created_at,id)<(SELECT created_at,id FROM sessions WHERE id=$2 AND project_id=$1)) ORDER BY created_at DESC,id DESC LIMIT $3").bind(principal.project_id).bind(page.uuid()?).bind(page.limit(100)).fetch_all(&mut *tx).await?;
-    Ok(Json(
-        rows.iter().map(store::session).collect::<Result<_, _>>()?,
-    ))
+    let mut tx = principal.read(&state).await?;
+    bot_exists(&mut tx, bot_id).await?;
+    let rows = sqlx::query("SELECT * FROM sessions WHERE bot_id=$1 AND ($2 IS NULL OR (created_at,id)<(SELECT created_at,id FROM sessions WHERE id=$2 AND bot_id=$1)) ORDER BY created_at DESC,id DESC LIMIT $3")
+        .bind(db::id(bot_id))
+        .bind(db::opt_id(page.uuid()?))
+        .bind(page.limit(100))
+        .fetch_all(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(Json(rows.iter().map(store::session).collect::<Result<_, _>>()?))
 }
-#[utoipa::path(get,path="/api/v2/projects/{project_id}/sessions/{id}",params(("project_id"=Uuid,Path),("id"=Uuid,Path)),responses((status=200,body=Session)),security(("bearer"=[])))]
+
+#[utoipa::path(get,path="/api/v3/bots/{bot_id}/sessions/{session_id}",params(("bot_id"=Uuid,Path),("session_id"=Uuid,Path)),responses((status=200,body=Session),(status=404,body=ErrorBody)),tag="Agent Chat",security(("cookie"=[]),("bearer"=[])))]
 pub async fn session(
     State(state): State<AppState>,
     principal: Principal,
-    Path(ProjectResource { id, .. }): Path<ProjectResource>,
+    Path(SessionPath { bot_id, session_id }): Path<SessionPath>,
 ) -> ApiResult<Json<Session>> {
-    Ok(Json(owned_session(&state, &principal, id).await?))
+    Ok(Json(owned_session(&state, &principal, bot_id, session_id).await?))
 }
-#[utoipa::path(get,path="/api/v2/projects/{project_id}/sessions/{id}/runs",params(("project_id"=Uuid,Path),("id"=Uuid,Path),Page),responses((status=200,body=[Run])),security(("bearer"=[])))]
+
+#[derive(Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateSession {
+    pub title: Option<String>,
+    /// Archive (`true`) or unarchive (`false`). Archived sessions start no runs.
+    pub archived: Option<bool>,
+    /// Provider and model change together, and only before the first run.
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    /// Requested permissions (narrowed by the instance policy); not while a run is active.
+    pub policy: Option<Policy>,
+    /// Plan mode; not while a run is active.
+    pub mode: Option<SessionMode>,
+    /// Auto mode on/off. Enabling records the caller as the standing approver.
+    pub auto_approve: Option<bool>,
+}
+
+/// Rename, archive/unarchive, select the model (before the first run), change the
+/// requested policy or plan mode (no active run), or toggle auto mode (control authority).
+#[utoipa::path(patch,path="/api/v3/bots/{bot_id}/sessions/{session_id}",request_body=UpdateSession,params(("bot_id"=Uuid,Path),("session_id"=Uuid,Path)),responses((status=200,body=Session),(status=403,body=ErrorBody),(status=404,body=ErrorBody),(status=409,body=ErrorBody)),tag="Agent Chat",security(("cookie"=[]),("bearer"=[])))]
+pub async fn update_session(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path(SessionPath { bot_id, session_id: id }): Path<SessionPath>,
+    Json(input): Json<UpdateSession>,
+) -> ApiResult<Json<Session>> {
+    principal.control()?;
+    validate_inference(input.provider.as_deref(), input.model.as_deref())?;
+    if input.title.as_ref().is_some_and(|s| s.trim().is_empty() || s.len() > 160) {
+        return Err(ApiError::bad("title must contain 1..160 bytes"));
+    }
+    if input.provider.is_some() {
+        validate_session_model(input.model.as_deref(), &state.config)?;
+    }
+    let mut tx = principal.write(&state).await?;
+    let current = session_in(&mut tx, bot_id, id).await?;
+    if input.provider.is_some() {
+        let consumed: bool = sqlx::query_scalar("SELECT json_array_length(COALESCE(context,'[]'))>0 OR EXISTS(SELECT 1 FROM runs WHERE session_id=$1) FROM sessions WHERE id=$1")
+            .bind(db::id(id))
+            .fetch_one(&mut *tx)
+            .await?;
+        if consumed {
+            return Err(ApiError::conflict(
+                "provider/model cannot change after any run or consumed provider context; create a new session to change them",
+            ));
+        }
+    }
+    if (input.policy.is_some() || input.mode.is_some_and(|mode| mode != current.mode)) && session_run_active(&mut tx, id).await? {
+        return Err(ApiError::conflict(
+            "finish or cancel the active run before changing requested permissions or plan mode",
+        ));
+    }
+    if let Some(on) = input.auto_approve {
+        sqlx::query("UPDATE sessions SET auto_approve=$2,auto_approved_by=$3,auto_approver_user_version=$4,auto_approver_credential_id=$5,auto_approver_credential_kind=$6 WHERE id=$1")
+            .bind(db::id(id))
+            .bind(on)
+            .bind(on.then(|| db::id(principal.user_id)))
+            .bind(on.then_some(principal.user_version))
+            .bind(on.then(|| db::id(principal.credential_id)))
+            .bind(on.then_some(principal.credential_kind.as_str()))
+            .execute(&mut *tx)
+            .await?;
+    }
+    let row = sqlx::query("UPDATE sessions SET title=COALESCE($2,title),archived=COALESCE($3,archived),provider=COALESCE($4,provider),model=COALESCE($5,model),policy=COALESCE($6,policy),mode=COALESCE($7,mode),updated_at=$8 WHERE id=$1 RETURNING *")
+        .bind(db::id(id))
+        .bind(input.title.map(|title| store::redact_text(&title, &state.config)))
+        .bind(input.archived)
+        .bind(input.provider)
+        .bind(input.model)
+        .bind(input.policy.map(serde_json::to_value).transpose()?)
+        .bind(input.mode.map(SessionMode::as_str))
+        .bind(db::ts(db::now()))
+        .fetch_one(&mut *tx)
+        .await?;
+    let session = store::session(&row)?;
+    store::session_update(&mut tx, &session, "session.updated").await.map_err(failed("could not persist session update"))?;
+    tx.commit().await?;
+    state.wake.notify_one();
+    Ok(Json(session))
+}
+
+#[utoipa::path(get,path="/api/v3/bots/{bot_id}/sessions/{session_id}/runs",params(("bot_id"=Uuid,Path),("session_id"=Uuid,Path),Page),responses((status=200,body=[Run]),(status=404,body=ErrorBody)),tag="Agent Chat",security(("cookie"=[]),("bearer"=[])))]
 pub async fn session_runs(
     State(state): State<AppState>,
     principal: Principal,
-    Path(ProjectResource { id, .. }): Path<ProjectResource>,
+    Path(SessionPath { bot_id, session_id: id }): Path<SessionPath>,
     Query(page): Query<Page>,
 ) -> ApiResult<Json<Vec<Run>>> {
-    owned_session(&state, &principal, id).await?;
-    let mut tx = principal.transaction(&state).await?;
-    let rows=sqlx::query("SELECT * FROM runs WHERE session_id=$1 AND project_id=$2 AND ($3::uuid IS NULL OR (created_at,id)<(SELECT created_at,id FROM runs WHERE id=$3 AND session_id=$1 AND project_id=$2)) ORDER BY created_at DESC,id DESC LIMIT $4").bind(id).bind(principal.project_id).bind(page.uuid()?).bind(page.limit(100)).fetch_all(&mut *tx).await?;
+    let mut tx = principal.read(&state).await?;
+    session_in(&mut tx, bot_id, id).await?;
+    let rows = sqlx::query("SELECT * FROM runs WHERE session_id=$1 AND ($2 IS NULL OR (created_at,id)<(SELECT created_at,id FROM runs WHERE id=$2 AND session_id=$1)) ORDER BY created_at DESC,id DESC LIMIT $3")
+        .bind(db::id(id))
+        .bind(db::opt_id(page.uuid()?))
+        .bind(page.limit(100))
+        .fetch_all(&mut *tx)
+        .await?;
+    tx.commit().await?;
     Ok(Json(rows.iter().map(store::run).collect::<Result<_, _>>()?))
 }
-#[utoipa::path(get,path="/api/v2/projects/{project_id}/sessions/{id}/messages",params(("project_id"=Uuid,Path),("id"=Uuid,Path),MessagePage),responses((status=200,body=[Message])),security(("bearer"=[])))]
+
+/// Transcript page. Forward from `after` (a message id), or the tail (`tail=true`,
+/// optionally `before` a message id). `x-prev-cursor`/`x-next-cursor` carry the ids of
+/// the first/last message returned.
+#[utoipa::path(get,path="/api/v3/bots/{bot_id}/sessions/{session_id}/messages",params(("bot_id"=Uuid,Path),("session_id"=Uuid,Path),MessagePage),responses((status=200,body=[Message]),(status=404,body=ErrorBody)),tag="Agent Chat",security(("cookie"=[]),("bearer"=[])))]
 pub async fn messages(
     State(state): State<AppState>,
     principal: Principal,
-    Path(ProjectResource { id, .. }): Path<ProjectResource>,
+    Path(SessionPath { bot_id, session_id: id }): Path<SessionPath>,
     Query(query): Query<MessagePage>,
 ) -> ApiResult<Response> {
-    owned_session(&state, &principal, id).await?;
-    if query.before.is_some_and(|n| n < 0)
-        || (query.after.is_some() && (query.before.is_some() || query.tail == Some(true)))
-    {
-        return Err(ApiError::bad(
-            "before must be nonnegative; after cannot be combined with before or tail",
-        ));
+    if query.before.is_some_and(|n| n < 0) || (query.after.is_some() && (query.before.is_some() || query.tail == Some(true))) {
+        return Err(ApiError::bad("before must be nonnegative; after cannot be combined with before or tail"));
     }
     let before = query.before;
     let tail = query.tail.unwrap_or(false) || before.is_some();
-    let page = Page {
-        limit: query.limit,
-        after: query.after,
-    };
-    let mut tx = principal.transaction(&state).await?;
+    let page = Page { limit: query.limit, after: query.after };
+    let mut tx = principal.read(&state).await?;
+    session_in(&mut tx, bot_id, id).await?;
     let rows = if tail {
-        sqlx::query("SELECT id,message,user_id FROM (SELECT id,message,user_id FROM messages WHERE session_id=$1 AND ($2::bigint IS NULL OR id<$2) ORDER BY id DESC LIMIT $3) m ORDER BY id")
-        .bind(id).bind(before).bind(page.limit(100)).fetch_all(&mut *tx).await?
+        sqlx::query("SELECT id,message,user_id FROM (SELECT id,message,user_id FROM messages WHERE session_id=$1 AND ($2 IS NULL OR id<$2) ORDER BY id DESC LIMIT $3) ORDER BY id")
+            .bind(db::id(id))
+            .bind(before)
+            .bind(page.limit(100))
+            .fetch_all(&mut *tx)
+            .await?
     } else {
         sqlx::query("SELECT id,message,user_id FROM messages WHERE session_id=$1 AND id>$2 ORDER BY id LIMIT $3")
-        .bind(id).bind(page.cursor()?).bind(page.limit(100)).fetch_all(&mut *tx).await?
+            .bind(db::id(id))
+            .bind(page.cursor()?)
+            .bind(page.limit(100))
+            .fetch_all(&mut *tx)
+            .await?
     };
+    tx.commit().await?;
     let mut headers = HeaderMap::new();
-    if let Some(first) = rows.first() {
-        headers.insert(
-            "x-prev-cursor",
-            HeaderValue::from_str(&first.try_get::<i64, _>("id")?.to_string())
-                .map_err(|_| ApiError::bad("invalid cursor"))?,
-        );
-    }
-    if let Some(last) = rows.last() {
-        let cursor = last.try_get::<i64, _>("id")?.to_string();
-        headers.insert(
-            "x-next-cursor",
-            HeaderValue::from_str(&cursor).map_err(|_| ApiError::bad("invalid cursor"))?,
-        );
+    for (name, row) in [("x-prev-cursor", rows.first()), ("x-next-cursor", rows.last())] {
+        if let Some(row) = row {
+            let cursor = row.try_get::<i64, _>("id")?.to_string();
+            headers.insert(name, HeaderValue::from_str(&cursor).map_err(|_| ApiError::bad("invalid cursor"))?);
+        }
     }
     let messages: Vec<Value> = rows
         .iter()
         .map(|row| -> ApiResult<Value> {
             let message: Message = serde_json::from_value(row.try_get("message")?)?;
-            let invoke_skill = message.provider_data.as_ref().and_then(|data| data["invoke_skill"].as_str()).map(str::to_owned);
+            let invoke_skill = message
+                .provider_data
+                .as_ref()
+                .and_then(|data| data["invoke_skill"].as_str())
+                .map(str::to_owned);
             let mut safe = store::sanitize_message(&message, &state.config);
-            safe.user_id = row.try_get("user_id")?;
+            safe.user_id = row.opt_uuid("user_id")?;
             let mut value = serde_json::to_value(safe)?;
             if let Some(name) = invoke_skill {
                 value["invoke_skill"] = Value::String(name);
@@ -289,11 +533,14 @@ pub async fn messages(
         .collect::<Result<_, _>>()?;
     Ok((headers, Json(messages)).into_response())
 }
-#[utoipa::path(post,path="/api/v2/projects/{project_id}/sessions/{id}/messages",params(("project_id"=Uuid,Path),("id"=Uuid,Path)),request_body=Input,responses((status=202,body=Accepted),(status=409,body=ErrorBody)),security(("bearer"=[])))]
+
+/// Send a message: queues a run (control authority). A leading `/skill:<name>` invokes a
+/// skill. Retrying with the same `command_id` returns the same run.
+#[utoipa::path(post,path="/api/v3/bots/{bot_id}/sessions/{session_id}/messages",params(("bot_id"=Uuid,Path),("session_id"=Uuid,Path)),request_body=Input,responses((status=202,body=Accepted),(status=403,body=ErrorBody),(status=409,body=ErrorBody),(status=503,body=ErrorBody)),tag="Agent Chat",security(("cookie"=[]),("bearer"=[])))]
 pub async fn send(
     State(state): State<AppState>,
     principal: Principal,
-    Path(ProjectResource { id, .. }): Path<ProjectResource>,
+    Path(SessionPath { bot_id, session_id: id }): Path<SessionPath>,
     Json(input): Json<Input>,
 ) -> ApiResult<(StatusCode, Json<Accepted>)> {
     principal.control()?;
@@ -301,74 +548,57 @@ pub async fn send(
     if state.shutdown.is_cancelled() {
         return Err(ApiError::unavailable("server is draining"));
     }
-    let session = owned_session(&state, &principal, id).await?;
+    let session = owned_session(&state, &principal, bot_id, id).await?;
     if session.provider.is_none() || session.model.is_none() {
-        return Err(ApiError::bad(
-            "select a provider and model in this session before sending",
-        ));
+        return Err(ApiError::bad("select a provider and model in this session before sending"));
     }
     let state = crate::integrations::state_for_session(&state, &session).await?;
-    let mut tx = principal.transaction(&state).await?;
-    store::command_lock(
-        &mut tx,
-        principal.project_id,
-        principal.user_id,
-        input.command_id,
-    )
-    .await
-    .map_err(|_| ApiError::unavailable("could not serialize input command"))?;
-    let binding = sqlx::query(
-        "SELECT archived,provider,model FROM sessions WHERE id=$1 AND project_id=$2 FOR UPDATE",
-    )
-    .bind(id)
-    .bind(principal.project_id)
-    .fetch_one(&mut *tx)
-    .await?;
-    if binding.try_get::<Option<String>, _>("provider")? != session.provider
-        || binding.try_get::<Option<String>, _>("model")? != session.model
-    {
+    let mut tx = principal.write(&state).await?;
+    let current = session_in(&mut tx, bot_id, id).await?;
+    if current.provider != session.provider || current.model != session.model {
         return Err(ApiError::conflict(
             "session provider/model changed before admission; send again with the current selection",
         ));
     }
-    let archived: bool = binding.try_get("archived")?;
-    let input_digest = store::digest(&json!({"session_id":id,"message":input.message}))
-        .map_err(|_| ApiError::bad("invalid input"))?;
+    let input_digest = store::digest(&json!({"session_id":id,"message":input.message})).map_err(|_| ApiError::bad("invalid input"))?;
     if let Some(command) = input.command_id {
-        if let Some(previous)=sqlx::query("SELECT id,session_id,input_digest FROM runs WHERE project_id=$1 AND user_id=$2 AND command_id=$3")
-        .bind(principal.project_id).bind(principal.user_id).bind(command).fetch_optional(&mut *tx).await? {
-        if previous.try_get::<Uuid,_>("session_id")?!=id || previous.try_get::<Option<String>,_>("input_digest")?.as_deref()!=Some(input_digest.as_str()) {
-            return Err(ApiError::conflict("command_id was already used for different input"));
+        if let Some(previous) = sqlx::query("SELECT id,session_id,input_digest FROM runs WHERE user_id=$1 AND command_id=$2")
+            .bind(db::id(principal.user_id))
+            .bind(db::id(command))
+            .fetch_optional(&mut *tx)
+            .await?
+        {
+            if previous.uuid("session_id")? != id || previous.try_get::<Option<String>, _>("input_digest")?.as_deref() != Some(input_digest.as_str()) {
+                return Err(ApiError::conflict("command_id was already used for different input"));
+            }
+            return Ok((StatusCode::ACCEPTED, Json(Accepted { session_id: id, run_id: previous.uuid("id")? })));
         }
-        return Ok((StatusCode::ACCEPTED,Json(Accepted{session_id:id,run_id:previous.try_get("id")?})));
-    }
-        let queued:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pending_inputs WHERE project_id=$1 AND user_id=$2 AND command_id=$3)")
-        .bind(principal.project_id).bind(principal.user_id).bind(command).fetch_one(&mut *tx).await?;
+        let queued: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pending_inputs WHERE user_id=$1 AND command_id=$2)")
+            .bind(db::id(principal.user_id))
+            .bind(db::id(command))
+            .fetch_one(&mut *tx)
+            .await?;
         if queued {
-            return Err(ApiError::conflict(
-                "command_id already belongs to a queued input",
-            ));
+            return Err(ApiError::conflict("command_id already belongs to a queued input"));
         }
     }
-    if archived {
+    if current.archived {
         return Err(ApiError::conflict("archived sessions cannot start runs"));
     }
-    crate::integrations::execution_allowed(&mut tx, principal.project_id).await?;
-    let active:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM runs WHERE session_id=$1 AND status IN ('queued','running','awaiting_input'))").bind(id).fetch_one(&mut *tx).await?;
-    if active {
+    execution_allowed(&mut tx).await?;
+    if session_run_active(&mut tx, id).await? {
         return Err(ApiError::conflict(
             "session already has an active run; steer, resolve its approval, or cancel it",
         ));
     }
     store::repair_terminal_tools(&mut tx, id)
         .await
-        .map_err(|_| {
-            ApiError::unavailable("could not reconcile interrupted terminal tool calls")
-        })?;
-    if store::has_unresolved(&mut *tx, id, None, None)
+        .map_err(failed("could not reconcile interrupted terminal tool calls"))?;
+    if store::has_unresolved(&mut tx, id, None, None)
         .await
-        .map_err(|_| ApiError::unavailable("could not inspect unresolved remote processes"))?
+        .map_err(failed("could not inspect unresolved remote processes"))?
     {
+        // The repaired transcript stays.
         tx.commit().await?;
         return Err(ApiError::conflict(
             "session contains an unresolved remote process/mutation; reconcile known jobs before sending new input",
@@ -376,297 +606,294 @@ pub async fn send(
     }
     let (text, invoke_skill) = crate::skills::parse_invocation(&input.message);
     if let Some(name) = &invoke_skill {
-        crate::skills::validate_invocation(&mut tx, principal.project_id, id, name).await?;
+        crate::skills::validate_invocation(&mut tx, bot_id, id, name).await?;
     }
-    let run_id = store::insert_run(&mut tx, &session, &principal, input.command_id)
+    let run_id = store::insert_run(&mut tx, &current, &principal, input.command_id)
         .await
-        .map_err(|_| ApiError::unavailable("project execution connections unavailable"))?;
+        .map_err(failed("instance execution connections unavailable"))?;
     sqlx::query("UPDATE runs SET input_digest=$2 WHERE id=$1")
-        .bind(run_id)
-        .bind(input_digest)
+        .bind(db::id(run_id))
+        .bind(&input_digest)
         .execute(&mut *tx)
         .await?;
     let mut user_message = Message::text("user", store::redact_text(&text, &state.config));
     user_message.user_id = Some(principal.user_id);
     user_message.provider_data = invoke_skill.map(|name| json!({"invoke_skill":name}));
     let message = serde_json::to_value(user_message)?;
-    sqlx::query("INSERT INTO messages(session_id,run_id,user_id,message) VALUES($1,$2,$3,$4)")
-        .bind(id)
-        .bind(run_id)
-        .bind(principal.user_id)
-        .bind(&message)
-        .execute(&mut *tx)
-        .await?;
+    insert_message(&mut tx, id, run_id, Some(principal.user_id), &message).await?;
     store::append_event(&mut tx, run_id, "message", json!({"message":message}))
         .await
-        .map_err(|_| ApiError::unavailable("could not persist accepted message"))?;
-    store::append_event(
-        &mut tx,
-        run_id,
-        "run_queued",
-        json!({"user_id":principal.user_id}),
-    )
-    .await
-    .map_err(|_| ApiError::unavailable("could not persist queued run"))?;
+        .map_err(failed("could not persist accepted message"))?;
+    store::append_event(&mut tx, run_id, "run_queued", json!({"user_id":principal.user_id}))
+        .await
+        .map_err(failed("could not persist queued run"))?;
     tx.commit().await?;
     state.wake.notify_one();
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(Accepted {
-            session_id: id,
-            run_id,
-        }),
-    ))
+    Ok((StatusCode::ACCEPTED, Json(Accepted { session_id: id, run_id })))
 }
-#[utoipa::path(get,path="/api/v2/projects/{project_id}/runs/{id}",params(("project_id"=Uuid,Path),("id"=Uuid,Path)),responses((status=200,body=Run)),security(("bearer"=[])))]
+
+// ── runs ─────────────────────────────────────────────────────────────────────
+
+#[utoipa::path(get,path="/api/v3/bots/{bot_id}/runs/{run_id}",params(("bot_id"=Uuid,Path),("run_id"=Uuid,Path)),responses((status=200,body=Run),(status=404,body=ErrorBody)),tag="Agent Chat",security(("cookie"=[]),("bearer"=[])))]
 pub async fn run(
     State(state): State<AppState>,
     principal: Principal,
-    Path(ProjectResource { id, .. }): Path<ProjectResource>,
+    Path(RunPath { bot_id, run_id }): Path<RunPath>,
 ) -> ApiResult<Json<Run>> {
-    Ok(Json(owned_run(&state, &principal, id).await?))
+    Ok(Json(owned_run(&state, &principal, bot_id, run_id).await?))
 }
-#[utoipa::path(get,path="/api/v2/projects/{project_id}/runs/{id}/trace",params(("project_id"=Uuid,Path),("id"=Uuid,Path),Page),responses((status=200,body=[Event])),security(("bearer"=[])))]
+
+/// The run's event journal after `after` (an event id), oldest first.
+#[utoipa::path(get,path="/api/v3/bots/{bot_id}/runs/{run_id}/trace",params(("bot_id"=Uuid,Path),("run_id"=Uuid,Path),Page),responses((status=200,body=[Event]),(status=404,body=ErrorBody)),tag="Agent Chat",security(("cookie"=[]),("bearer"=[])))]
 pub async fn trace(
     State(state): State<AppState>,
     principal: Principal,
-    Path(ProjectResource { id, .. }): Path<ProjectResource>,
+    Path(RunPath { bot_id, run_id }): Path<RunPath>,
     Query(page): Query<Page>,
 ) -> ApiResult<Json<Vec<Event>>> {
-    owned_run(&state, &principal, id).await?;
-    Ok(Json(
-        store::events(
-            state.pool()?,
-            principal.project_id,
-            id,
-            page.cursor()?,
-            page.limit(1000),
-        )
-        .await?,
-    ))
+    owned_run(&state, &principal, bot_id, run_id).await?;
+    Ok(Json(store::events(&state.db, run_id, page.cursor()?, page.limit(1000)).await?))
 }
-#[utoipa::path(get,path="/api/v2/projects/{project_id}/runs/{id}/events",params(("project_id"=Uuid,Path),("id"=Uuid,Path),Page),responses((status=200,description="Persistent SSE. data is Event JSON; id is the event cursor. Stops after terminal/awaiting_input replay.")),security(("bearer"=[])))]
+
+/// Server-sent events: each `data` is Event JSON and `id` its cursor (resume with
+/// `Last-Event-ID` or `after`). The stream ends after replaying a terminal or
+/// awaiting-input run, or when the credential no longer holds.
+#[utoipa::path(get,path="/api/v3/bots/{bot_id}/runs/{run_id}/events",params(("bot_id"=Uuid,Path),("run_id"=Uuid,Path),Page),responses((status=200,description="Persistent SSE stream (text/event-stream) of Event JSON"),(status=404,body=ErrorBody)),tag="Agent Chat",security(("cookie"=[]),("bearer"=[])))]
 pub async fn events(
     State(state): State<AppState>,
     principal: Principal,
-    Path(ProjectResource { id, .. }): Path<ProjectResource>,
+    Path(RunPath { bot_id, run_id }): Path<RunPath>,
     Query(page): Query<Page>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
-    owned_run(&state, &principal, id).await?;
+    owned_run(&state, &principal, bot_id, run_id).await?;
     let mut after = page.cursor()?;
-    if page.after.is_none() {
-        if let Some(last) = headers.get("last-event-id") {
-            after = last
-                .to_str()
-                .ok()
-                .and_then(|s| s.parse::<i64>().ok())
-                .filter(|i| *i >= 0)
-                .ok_or_else(|| ApiError::bad("invalid Last-Event-ID"))?;
-        }
+    if page.after.is_none()
+        && let Some(last) = headers.get("last-event-id")
+    {
+        after = last
+            .to_str()
+            .ok()
+            .and_then(|s| s.parse::<i64>().ok())
+            .filter(|i| *i >= 0)
+            .ok_or_else(|| ApiError::bad("invalid Last-Event-ID"))?;
     }
-    let pool = state.pool()?.clone();
     let stream = async_stream::stream! {
         loop {
-            if principal.refresh(&state).await.is_err() {break;}
-            let batch=match store::events(&pool,principal.project_id,id,after,100).await {Ok(batch)=>batch,Err(_)=>break};
-            let empty=batch.is_empty();
-            for event in batch {after=event.id;if let Ok(data)=serde_json::to_string(&event) {yield Ok::<_,Infallible>(SseEvent::default().id(event.id.to_string()).event(event.kind).data(data));}}
-            if empty {
-                let Ok(mut tx)=principal.transaction(&state).await else {break;};
-                let status=sqlx::query("SELECT status,EXISTS(SELECT 1 FROM events WHERE run_id=$1 AND id>$3) AS remaining FROM runs WHERE id=$1 AND project_id=$2").bind(id).bind(principal.project_id).bind(after).fetch_optional(&mut *tx).await;
-                let Ok(Some(status))=status else {break;};
-                if status.try_get::<bool,_>("remaining").unwrap_or(false) {continue;}
-                if !matches!(status.try_get::<String,_>("status"),Ok(s) if s=="queued"||s=="running") {break;}
-                tokio::select! {_=state.shutdown.cancelled()=>break,_=tokio::time::sleep(Duration::from_millis(350))=>{}}
+            // One snapshot per poll, in which the credential still holds unchanged.
+            let Ok(mut tx) = principal.read(&state).await else { break };
+            let batch = sqlx::query("SELECT id,run_id,kind,data,created_at FROM events WHERE run_id=$1 AND id>$2 ORDER BY id LIMIT 100")
+                .bind(db::id(run_id))
+                .bind(after)
+                .fetch_all(&mut *tx)
+                .await
+                .and_then(|rows| rows.iter().map(store::event).collect::<Result<Vec<_>, _>>());
+            let Ok(batch) = batch else { break };
+            if !batch.is_empty() {
+                drop(tx);
+                for event in batch {
+                    after = event.id;
+                    if let Ok(data) = serde_json::to_string(&event) {
+                        yield Ok::<_, Infallible>(SseEvent::default().id(event.id.to_string()).event(event.kind).data(data));
+                    }
+                }
+                continue;
+            }
+            let status = sqlx::query("SELECT r.status,EXISTS(SELECT 1 FROM events WHERE run_id=$1 AND id>$3) AS remaining FROM runs r JOIN sessions s ON s.id=r.session_id WHERE r.id=$1 AND s.bot_id=$2")
+                .bind(db::id(run_id))
+                .bind(db::id(bot_id))
+                .bind(after)
+                .fetch_optional(&mut *tx)
+                .await;
+            drop(tx);
+            let Ok(Some(status)) = status else { break };
+            if status.try_get::<bool, _>("remaining").unwrap_or(false) {
+                continue;
+            }
+            if !matches!(status.try_get::<String, _>("status"), Ok(s) if s == "queued" || s == "running") {
+                break;
+            }
+            tokio::select! {
+                _ = state.shutdown.cancelled() => break,
+                _ = tokio::time::sleep(Duration::from_millis(350)) => {}
             }
         }
     };
-    Ok(Sse::new(stream)
-        .keep_alive(KeepAlive::new().interval(Duration::from_secs(10)))
-        .into_response())
+    Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(10))).into_response())
 }
-#[utoipa::path(post,path="/api/v2/projects/{project_id}/runs/{id}/steer",params(("project_id"=Uuid,Path),("id"=Uuid,Path)),request_body=Input,responses((status=202,body=Run)),security(("bearer"=[])))]
+
+/// Steer an active run (control authority); an idle awaiting-input run is resumed.
+#[utoipa::path(post,path="/api/v3/bots/{bot_id}/runs/{run_id}/steer",params(("bot_id"=Uuid,Path),("run_id"=Uuid,Path)),request_body=Input,responses((status=202,body=Run),(status=403,body=ErrorBody),(status=409,body=ErrorBody)),tag="Agent Chat",security(("cookie"=[]),("bearer"=[])))]
 pub async fn steer(
     State(state): State<AppState>,
     principal: Principal,
-    Path(ProjectResource { id, .. }): Path<ProjectResource>,
+    Path(RunPath { bot_id, run_id: id }): Path<RunPath>,
     Json(input): Json<Input>,
 ) -> ApiResult<(StatusCode, Json<Run>)> {
     principal.control()?;
     validate_input(&input)?;
-    let existing = owned_run(&state, &principal, id).await?;
-    let session = owned_session(&state, &principal, existing.session_id).await?;
+    let existing = owned_run(&state, &principal, bot_id, id).await?;
+    let session = owned_session(&state, &principal, bot_id, existing.session_id).await?;
     let state = crate::integrations::state_for_run(&state, &session, id).await?;
-    let mut tx = principal.transaction(&state).await?;
-    store::command_lock(
-        &mut tx,
-        principal.project_id,
-        principal.user_id,
-        input.command_id,
-    )
-    .await
-    .map_err(|_| ApiError::unavailable("could not serialize steering command"))?;
-    let row = sqlx::query("SELECT * FROM runs WHERE id=$1 AND project_id=$2 FOR UPDATE")
-        .bind(id)
-        .bind(&principal.project_id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(ApiError::not_found)?;
-    let mut run = store::run(&row)?;
+    let mut tx = principal.write(&state).await?;
+    let mut run = run_in(&mut tx, bot_id, id).await?;
     let (text, invoke_skill) = crate::skills::parse_invocation(&input.message);
-    if let Some(command) = input.command_id {
-        if let Some(previous) = sqlx::query(
-            "SELECT run_id,message,invoke_skill FROM steering WHERE project_id=$1 AND user_id=$2 AND command_id=$3",
-        )
-        .bind(principal.project_id)
-        .bind(principal.user_id)
-        .bind(command)
-        .fetch_optional(&mut *tx)
-        .await?
+    let text = store::redact_text(&text, &state.config);
+    if let Some(command) = input.command_id
+        && let Some(previous) = sqlx::query("SELECT run_id,message,invoke_skill FROM steering WHERE user_id=$1 AND command_id=$2")
+            .bind(db::id(principal.user_id))
+            .bind(db::id(command))
+            .fetch_optional(&mut *tx)
+            .await?
+    {
+        if previous.uuid("run_id")? != id
+            || previous.try_get::<String, _>("message")? != text
+            || previous.try_get::<Option<String>, _>("invoke_skill")? != invoke_skill
         {
-            if previous.try_get::<Uuid, _>("run_id")? != id
-                || previous.try_get::<String, _>("message")?
-                    != store::redact_text(&text, &state.config)
-                || previous.try_get::<Option<String>, _>("invoke_skill")? != invoke_skill
-            {
-                return Err(ApiError::conflict(
-                    "command_id was already used for different steering",
-                ));
-            }
-            return Ok((StatusCode::ACCEPTED, Json(run)));
+            return Err(ApiError::conflict("command_id was already used for different steering"));
         }
+        return Ok((StatusCode::ACCEPTED, Json(run)));
     }
     if let Some(name) = &invoke_skill {
-        crate::skills::validate_invocation(&mut tx, principal.project_id, existing.session_id, name).await?;
+        crate::skills::validate_invocation(&mut tx, bot_id, existing.session_id, name).await?;
     }
     if run.status.terminal() {
         return Err(ApiError::conflict("run is already complete"));
     }
     if run.status == RunStatus::AwaitingInput {
-        let approvals: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM approvals WHERE run_id=$1 AND status='pending')",
-        )
-        .bind(id)
-        .fetch_one(&mut *tx)
-        .await?;
-        let uncertain:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM tool_invocations WHERE run_id=$1 AND state='indeterminate')").bind(id).fetch_one(&mut *tx).await?;
+        let approvals: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM approvals WHERE run_id=$1 AND status='pending')")
+            .bind(db::id(id))
+            .fetch_one(&mut *tx)
+            .await?;
         if approvals {
-            return Err(ApiError::conflict(
-                "resolve this run's exact-action approval before resuming",
-            ));
+            return Err(ApiError::conflict("resolve this run's exact-action approval before resuming"));
         }
+        let uncertain: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM tool_invocations WHERE run_id=$1 AND state='indeterminate')")
+            .bind(db::id(id))
+            .fetch_one(&mut *tx)
+            .await?;
         if uncertain {
             return Err(ApiError::conflict(
                 "indeterminate mutation must be reconciled externally; cancel this run to prevent replay",
             ));
         }
-        sqlx::query("UPDATE runs SET status='queued',error=NULL WHERE id=$1")
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
+        set_run_queued(&mut tx, id).await?;
         run.status = RunStatus::Queued;
         run.error = None;
     }
-    let count: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM steering WHERE run_id=$1 AND NOT consumed")
-            .bind(id)
-            .fetch_one(&mut *tx)
-            .await?;
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM steering WHERE run_id=$1 AND NOT consumed")
+        .bind(db::id(id))
+        .fetch_one(&mut *tx)
+        .await?;
     if count >= 32 {
         return Err(ApiError::conflict("pending steering queue is full"));
     }
-    sqlx::query("INSERT INTO steering(run_id,user_id,membership_id,membership_version,credential_id,credential_kind,command_id,message,invoke_skill) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT DO NOTHING")
-    .bind(id).bind(principal.user_id).bind(principal.membership_id).bind(principal.membership_version).bind(principal.credential_id)
-    .bind(&principal.credential_kind).bind(input.command_id).bind(store::redact_text(&text,&state.config)).bind(&invoke_skill).execute(&mut *tx).await?;
-    store::append_event(
-        &mut tx,
-        id,
-        "steering_queued",
-        json!({"user_id":principal.user_id}),
-    )
-    .await
-    .map_err(|_| ApiError::unavailable("could not persist steering"))?;
+    sqlx::query("INSERT INTO steering(run_id,user_id,user_version,credential_id,credential_kind,command_id,message,invoke_skill,created_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)")
+        .bind(db::id(id))
+        .bind(db::id(principal.user_id))
+        .bind(principal.user_version)
+        .bind(db::id(principal.credential_id))
+        .bind(&principal.credential_kind)
+        .bind(db::opt_id(input.command_id))
+        .bind(&text)
+        .bind(&invoke_skill)
+        .bind(db::ts(db::now()))
+        .execute(&mut *tx)
+        .await?;
+    store::append_event(&mut tx, id, "steering_queued", json!({"user_id":principal.user_id}))
+        .await
+        .map_err(failed("could not persist steering"))?;
     tx.commit().await?;
     state.wake.notify_one();
     Ok((StatusCode::ACCEPTED, Json(run)))
 }
-#[utoipa::path(post,path="/api/v2/projects/{project_id}/runs/{id}/cancel",params(("project_id"=Uuid,Path),("id"=Uuid,Path)),responses((status=200,body=Run)),security(("bearer"=[])))]
+
+/// Cancel a run (control authority). Queued and awaiting-input runs end at once; a running
+/// run stops at its next checkpoint. Remote jobs already started may keep running.
+#[utoipa::path(post,path="/api/v3/bots/{bot_id}/runs/{run_id}/cancel",params(("bot_id"=Uuid,Path),("run_id"=Uuid,Path)),responses((status=200,body=Run),(status=403,body=ErrorBody),(status=404,body=ErrorBody)),tag="Agent Chat",security(("cookie"=[]),("bearer"=[])))]
 pub async fn cancel(
     State(state): State<AppState>,
     principal: Principal,
-    Path(ProjectResource { id, .. }): Path<ProjectResource>,
+    Path(RunPath { bot_id, run_id: id }): Path<RunPath>,
 ) -> ApiResult<Json<Run>> {
     principal.control()?;
-    let mut tx = principal.transaction(&state).await?;
-    let row = sqlx::query("SELECT * FROM runs WHERE id=$1 AND project_id=$2 FOR UPDATE")
-        .bind(id)
-        .bind(&principal.project_id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(ApiError::not_found)?;
-    let current = store::run(&row)?;
+    let mut tx = principal.write(&state).await?;
+    let current = run_in(&mut tx, bot_id, id).await?;
     if !current.status.terminal() {
-        sqlx::query("UPDATE runs SET cancel_requested=true,cancelled_by=$2,status=CASE WHEN status IN ('queued','awaiting_input') THEN 'cancelled' ELSE status END WHERE id=$1").bind(id).bind(principal.user_id).execute(&mut *tx).await?;
-        store::append_event(&mut tx,id,"cancel_requested",json!({"user_id":principal.user_id,"message":"Provider/new tool execution will stop; existing remote jobs may still be running","remote_job":current.remote_job})).await.map_err(|_|ApiError::unavailable("could not persist cancellation"))?;
+        sqlx::query("UPDATE runs SET cancel_requested=1,cancelled_by=$2,status=CASE WHEN status IN ('queued','awaiting_input') THEN 'cancelled' ELSE status END WHERE id=$1")
+            .bind(db::id(id))
+            .bind(db::id(principal.user_id))
+            .execute(&mut *tx)
+            .await?;
+        store::sync_run_status(&mut tx, id).await.map_err(failed("could not record the run status"))?;
+        store::append_event(&mut tx, id, "cancel_requested", json!({"user_id":principal.user_id,"message":"Provider/new tool execution will stop; existing remote jobs may still be running","remote_job":current.remote_job}))
+            .await
+            .map_err(failed("could not persist cancellation"))?;
         if current.status != RunStatus::Running {
             store::repair_terminal_tools(&mut tx, current.session_id)
                 .await
-                .map_err(|_| ApiError::unavailable("could not persist interrupted tool results"))?;
+                .map_err(failed("could not persist interrupted tool results"))?;
             store::append_event(&mut tx, id, "run_end", json!({"status":"cancelled"}))
                 .await
-                .map_err(|_| ApiError::unavailable("could not persist cancellation"))?;
+                .map_err(failed("could not persist cancellation"))?;
         }
     }
-    let row = sqlx::query("SELECT * FROM runs WHERE id=$1")
-        .bind(id)
-        .fetch_one(&mut *tx)
-        .await?;
+    let run = reload_run(&mut tx, id).await?;
     tx.commit().await?;
-    Ok(Json(store::run(&row)?))
+    Ok(Json(run))
 }
-#[utoipa::path(get,path="/api/v2/projects/{project_id}/runs/{id}/approvals",params(("project_id"=Uuid,Path),("id"=Uuid,Path),Page),responses((status=200,body=[Approval])),security(("bearer"=[])))]
+
+/// The run's exact-action approvals, oldest first (`after` = an approval id). A pending
+/// approval past its expiry reads as `expired`.
+#[utoipa::path(get,path="/api/v3/bots/{bot_id}/runs/{run_id}/approvals",params(("bot_id"=Uuid,Path),("run_id"=Uuid,Path),Page),responses((status=200,body=[Approval]),(status=404,body=ErrorBody)),tag="Agent Chat",security(("cookie"=[]),("bearer"=[])))]
 pub async fn approvals(
     State(state): State<AppState>,
     principal: Principal,
-    Path(ProjectResource { id, .. }): Path<ProjectResource>,
+    Path(RunPath { bot_id, run_id: id }): Path<RunPath>,
     Query(page): Query<Page>,
 ) -> ApiResult<Json<Vec<Approval>>> {
-    owned_run(&state, &principal, id).await?;
-    let mut tx = principal.transaction(&state).await?;
-    let rows=sqlx::query("SELECT * FROM approvals WHERE run_id=$1 AND ($2::uuid IS NULL OR (created_at,id)>(SELECT created_at,id FROM approvals WHERE id=$2 AND run_id=$1)) ORDER BY created_at,id LIMIT $3").bind(id).bind(page.uuid()?).bind(page.limit(100)).fetch_all(&mut *tx).await?;
+    let mut tx = principal.read(&state).await?;
+    run_in(&mut tx, bot_id, id).await?;
+    let rows = sqlx::query("SELECT * FROM approvals WHERE run_id=$1 AND ($2 IS NULL OR (created_at,id)>(SELECT created_at,id FROM approvals WHERE id=$2 AND run_id=$1)) ORDER BY created_at,id LIMIT $3")
+        .bind(db::id(id))
+        .bind(db::opt_id(page.uuid()?))
+        .bind(page.limit(100))
+        .fetch_all(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    let now = db::now();
     let mut result = Vec::with_capacity(rows.len());
     for row in rows {
-        let expires_at = row.try_get("expires_at")?;
+        let expires_at = row.time("expires_at")?;
         let status: String = row.try_get("status")?;
         let call: ToolCall = serde_json::from_value(row.try_get("tool_call")?)?;
         // Approval is an executable contract, not a lossy trace preview. Keep all
         // bounded arguments, with credentials redacted but no content truncation.
-        let encoded = serde_json::to_string(&call)
-            .map_err(|_| ApiError::unavailable("invalid stored approval"))?;
+        let encoded = serde_json::to_string(&call).map_err(|_| ApiError::unavailable("invalid stored approval"))?;
         let safe_call = serde_json::from_str(&store::redact_text(&encoded, &state.config))
             .map_err(|_| ApiError::unavailable("invalid stored approval"))?;
         result.push(Approval {
-            id: row.try_get("id")?,
+            id: row.uuid("id")?,
             run_id: id,
-            resolved_by: row.try_get("resolved_by")?,
+            resolved_by: row.opt_uuid("resolved_by")?,
             tool_call: safe_call,
-            binding: store::sanitize(&row.try_get::<Value,_>("binding")?, &state.config),
-            status: if status == "pending" && expires_at < chrono::Utc::now() {
-                "expired".into()
-            } else {
-                status
-            },
+            binding: store::sanitize(&row.try_get::<Value, _>("binding")?, &state.config),
+            status: if status == "pending" && expires_at < now { "expired".into() } else { status },
             expires_at,
         });
     }
     Ok(Json(result))
 }
-#[utoipa::path(post,path="/api/v2/projects/{project_id}/approvals/{id}/resolve",params(("project_id"=Uuid,Path),("id"=Uuid,Path)),request_body=ResolveApproval,responses((status=200,body=Run),(status=409,body=ErrorBody)),security(("bearer"=[])))]
+
+/// Approve or deny a paused run's exact-action approval (control authority) and resume
+/// it. The approval's digest must still match the exact call, workspace and repository;
+/// approving needs the run's initiating authority intact. Approving `propose_plan` leaves
+/// plan mode; a denial records an error result (with the note) for the model.
+#[utoipa::path(post,path="/api/v3/bots/{bot_id}/approvals/{approval_id}/resolve",params(("bot_id"=Uuid,Path),("approval_id"=Uuid,Path)),request_body=ResolveApproval,responses((status=200,body=Run),(status=403,body=ErrorBody),(status=404,body=ErrorBody),(status=409,body=ErrorBody)),tag="Agent Chat",security(("cookie"=[]),("bearer"=[])))]
 pub async fn resolve(
     State(state): State<AppState>,
     principal: Principal,
-    Path(ProjectResource { id, .. }): Path<ProjectResource>,
+    Path(ApprovalPath { bot_id, approval_id: id }): Path<ApprovalPath>,
     Json(input): Json<ResolveApproval>,
 ) -> ApiResult<Json<Run>> {
     principal.control()?;
@@ -679,57 +906,41 @@ pub async fn resolve(
     if note.as_ref().is_some_and(|note| note.chars().count() > 4000) {
         return Err(ApiError::bad("note must contain at most 4000 characters"));
     }
-    let mut tx = principal.transaction(&state).await?;
-    // Lock run first, matching cancel/steer. No database transaction is ever held over network I/O.
-    let run_id:Uuid=sqlx::query_scalar("SELECT a.run_id FROM approvals a JOIN runs r ON r.id=a.run_id WHERE a.id=$1 AND r.project_id=$2").bind(id).bind(&principal.project_id).fetch_optional(&mut *tx).await?.ok_or_else(ApiError::not_found)?;
-    let row = sqlx::query("SELECT * FROM runs WHERE id=$1 AND project_id=$2 FOR UPDATE")
-        .bind(run_id)
-        .bind(&principal.project_id)
-        .fetch_one(&mut *tx)
-        .await?;
-    let run = store::run(&row)?;
+    let mut tx = principal.write(&state).await?;
+    let approval = sqlx::query("SELECT a.* FROM approvals a JOIN runs r ON r.id=a.run_id JOIN sessions s ON s.id=r.session_id WHERE a.id=$1 AND s.bot_id=$2")
+        .bind(db::id(id))
+        .bind(db::id(bot_id))
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(ApiError::not_found)?;
+    let run_id = approval.uuid("run_id")?;
+    let run = reload_run(&mut tx, run_id).await?;
     if run.status != RunStatus::AwaitingInput {
         return Err(ApiError::conflict("run must be paused awaiting input"));
     }
-    let approval = sqlx::query("SELECT * FROM approvals WHERE id=$1 FOR UPDATE")
-        .bind(id)
-        .fetch_one(&mut *tx)
-        .await?;
     if approval.try_get::<String, _>("status")? != "pending" {
         return Err(ApiError::conflict("approval has already been resolved"));
     }
-    let session_row =
-        sqlx::query("SELECT * FROM sessions WHERE id=$1 AND project_id=$2 FOR UPDATE")
-            .bind(run.session_id)
-            .bind(&principal.project_id)
-            .fetch_one(&mut *tx)
-            .await?;
-    let session = store::session(&session_row)?;
+    let session = session_in(&mut tx, bot_id, run.session_id).await?;
     let call: ToolCall = serde_json::from_value(approval.try_get("tool_call")?)?;
     let context = store::tool_context(&mut tx, session.id, run_id)
         .await
-        .map_err(|_| ApiError::unavailable("could not inspect approval authority"))?;
+        .map_err(failed("could not inspect approval authority"))?;
     let binding = store::approval_binding(&mut tx, run_id, &context, &call)
         .await
-        .map_err(|_| ApiError::unavailable("could not inspect approval authority"))?;
-    let digest = store::digest(&json!({"call":call,"binding":binding}))
-        .map_err(|_| ApiError::bad("invalid approval digest"))?;
+        .map_err(failed("could not inspect approval authority"))?;
+    let digest = store::digest(&json!({"call":call,"binding":binding})).map_err(|_| ApiError::bad("invalid approval digest"))?;
     if digest != approval.try_get::<String, _>("digest")? {
-        return Err(ApiError::conflict(
-            "approval no longer matches exact workspace/repository/action",
-        ));
+        return Err(ApiError::conflict("approval no longer matches exact workspace/repository/action"));
     }
-    let expires: chrono::DateTime<chrono::Utc> = approval.try_get("expires_at")?;
-    let expired = expires <= chrono::Utc::now();
+    let expired = approval.time("expires_at")? <= db::now();
     let approved = input.approved && !expired;
     if approved
         && !store::run_authorized(&mut tx, run_id)
             .await
-            .map_err(|_| ApiError::unavailable("could not inspect initiating authority"))?
+            .map_err(failed("could not inspect initiating authority"))?
     {
-        return Err(ApiError::conflict(
-            "initiating actor or integration authority was revoked; cancel this run",
-        ));
+        return Err(ApiError::conflict("initiating actor or integration authority was revoked; cancel this run"));
     }
     let status = if expired {
         "expired"
@@ -738,114 +949,98 @@ pub async fn resolve(
     } else {
         "denied"
     };
-    sqlx::query("UPDATE approvals SET status=$2,resolved_by=$3,approver_membership_id=$4,approver_membership_version=$5,approver_credential_id=$6,approver_credential_kind=$7,note=$8 WHERE id=$1")
-    .bind(id).bind(status).bind(principal.user_id).bind(principal.membership_id).bind(principal.membership_version)
-    .bind(principal.credential_id).bind(&principal.credential_kind).bind(&note).execute(&mut *tx).await?;
+    sqlx::query("UPDATE approvals SET status=$2,resolved_by=$3,approver_user_version=$4,approver_credential_id=$5,approver_credential_kind=$6,note=$7 WHERE id=$1")
+        .bind(db::id(id))
+        .bind(status)
+        .bind(db::id(principal.user_id))
+        .bind(principal.user_version)
+        .bind(db::id(principal.credential_id))
+        .bind(&principal.credential_kind)
+        .bind(&note)
+        .execute(&mut *tx)
+        .await?;
     if approved && call.name == "propose_plan" {
         // Leaving plan mode commits with the approval; the resumed run recomputes its tools.
         let title = crate::runtime::plan_arguments(&call)
             .ok()
             .filter(|_| session.title == "Untitled session")
             .map(|(title, _)| store::redact_text(&title, &state.config));
-        let row = sqlx::query("UPDATE sessions SET mode='default',title=COALESCE($2,title) WHERE id=$1 RETURNING *")
-            .bind(session.id).bind(title).fetch_one(&mut *tx).await?;
+        let row = sqlx::query("UPDATE sessions SET mode='default',title=COALESCE($2,title),updated_at=$3 WHERE id=$1 RETURNING *")
+            .bind(db::id(session.id))
+            .bind(title)
+            .bind(db::ts(db::now()))
+            .fetch_one(&mut *tx)
+            .await?;
         store::session_update(&mut tx, &store::session(&row)?, "session.updated")
             .await
-            .map_err(|_| ApiError::unavailable("could not persist session update"))?;
+            .map_err(failed("could not persist session update"))?;
     }
     // An adoption approval belongs to no model tool call: the resumed run completes the
     // waiting original call with the outcome instead of a transcript entry here.
     if !approved && call.name != crate::runtime::ADOPTION_TOOL {
-        let result = ToolResult::error(crate::runtime::denial_message(
-            &call.name,
-            !expired,
-            note.as_deref(),
-        ));
+        let result = ToolResult::error(crate::runtime::denial_message(&call.name, !expired, note.as_deref()));
         let value = serde_json::to_value(&result)?;
-        sqlx::query("UPDATE tool_invocations SET state='completed',result=$3 WHERE run_id=$1 AND call_id=$2").bind(run_id).bind(&call.id).bind(&value).execute(&mut *tx).await?;
+        sqlx::query("UPDATE tool_invocations SET state='completed',result=$3 WHERE run_id=$1 AND call_id=$2")
+            .bind(db::id(run_id))
+            .bind(&call.id)
+            .bind(&value)
+            .execute(&mut *tx)
+            .await?;
         let mut message = Message::text("tool", serde_json::to_string(&result)?);
         message.tool_call_id = Some(call.id.clone());
         message.is_error = true;
         let message = serde_json::to_value(&message)?;
-        sqlx::query("INSERT INTO messages(session_id,run_id,message) VALUES($1,$2,$3) ON CONFLICT DO NOTHING").bind(session.id).bind(run_id).bind(&message).execute(&mut *tx).await?;
-        sqlx::query(
-            "UPDATE sessions SET context=COALESCE(context,'[]'::jsonb)||$2::jsonb WHERE id=$1",
-        )
-        .bind(session.id)
-        .bind(json!([message.clone()]))
-        .execute(&mut *tx)
-        .await?;
-        store::append_event(
-            &mut tx,
-            run_id,
-            "tool_result",
-            json!({"tool_call_id":call.id,"result":value}),
-        )
-        .await
-        .map_err(|_| ApiError::unavailable("could not persist denied result"))?;
+        insert_message(&mut tx, session.id, run_id, None, &message).await?;
+        append_context(&mut tx, session.id, &message).await?;
+        store::append_event(&mut tx, run_id, "tool_result", json!({"tool_call_id":call.id,"result":value}))
+            .await
+            .map_err(failed("could not persist denied result"))?;
         store::append_event(&mut tx, run_id, "message", json!({"message":message}))
             .await
-            .map_err(|_| ApiError::unavailable("could not persist denied result"))?;
+            .map_err(failed("could not persist denied result"))?;
     }
-    sqlx::query("UPDATE runs SET status='queued',error=NULL WHERE id=$1")
-        .bind(run_id)
-        .execute(&mut *tx)
-        .await?;
-    store::append_event(
-        &mut tx,
-        run_id,
-        "approval_resolved",
-        json!({"approval_id":id,"status":status,"user_id":principal.user_id}),
-    )
-    .await
-    .map_err(|_| ApiError::unavailable("could not persist approval resolution"))?;
-    let row = sqlx::query("SELECT * FROM runs WHERE id=$1")
-        .bind(run_id)
-        .fetch_one(&mut *tx)
-        .await?;
+    set_run_queued(&mut tx, run_id).await?;
+    store::append_event(&mut tx, run_id, "approval_resolved", json!({"approval_id":id,"status":status,"user_id":principal.user_id}))
+        .await
+        .map_err(failed("could not persist approval resolution"))?;
+    let run = reload_run(&mut tx, run_id).await?;
     tx.commit().await?;
     state.wake.notify_one();
-    Ok(Json(store::run(&row)?))
+    Ok(Json(run))
 }
+
+// ── workspace ────────────────────────────────────────────────────────────────
+
 #[derive(Default, Deserialize, utoipa::IntoParams)]
 pub struct DiffQuery {
     /// Workspace checkout (`owner/name` or its dir); defaults like the agent's tools.
     pub repo: Option<String>,
 }
-#[utoipa::path(get,path="/api/v2/projects/{project_id}/sessions/{id}/diff",params(("project_id"=Uuid,Path),("id"=Uuid,Path),DiffQuery),responses((status=200,description="Read-only Buildr git diff ToolResult")),security(("bearer"=[])))]
+/// Read-only `git diff` of one of the session's checkouts through Buildr.
+#[utoipa::path(get,path="/api/v3/bots/{bot_id}/sessions/{session_id}/diff",params(("bot_id"=Uuid,Path),("session_id"=Uuid,Path),DiffQuery),responses((status=200,description="Read-only Buildr git diff ToolResult",body=Object),(status=409,body=ErrorBody),(status=502,body=ErrorBody),(status=503,body=ErrorBody)),tag="Agent Chat",security(("cookie"=[]),("bearer"=[])))]
 pub async fn diff(
     State(state): State<AppState>,
     principal: Principal,
-    Path(ProjectResource { id, .. }): Path<ProjectResource>,
+    Path(SessionPath { bot_id, session_id: id }): Path<SessionPath>,
     Query(query): Query<DiffQuery>,
 ) -> ApiResult<Json<Value>> {
     if query.repo.as_deref().is_some_and(|repo| repo.is_empty() || repo.len() > 201) {
         return Err(ApiError::bad("repo must be owner/name or a checkout directory"));
     }
-    let session = owned_session(&state, &principal, id).await?;
+    let session = owned_session(&state, &principal, bot_id, id).await?;
     let state = crate::integrations::state_for_remote_session(&state, &session).await?;
-    let workspace = session
-        .workspace_id
-        .ok_or_else(|| ApiError::conflict("session has no bound workspace"))?;
-    let client = state
-        .buildr
-        .as_ref()
-        .ok_or_else(|| ApiError::unavailable("Buildr not configured"))?;
-    client
-        .verify_workspace(workspace)
-        .await
-        .map_err(|e| {
-            ApiError::new(
-                StatusCode::BAD_GATEWAY,
-                "workspace_verification_failed",
-                store::redact_text(&e.to_string(), &state.config),
-            )
-        })?;
+    let workspace = session.workspace_id.ok_or_else(|| ApiError::conflict("session has no bound workspace"))?;
+    let client = state.buildr.as_ref().ok_or_else(|| ApiError::unavailable("Buildr not configured"))?;
+    client.verify_workspace(workspace).await.map_err(|e| {
+        ApiError::new(StatusCode::BAD_GATEWAY, "workspace_verification_failed", store::redact_text(&e.to_string(), &state.config))
+    })?;
     let context = {
-        let mut tx = principal.transaction(&state).await?;
-        store::tool_context(&mut tx, session.id, Uuid::nil())
+        let mut tx = principal.read(&state).await?;
+        let context = store::tool_context(&mut tx, session.id, Uuid::nil())
             .await
-            .map_err(|_| ApiError::unavailable("could not inspect session checkouts"))?
+            .map_err(failed("could not inspect session checkouts"))?;
+        tx.commit().await?;
+        context
     };
     if context.workspace_id != Some(workspace) {
         return Err(ApiError::conflict("session workspace binding changed"));
@@ -859,38 +1054,34 @@ pub async fn diff(
         .ok_or_else(|| ApiError::unavailable("Buildr not configured"))?
         .diff(&context, query.repo.as_deref())
         .await
-        .map_err(|e| {
-            ApiError::new(
-                StatusCode::BAD_GATEWAY,
-                "remote_error",
-                store::redact_text(&e.to_string(), &state.config),
-            )
-        })?;
-    Ok(Json(store::sanitize(
-        &serde_json::to_value(value)?,
-        &state.config,
-    )))
+        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, "remote_error", store::redact_text(&e.to_string(), &state.config)))?;
+    Ok(Json(store::sanitize(&serde_json::to_value(value)?, &state.config)))
 }
-#[utoipa::path(get,path="/api/v2/projects/{project_id}/sessions/{id}/checkouts",params(("project_id"=Uuid,Path),("id"=Uuid,Path)),responses((status=200,body=[Checkout],description="Checkouts of the session's bound workspace (shared with the bot's other sessions for a bot workspace), with this session's branch and each lease holder; empty when unbound")),security(("bearer"=[])))]
+
+/// Checkouts of the session's bound workspace (shared with the bot's other sessions), with
+/// this session's branch and each lease holder; empty when unbound.
+#[utoipa::path(get,path="/api/v3/bots/{bot_id}/sessions/{session_id}/checkouts",params(("bot_id"=Uuid,Path),("session_id"=Uuid,Path)),responses((status=200,body=[Checkout]),(status=404,body=ErrorBody)),tag="Agent Chat",security(("cookie"=[]),("bearer"=[])))]
 pub async fn checkouts(
     State(state): State<AppState>,
     principal: Principal,
-    Path(ProjectResource { id, .. }): Path<ProjectResource>,
+    Path(SessionPath { bot_id, session_id: id }): Path<SessionPath>,
 ) -> ApiResult<Json<Vec<Checkout>>> {
-    let session = owned_session(&state, &principal, id).await?;
-    let mut tx = principal.transaction(&state).await?;
+    let mut tx = principal.read(&state).await?;
+    let session = session_in(&mut tx, bot_id, id).await?;
     let checkouts = store::workspace_checkouts(&mut tx, session.id, session.workspace_id)
         .await
-        .map_err(|_| ApiError::unavailable("could not read session checkouts"))?;
+        .map_err(failed("could not read session checkouts"))?;
+    tx.commit().await?;
     Ok(Json(checkouts))
 }
+
 /// A bot's persistent workspace, shared by its Agent Chat sessions.
 #[derive(serde::Serialize, utoipa::ToSchema)]
 pub struct BotWorkspace {
     pub workspace_id: Uuid,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub created_by_session: Uuid,
-    /// Owned by the project's live Buildr connection; only then do sessions reuse it.
+    /// Owned by the instance's live Buildr connection; only then do sessions reuse it.
     pub current_connection: bool,
     /// Live Buildr status (for example `ready` or `hibernated`) when observable.
     pub status: Option<String>,
@@ -917,54 +1108,71 @@ pub struct AttachedSession {
     pub id: Uuid,
     pub title: String,
 }
-#[utoipa::path(get,path="/api/v2/projects/{project_id}/bot-workspace",params(("project_id"=Uuid,Path)),responses((status=200,body=Option<BotWorkspace>,description="The bot's shared workspace with its checkouts and lease holders; null when the bot has none")),security(("bearer"=[])))]
+fn workspace_checkout(row: &SqliteRow) -> ApiResult<BotWorkspaceCheckout> {
+    Ok(BotWorkspaceCheckout {
+        repo: row.try_get("repo")?,
+        dir: row.try_get("dir")?,
+        default_branch: row.try_get("default_branch")?,
+        created_by_session: row.uuid("created_by_session")?,
+        lease_session_id: row.opt_uuid("lease_session_id")?,
+        lease_session_title: row.try_get("lease_session_title")?,
+        branches: serde_json::from_value(row.try_get("branches")?)?,
+    })
+}
+/// The bot's shared workspace with its checkouts and lease holders; null when it has none.
+#[utoipa::path(get,path="/api/v3/bots/{bot_id}/workspace",params(("bot_id"=Uuid,Path)),responses((status=200,body=Option<BotWorkspace>),(status=404,body=ErrorBody)),tag="Agent Chat",security(("cookie"=[]),("bearer"=[])))]
 pub async fn bot_workspace(
     State(state): State<AppState>,
     principal: Principal,
+    Path(BotPath { bot_id }): Path<BotPath>,
 ) -> ApiResult<Json<Option<BotWorkspace>>> {
-    let mut tx = principal.transaction(&state).await?;
-    let Some(row) = sqlx::query("SELECT workspace_id,integration_id,integration_version,created_by_session,created_at FROM bot_workspaces WHERE project_id=$1")
-        .bind(principal.project_id).fetch_optional(&mut *tx).await?
+    let mut tx = principal.read(&state).await?;
+    bot_exists(&mut tx, bot_id).await?;
+    let Some(row) = sqlx::query("SELECT workspace_id,integration_id,integration_version,created_by_session,created_at FROM bot_workspaces WHERE bot_id=$1")
+        .bind(db::id(bot_id))
+        .fetch_optional(&mut *tx)
+        .await?
     else {
         return Ok(Json(None));
     };
-    let workspace_id: Uuid = row.try_get("workspace_id")?;
-    let checkouts = sqlx::query("SELECT w.repo,w.dir,w.default_branch,w.created_by_session,w.lease_session_id,s.title AS lease_session_title,ARRAY(SELECT b.branch FROM checkout_branches b WHERE b.workspace_id=w.workspace_id AND b.dir=w.dir ORDER BY b.created_at,b.branch) AS branches FROM workspace_checkouts w LEFT JOIN sessions s ON s.id=w.lease_session_id WHERE w.workspace_id=$1 ORDER BY w.created_at,w.dir")
-        .bind(workspace_id).fetch_all(&mut *tx).await?
-        .iter()
-        .map(|row| Ok(BotWorkspaceCheckout {
-            repo: row.try_get("repo")?,
-            dir: row.try_get("dir")?,
-            default_branch: row.try_get("default_branch")?,
-            created_by_session: row.try_get("created_by_session")?,
-            lease_session_id: row.try_get("lease_session_id")?,
-            lease_session_title: row.try_get("lease_session_title")?,
-            branches: row.try_get("branches")?,
-        }))
-        .collect::<Result<Vec<_>, sqlx::Error>>()?;
+    let workspace_id = row.uuid("workspace_id")?;
+    let checkouts = sqlx::query(
+        "SELECT w.repo,w.dir,w.default_branch,w.created_by_session,w.lease_session_id,s.title AS lease_session_title,
+          (SELECT json_group_array(branch) FROM (SELECT b.branch FROM checkout_branches b WHERE b.workspace_id=w.workspace_id AND b.dir=w.dir ORDER BY b.created_at,b.branch)) AS branches
+          FROM workspace_checkouts w LEFT JOIN sessions s ON s.id=w.lease_session_id WHERE w.workspace_id=$1 ORDER BY w.created_at,w.dir",
+    )
+    .bind(db::id(workspace_id))
+    .fetch_all(&mut *tx)
+    .await?
+    .iter()
+    .map(workspace_checkout)
+    .collect::<ApiResult<Vec<_>>>()?;
     let sessions = sqlx::query("SELECT id,title FROM sessions WHERE workspace_id=$1 ORDER BY updated_at DESC,id LIMIT 100")
-        .bind(workspace_id).fetch_all(&mut *tx).await?
+        .bind(db::id(workspace_id))
+        .fetch_all(&mut *tx)
+        .await?
         .iter()
-        .map(|row| Ok(AttachedSession { id: row.try_get("id")?, title: row.try_get("title")? }))
+        .map(|row| Ok(AttachedSession { id: row.uuid("id")?, title: row.try_get("title")? }))
         .collect::<Result<Vec<_>, sqlx::Error>>()?;
     tx.commit().await?;
     // Live status is observed only through the connection that owns the workspace.
-    let owner = (row.try_get::<Uuid, _>("integration_id")?, row.try_get::<i64, _>("integration_version")?);
-    let (current_connection, status, status_error) =
-        match crate::integrations::project_buildr(&state, principal.project_id).await {
-            Ok(Some((connection, client))) if connection == owner => {
-                match client.workspace_status(workspace_id).await {
-                    Ok(workspace) => (true, workspace["status"].as_str().map(str::to_owned), None),
-                    Err(error) => (true, None, Some(store::redact_text(&error.to_string(), &state.config))),
-                }
-            }
-            Ok(_) => (false, None, Some("created by a Buildr connection that is no longer this bot's; the next workspace_create provisions a new one".into())),
-            Err(error) => (false, None, Some(error.2)),
-        };
+    let owner = (row.uuid("integration_id")?, row.try_get::<i64, _>("integration_version")?);
+    let (current_connection, status, status_error) = match crate::integrations::instance_buildr(&state).await {
+        Ok(Some((connection, client))) if connection == owner => match client.workspace_status(workspace_id).await {
+            Ok(workspace) => (true, workspace["status"].as_str().map(str::to_owned), None),
+            Err(error) => (true, None, Some(store::redact_text(&error.to_string(), &state.config))),
+        },
+        Ok(_) => (
+            false,
+            None,
+            Some("created by a Buildr connection that is no longer the instance's; the next workspace_create provisions a new one".into()),
+        ),
+        Err(error) => (false, None, Some(error.2)),
+    };
     Ok(Json(Some(BotWorkspace {
         workspace_id,
-        created_at: row.try_get("created_at")?,
-        created_by_session: row.try_get("created_by_session")?,
+        created_at: row.time("created_at")?,
+        created_by_session: row.uuid("created_by_session")?,
         current_connection,
         status,
         status_error,
@@ -972,100 +1180,54 @@ pub async fn bot_workspace(
         sessions,
     })))
 }
-#[utoipa::path(get,path="/health/live",responses((status=200,description="Process is live")))]
-pub async fn live() -> Json<Value> {
-    Json(json!({"status":"ok"}))
-}
-#[utoipa::path(get,path="/health/ready",responses((status=200,description="Configured with database schema available; external credentials not probed"),(status=503,description="Missing/unavailable dependency")))]
-pub async fn ready(State(state): State<AppState>) -> (StatusCode, Json<Value>) {
-    let mut missing = state.config.missing();
-    missing.extend(state.config_errors.iter().cloned());
-    if let Some(pool) = &state.db {
-        if !sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT 1 FROM scheduler_lease WHERE singleton)",
-        )
-        .fetch_one(pool)
-        .await
-        .unwrap_or(false)
-        {
-            missing.push("Postgres connectivity or migrations".into());
-        }
-    }
-    if state.shutdown.is_cancelled() {
-        missing.push("server draining".into());
-    }
-    let status = if missing.is_empty() {
-        StatusCode::OK
-    } else {
-        StatusCode::SERVICE_UNAVAILABLE
-    };
-    (
-        status,
-        Json(
-            json!({"ready":missing.is_empty(),"missing":missing,"external_credentials":"configured only; not authenticated or quota-checked"}),
-        ),
-    )
-}
 
-pub async fn normalize_error(response: Response) -> Response {
-    let status = response.status();
-    if (status.is_client_error() || status.is_server_error())
-        && !response
-            .headers()
-            .get("content-type")
-            .is_some_and(|v| v.as_bytes().starts_with(b"application/json"))
-    {
-        let code = match status {
-            StatusCode::METHOD_NOT_ALLOWED => "method_not_allowed",
-            StatusCode::PAYLOAD_TOO_LARGE => "input_too_large",
-            _ => "invalid_request",
-        };
-        return ApiError::new(
-            status,
-            code,
-            status.canonical_reason().unwrap_or("request rejected"),
-        )
-        .into_response();
-    }
-    response
-}
-
-#[utoipa::path(post,path="/api/v2/projects/{project_id}/sessions/{id}/release-workspace",params(("project_id"=Uuid,Path),("id"=Uuid,Path)),responses((status=200,body=Session),(status=409,body=ErrorBody)),security(("bearer"=[])))]
+/// Detach the session from the bot's shared workspace (control authority, no active run,
+/// no unfinished publication or unresolved remote effect). Its working-tree leases are
+/// released only where Buildr verifies the tree clean; dirty trees keep their lease.
+#[utoipa::path(post,path="/api/v3/bots/{bot_id}/sessions/{session_id}/release-workspace",params(("bot_id"=Uuid,Path),("session_id"=Uuid,Path)),responses((status=200,body=Session),(status=403,body=ErrorBody),(status=409,body=ErrorBody)),tag="Agent Chat",security(("cookie"=[]),("bearer"=[])))]
 pub async fn release_workspace(
     State(state): State<AppState>,
     principal: Principal,
-    Path(ProjectResource { id, .. }): Path<ProjectResource>,
+    Path(SessionPath { bot_id, session_id: id }): Path<SessionPath>,
 ) -> ApiResult<Json<Session>> {
     principal.control()?;
-    // Detaching from a bot's shared workspace releases this session's working-tree
-    // leases only where the tree is verified clean. Remote checks happen before the
-    // transaction, and only while no run of this session is active; the commit
-    // rechecks the binding, the lease holder, and that no run started since.
-    let (workspace, leased, checked_at) = {
-        let mut tx = principal.transaction(&state).await?;
-        let binding = sqlx::query("SELECT workspace_id,clock_timestamp() AS checked_at,EXISTS(SELECT 1 FROM runs WHERE session_id=$1 AND status IN ('queued','running','awaiting_input')) AS active FROM sessions WHERE id=$1 AND project_id=$2")
-            .bind(id).bind(principal.project_id).fetch_optional(&mut *tx).await?
-            .ok_or_else(ApiError::not_found)?;
-        if binding.try_get::<bool, _>("active")? {
+    // Remote checks happen before the write transaction, and only while no run of this
+    // session is active; the commit rechecks the binding, the lease holder, and that no
+    // run started since.
+    let checked_at = db::now();
+    let (session, leased) = {
+        let mut tx = principal.read(&state).await?;
+        let session = session_in(&mut tx, bot_id, id).await?;
+        if session_run_active(&mut tx, id).await? {
             return Err(ApiError::conflict(
                 "workspace cannot be released while any run is queued, running, or awaiting input",
             ));
         }
-        let workspace: Option<Uuid> = binding.try_get("workspace_id")?;
         let leased = sqlx::query("SELECT repo,dir,default_branch FROM workspace_checkouts WHERE workspace_id=$1 AND lease_session_id=$2 ORDER BY dir")
-            .bind(workspace).bind(id).fetch_all(&mut *tx).await?
+            .bind(db::opt_id(session.workspace_id))
+            .bind(db::id(id))
+            .fetch_all(&mut *tx)
+            .await?
             .iter()
-            .map(|row| Ok(Checkout { repo: row.try_get("repo")?, dir: row.try_get("dir")?, branch: None,
-                default_branch: row.try_get("default_branch")?, lease_session_id: Some(id), lease: None }))
+            .map(|row| {
+                Ok(Checkout {
+                    repo: row.try_get("repo")?,
+                    dir: row.try_get("dir")?,
+                    branch: None,
+                    default_branch: row.try_get("default_branch")?,
+                    lease_session_id: Some(id),
+                    lease: None,
+                })
+            })
             .collect::<Result<Vec<_>, sqlx::Error>>()?;
-        (workspace, leased, binding.try_get::<chrono::DateTime<chrono::Utc>, _>("checked_at")?)
+        tx.commit().await?;
+        (session, leased)
     };
-    // The unpublished app checkout has no git state to verify; an unfinished
-    // publication of it refuses the whole release below.
+    // The unpublished app checkout has no git state to verify; an unfinished publication
+    // of it refuses the whole release below.
     let mut clean: Vec<String> = leased.iter().filter(|c| c.repo.is_none()).map(|c| c.dir.clone()).collect();
-    if let Some(workspace) = workspace.filter(|_| leased.iter().any(|c| c.repo.is_some())) {
+    if let Some(workspace) = session.workspace_id.filter(|_| leased.iter().any(|c| c.repo.is_some())) {
         // Unverifiable trees keep their lease: uncommitted work is never handed over.
-        let session = owned_session(&state, &principal, id).await?;
         if let Ok(remote) = crate::integrations::state_for_remote_session(&state, &session).await
             && let Some(client) = remote.buildr.as_ref()
         {
@@ -1076,85 +1238,104 @@ pub async fn release_workspace(
             }
         }
     }
-    let mut tx = principal.transaction(&state).await?;
-    let row = sqlx::query("SELECT * FROM sessions WHERE id=$1 AND project_id=$2 FOR UPDATE")
-        .bind(id)
-        .bind(&principal.project_id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(ApiError::not_found)?;
-    let session = store::session(&row)?;
-    if session.workspace_id != workspace {
+    let mut tx = principal.write(&state).await?;
+    let current = session_in(&mut tx, bot_id, id).await?;
+    if current.workspace_id != session.workspace_id {
         return Err(ApiError::conflict("session workspace binding changed; retry the release"));
     }
-    let active:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM runs WHERE session_id=$1 AND (status IN ('queued','running','awaiting_input') OR created_at>=$2))").bind(id).bind(checked_at).fetch_one(&mut *tx).await?;
+    let active: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM runs WHERE session_id=$1 AND (status IN ('queued','running','awaiting_input') OR created_at>=$2))")
+        .bind(db::id(id))
+        .bind(db::ts(checked_at))
+        .fetch_one(&mut *tx)
+        .await?;
     if active {
         return Err(ApiError::conflict(
             "workspace cannot be released while any run is queued, running, or awaiting input",
         ));
     }
-    let publishing: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM session_publications WHERE session_id=$1 AND state->>'stage'<>'succeeded')")
-        .bind(id).fetch_one(&mut *tx).await?;
+    let publishing: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM session_publications WHERE session_id=$1 AND json_extract(state,'$.stage')<>'succeeded')")
+        .bind(db::id(id))
+        .fetch_one(&mut *tx)
+        .await?;
     if publishing {
-        return Err(ApiError::conflict("workspace is retained by a durable publication; resume/reconcile that publication before release"));
-    }
-    if store::has_unresolved(&mut *tx, id, None, None)
-        .await
-        .map_err(|_| ApiError::unavailable("could not inspect unresolved remote processes"))?
-    {
         return Err(ApiError::conflict(
-            "workspace has unresolved remote effects; reconcile known jobs before release",
+            "workspace is retained by a durable publication; resume/reconcile that publication before release",
         ));
+    }
+    if store::has_unresolved(&mut tx, id, None, None)
+        .await
+        .map_err(failed("could not inspect unresolved remote processes"))?
+    {
+        return Err(ApiError::conflict("workspace has unresolved remote effects; reconcile known jobs before release"));
     }
     // The bot's workspace and its checkouts stay for the bot's other sessions; this
     // session keeps its branches there and the leases of trees it left dirty.
-    let released: Vec<String> = sqlx::query_scalar("UPDATE workspace_checkouts SET lease_session_id=NULL WHERE workspace_id=$1 AND lease_session_id=$2 AND dir=ANY($3) RETURNING dir")
-        .bind(session.workspace_id).bind(id).bind(&clean).fetch_all(&mut *tx).await?;
+    let released: Vec<String> = sqlx::query_scalar("UPDATE workspace_checkouts SET lease_session_id=NULL WHERE workspace_id=$1 AND lease_session_id=$2 AND dir IN (SELECT value FROM json_each($3)) RETURNING dir")
+        .bind(db::opt_id(current.workspace_id))
+        .bind(db::id(id))
+        .bind(serde_json::to_string(&clean)?)
+        .fetch_all(&mut *tx)
+        .await?;
     let kept: Vec<String> = sqlx::query_scalar("SELECT dir FROM workspace_checkouts WHERE workspace_id=$1 AND lease_session_id=$2 ORDER BY dir")
-        .bind(session.workspace_id).bind(id).fetch_all(&mut *tx).await?;
-    let audit = json!({"workspace_id":session.workspace_id,"leases_released":released,"leases_kept":kept});
-    sqlx::query("INSERT INTO audit_log(project_id,user_id,action,resource_id,data) VALUES($1,$2,'workspace_released',$3,$4)").bind(principal.project_id).bind(principal.user_id).bind(id).bind(audit).execute(&mut *tx).await?;
-    let row = sqlx::query("UPDATE sessions SET workspace_id=NULL WHERE id=$1 RETURNING *")
-        .bind(id)
+        .bind(db::opt_id(current.workspace_id))
+        .bind(db::id(id))
+        .fetch_all(&mut *tx)
+        .await?;
+    let data = json!({"workspace_id":current.workspace_id,"leases_released":released,"leases_kept":kept});
+    audit(&mut tx, &principal, "workspace_released", id, &data).await?;
+    let row = sqlx::query("UPDATE sessions SET workspace_id=NULL,updated_at=$2 WHERE id=$1 RETURNING *")
+        .bind(db::id(id))
+        .bind(db::ts(db::now()))
         .fetch_one(&mut *tx)
         .await?;
-    store::session_update(&mut tx, &store::session(&row)?, "session.updated")
+    let released = store::session(&row)?;
+    store::session_update(&mut tx, &released, "session.updated")
         .await
-        .map_err(|_| ApiError::unavailable("could not publish workspace release"))?;
+        .map_err(failed("could not publish workspace release"))?;
     tx.commit().await?;
-    Ok(Json(store::session(&row)?))
+    Ok(Json(released))
 }
 
-#[utoipa::path(post,path="/api/v2/projects/{project_id}/runs/{id}/reconcile",params(("project_id"=Uuid,Path),("id"=Uuid,Path)),responses((status=200,body=Run),(status=409,body=ErrorBody),(status=503,body=ErrorBody)),security(("bearer"=[])))]
+/// Settle a paused or ended run's unresolved remote effects from independent evidence
+/// (control authority): known Buildr jobs are observed, unconfirmed file writes are read
+/// back. Nothing is replayed and the run is not resumed.
+#[utoipa::path(post,path="/api/v3/bots/{bot_id}/runs/{run_id}/reconcile",params(("bot_id"=Uuid,Path),("run_id"=Uuid,Path)),responses((status=200,body=Run),(status=403,body=ErrorBody),(status=409,body=ErrorBody),(status=502,body=ErrorBody),(status=503,body=ErrorBody)),tag="Agent Chat",security(("cookie"=[]),("bearer"=[])))]
 pub async fn reconcile(
     State(state): State<AppState>,
     principal: Principal,
-    Path(ProjectResource { id, .. }): Path<ProjectResource>,
+    Path(RunPath { bot_id, run_id: id }): Path<RunPath>,
 ) -> ApiResult<Json<Run>> {
     principal.control()?;
-    let run = owned_run(&state, &principal, id).await?;
+    let run = owned_run(&state, &principal, bot_id, id).await?;
     if matches!(run.status, RunStatus::Running | RunStatus::Queued) {
-        return Err(ApiError::conflict(
-            "pause or cancel the run before reconciling remote jobs",
-        ));
+        return Err(ApiError::conflict("pause or cancel the run before reconciling remote jobs"));
     }
-    let session = owned_session(&state, &principal, run.session_id).await?;
+    let session = owned_session(&state, &principal, bot_id, run.session_id).await?;
     let state = crate::integrations::state_for_remote_run(&state, &session, id).await?;
-    let mut read_tx = principal.transaction(&state).await?;
-    let rows=sqlx::query("SELECT call_id,checkpoint,result FROM tool_invocations WHERE run_id=$1 AND (state IN ('started','indeterminate') OR COALESCE(result->>'disposition','') NOT IN ('','remote_finished','remote_not_started','cancelled_before_dispatch','blocked_dependency','remote_unknown_settled')) AND (checkpoint->>'job_id' IS NOT NULL OR checkpoint#>>'{result,remote_job_id}' IS NOT NULL OR result->>'remote_job_id' IS NOT NULL) ORDER BY call_id LIMIT 1024").bind(id).fetch_all(&mut *read_tx).await?;
+    let mut read_tx = principal.read(&state).await?;
+    let rows = sqlx::query(
+        "SELECT call_id,checkpoint,result FROM tool_invocations WHERE run_id=$1
+          AND (state IN ('started','indeterminate') OR COALESCE(json_extract(result,'$.disposition'),'') NOT IN ('','remote_finished','remote_not_started','cancelled_before_dispatch','blocked_dependency','remote_unknown_settled'))
+          AND (json_extract(checkpoint,'$.job_id') IS NOT NULL OR json_extract(checkpoint,'$.result.remote_job_id') IS NOT NULL OR json_extract(result,'$.remote_job_id') IS NOT NULL)
+          ORDER BY call_id LIMIT 1024",
+    )
+    .bind(db::id(id))
+    .fetch_all(&mut *read_tx)
+    .await?;
     // Unresolved write/edit calls of an ended run have no job; they settle by reading
     // their files back (never re-dispatched), in the session's bound workspace only.
     let stale = crate::settle::stale(&mut read_tx, &crate::settle::Scope::Run(id))
         .await
-        .map_err(|_| ApiError::unavailable("could not inspect unresolved file mutations"))?;
+        .map_err(failed("could not inspect unresolved file mutations"))?;
     read_tx.commit().await?;
     let mut observed = Vec::with_capacity(stale.len());
     // A hibernated workspace needs no read-back (nor wake): its file mutations settle
     // without one. Only job rows below need the workspace verified.
     for item in stale.into_iter().filter(|item| Some(item.workspace_id) == session.workspace_id) {
-        let client = state.buildr.as_ref().ok_or_else(|| {
-            ApiError::unavailable("Buildr is required to read unresolved file mutations back")
-        })?;
+        let client = state
+            .buildr
+            .as_ref()
+            .ok_or_else(|| ApiError::unavailable("Buildr is required to read unresolved file mutations back"))?;
         let file = match crate::settle::observe(&starkbot_buildr::ToolExecutor::new(client.clone()), &item).await {
             Ok(file) => file,
             // Its checkout can no longer be told: it stays unresolved (remaining_uncertainty).
@@ -1170,57 +1351,36 @@ pub async fn reconcile(
         observed.push((item, file));
     }
     let mut evidence = Vec::with_capacity(rows.len());
-    // All remote checks happen before a transaction is opened. The final commit rechecks binding/state.
+    // All remote checks happen before the write transaction; its commit rechecks binding/state.
     if !rows.is_empty() {
-        let client = state.buildr.as_ref().ok_or_else(|| {
-            ApiError::unavailable("Buildr is required for independent job reconciliation")
+        let client = state
+            .buildr
+            .as_ref()
+            .ok_or_else(|| ApiError::unavailable("Buildr is required for independent job reconciliation"))?;
+        let workspace = session
+            .workspace_id
+            .ok_or_else(|| ApiError::conflict("known remote jobs have no current session workspace binding"))?;
+        client.verify_workspace(workspace).await.map_err(|e| {
+            ApiError::new(StatusCode::BAD_GATEWAY, "workspace_verification_failed", store::redact_text(&e.to_string(), &state.config))
         })?;
-        let workspace = session.workspace_id.ok_or_else(|| {
-            ApiError::conflict("known remote jobs have no current session workspace binding")
-        })?;
-        client
-            .verify_workspace(workspace)
-            .await
-            .map_err(|e| {
-                ApiError::new(
-                    StatusCode::BAD_GATEWAY,
-                    "workspace_verification_failed",
-                    store::redact_text(&e.to_string(), &state.config),
-                )
-            })?;
         for row in rows {
             let call_id: String = row.try_get("call_id")?;
-            let checkpoint: Option<Value> = row.try_get("checkpoint")?;
+            let checkpoint: Value = row.try_get::<Option<Value>, _>("checkpoint")?.unwrap_or(Value::Null);
             let saved: Option<Value> = row.try_get("result")?;
-            let checkpoint = checkpoint.unwrap_or(Value::Null);
             if checkpoint["workspace_id"] != json!(workspace) {
-                return Err(ApiError::conflict(
-                    "stored job workspace does not match the session binding",
-                ));
+                return Err(ApiError::conflict("stored job workspace does not match the session binding"));
             }
             let job = checkpoint["job_id"]
                 .as_str()
                 .or_else(|| checkpoint["result"]["remote_job_id"].as_str())
                 .or_else(|| saved.as_ref().and_then(|v| v["remote_job_id"].as_str()))
-                .ok_or_else(|| {
-                    ApiError::conflict("remote operation has no independently recoverable job ID")
-                })?;
-            let job: Uuid = job
-                .parse()
-                .map_err(|_| ApiError::conflict("stored remote job ID is not valid"))?;
+                .ok_or_else(|| ApiError::conflict("remote operation has no independently recoverable job ID"))?;
+            let job: Uuid = job.parse().map_err(|_| ApiError::conflict("stored remote job ID is not valid"))?;
             let remote = client
-                .request(
-                    "GET",
-                    &format!("/api/v1/workspaces/{workspace}/runs/{job}"),
-                    None,
-                )
+                .request("GET", &format!("/api/v1/workspaces/{workspace}/runs/{job}"), None)
                 .await
                 .map_err(|e| {
-                    ApiError::new(
-                        StatusCode::BAD_GATEWAY,
-                        "remote_reconciliation_failed",
-                        store::redact_text(&e.to_string(), &state.config),
-                    )
+                    ApiError::new(StatusCode::BAD_GATEWAY, "remote_reconciliation_failed", store::redact_text(&e.to_string(), &state.config))
                 })?;
             if remote["id"] != json!(job) || remote["workspace_id"] != json!(workspace) {
                 return Err(ApiError::new(
@@ -1240,41 +1400,22 @@ pub async fn reconcile(
                 content: store::sanitize(&remote, &state.config),
                 is_error: status != "succeeded" || exit != Some(0),
                 remote_job_id: Some(job.to_string()),
-                disposition: Some(
-                    if not_started {
-                        "remote_not_started"
-                    } else {
-                        "remote_finished"
-                    }
-                    .into(),
-                ),
+                disposition: Some(if not_started { "remote_not_started" } else { "remote_finished" }.into()),
             };
             evidence.push((call_id, workspace, job, result));
         }
     }
-    let mut tx = principal.transaction(&state).await?;
-    let current = sqlx::query("SELECT * FROM runs WHERE id=$1 AND project_id=$2 FOR UPDATE")
-        .bind(id)
-        .bind(&principal.project_id)
+    let mut tx = principal.write(&state).await?;
+    let current = run_in(&mut tx, bot_id, id).await?;
+    if matches!(current.status, RunStatus::Running | RunStatus::Queued) {
+        return Err(ApiError::conflict("run resumed while remote evidence was being collected; retry after it pauses"));
+    }
+    let session_row = sqlx::query("SELECT workspace_id,context FROM sessions WHERE id=$1")
+        .bind(db::id(session.id))
         .fetch_one(&mut *tx)
         .await?;
-    let current = store::run(&current)?;
-    if matches!(current.status, RunStatus::Running | RunStatus::Queued) {
-        return Err(ApiError::conflict(
-            "run resumed while remote evidence was being collected; retry after it pauses",
-        ));
-    }
-    let session_row = sqlx::query(
-        "SELECT workspace_id,context FROM sessions WHERE id=$1 AND project_id=$2 FOR UPDATE",
-    )
-    .bind(session.id)
-    .bind(&principal.project_id)
-    .fetch_one(&mut *tx)
-    .await?;
-    if session_row.try_get::<Option<Uuid>, _>("workspace_id")? != session.workspace_id {
-        return Err(ApiError::conflict(
-            "session workspace binding changed while reconciling",
-        ));
+    if session_row.opt_uuid("workspace_id")? != session.workspace_id {
+        return Err(ApiError::conflict("session workspace binding changed while reconciling"));
     }
     let context: Option<Value> = session_row.try_get("context")?;
     let mut context: Vec<Message> = serde_json::from_value(context.unwrap_or_else(|| json!([])))?;
@@ -1282,7 +1423,13 @@ pub async fn reconcile(
     for (call_id, workspace, job, result) in evidence {
         let value = serde_json::to_value(&result)?;
         let checkpoint = json!({"tool_call_id":call_id,"workspace_id":workspace,"job_id":job,"phase":"completed","result":value,"independently_reconciled":true});
-        sqlx::query("UPDATE tool_invocations SET state='completed',result=$3,checkpoint=$4 WHERE run_id=$1 AND call_id=$2").bind(id).bind(&call_id).bind(&value).bind(&checkpoint).execute(&mut *tx).await?;
+        sqlx::query("UPDATE tool_invocations SET state='completed',result=$3,checkpoint=$4 WHERE run_id=$1 AND call_id=$2")
+            .bind(db::id(id))
+            .bind(&call_id)
+            .bind(&value)
+            .bind(&checkpoint)
+            .execute(&mut *tx)
+            .await?;
         let mut tool = Message::text("tool", serde_json::to_string(&result)?);
         tool.tool_call_id = Some(call_id.clone());
         tool.is_error = result.is_error;
@@ -1295,17 +1442,10 @@ pub async fn reconcile(
             }
         }
         if !replaced && !call_id.contains(":child:") {
-            let encoded = serde_json::to_value(&tool)?;
-            let inserted=sqlx::query("INSERT INTO messages(session_id,run_id,message) VALUES($1,$2,$3) ON CONFLICT DO NOTHING RETURNING id").bind(session.id).bind(id).bind(&encoded).fetch_optional(&mut *tx).await?;
-            if inserted.is_some() {
-                store::append_event(
-                    &mut tx,
-                    id,
-                    "message",
-                    json!({"message":store::sanitize_message(&tool,&state.config)}),
-                )
-                .await
-                .map_err(|_| ApiError::unavailable("could not persist reconciled tool evidence"))?;
+            if insert_message(&mut tx, session.id, id, None, &serde_json::to_value(&tool)?).await?.is_some() {
+                store::append_event(&mut tx, id, "message", json!({"message":store::sanitize_message(&tool,&state.config)}))
+                    .await
+                    .map_err(failed("could not persist reconciled tool evidence"))?;
             }
             context.push(tool);
         }
@@ -1321,44 +1461,27 @@ pub async fn reconcile(
             )
         };
         let mut notice = Message::text("system", observation);
-        notice.provider_data = Some(
-            json!({"remote_reconciliation":{"run_id":id,"tool_call_id":call_id,"job_id":job}}),
-        );
-        let encoded = serde_json::to_value(&notice)?;
-        sqlx::query("INSERT INTO messages(session_id,run_id,message) VALUES($1,$2,$3)")
-            .bind(session.id)
-            .bind(id)
-            .bind(&encoded)
-            .execute(&mut *tx)
-            .await?;
-        store::append_event(
-            &mut tx,
-            id,
-            "message",
-            json!({"message":store::sanitize_message(&notice,&state.config)}),
-        )
-        .await
-        .map_err(|_| ApiError::unavailable("could not persist reconciliation notice"))?;
+        notice.provider_data = Some(json!({"remote_reconciliation":{"run_id":id,"tool_call_id":call_id,"job_id":job}}));
+        insert_message(&mut tx, session.id, id, None, &serde_json::to_value(&notice)?).await?;
+        store::append_event(&mut tx, id, "message", json!({"message":store::sanitize_message(&notice,&state.config)}))
+            .await
+            .map_err(failed("could not persist reconciliation notice"))?;
         context.push(notice);
-        store::append_event(
-            &mut tx,
-            id,
-            "remote_reconciled",
-            json!({"tool_call_id":call_id,"job_id":job,"workspace_id":workspace,"result":value}),
-        )
-        .await
-        .map_err(|_| ApiError::unavailable("could not persist reconciliation event"))?;
+        store::append_event(&mut tx, id, "remote_reconciled", json!({"tool_call_id":call_id,"job_id":job,"workspace_id":workspace,"result":value}))
+            .await
+            .map_err(failed("could not persist reconciliation event"))?;
         sqlx::query("UPDATE runs SET remote_job=$2 WHERE id=$1")
-            .bind(id)
-            .bind(checkpoint)
+            .bind(db::id(id))
+            .bind(&checkpoint)
             .execute(&mut *tx)
             .await?;
         resolved.push(call_id);
     }
     if !resolved.is_empty() {
-        sqlx::query("UPDATE sessions SET context=$2 WHERE id=$1")
-            .bind(session.id)
+        sqlx::query("UPDATE sessions SET context=$2,updated_at=$3 WHERE id=$1")
+            .bind(db::id(session.id))
             .bind(serde_json::to_value(context)?)
+            .bind(db::ts(db::now()))
             .execute(&mut *tx)
             .await?;
     }
@@ -1368,107 +1491,27 @@ pub async fn reconcile(
         let by = json!({"by":"reconcile","user_id":principal.user_id});
         if crate::settle::record(&mut tx, item, file, by)
             .await
-            .map_err(|_| ApiError::unavailable("could not persist settled file mutations"))?
+            .map_err(failed("could not persist settled file mutations"))?
             .is_some()
         {
             settled.push(item.call.id.clone());
         }
     }
-    let remaining = store::has_unresolved(&mut *tx, session.id, None, None)
+    let remaining = store::has_unresolved(&mut tx, session.id, None, None)
         .await
-        .map_err(|_| ApiError::unavailable("could not inspect remaining process uncertainty"))?;
-    let audit = json!({"resolved_call_ids":resolved,"settled_call_ids":settled,"remaining_uncertainty":remaining,"automatically_resumed":false});
-    sqlx::query("INSERT INTO audit_log(project_id,user_id,action,resource_id,data) VALUES($1,$2,'remote_jobs_reconciled',$3,$4)").bind(principal.project_id).bind(principal.user_id).bind(id).bind(&audit).execute(&mut *tx).await?;
-    store::append_event(&mut tx, id, "reconciliation", audit)
+        .map_err(failed("could not inspect remaining process uncertainty"))?;
+    let data = json!({"resolved_call_ids":resolved,"settled_call_ids":settled,"remaining_uncertainty":remaining,"automatically_resumed":false});
+    audit(&mut tx, &principal, "remote_jobs_reconciled", id, &data).await?;
+    store::append_event(&mut tx, id, "reconciliation", data)
         .await
-        .map_err(|_| ApiError::unavailable("could not persist reconciliation summary"))?;
-    let row = sqlx::query("SELECT * FROM runs WHERE id=$1")
-        .bind(id)
-        .fetch_one(&mut *tx)
-        .await?;
+        .map_err(failed("could not persist reconciliation summary"))?;
+    let run = reload_run(&mut tx, id).await?;
     tx.commit().await?;
-    Ok(Json(store::run(&row)?))
+    Ok(Json(run))
 }
 
-#[derive(Deserialize, utoipa::ToSchema)]
-#[serde(deny_unknown_fields)]
-pub struct UpdateSession {
-    pub title: Option<String>,
-    pub archived: Option<bool>,
-    pub provider: Option<String>,
-    pub model: Option<String>,
-    pub policy: Option<Policy>,
-    pub mode: Option<SessionMode>,
-    /// Auto mode on/off. Enabling records the caller as the standing approver.
-    pub auto_approve: Option<bool>,
-}
+// ── todos and plans ──────────────────────────────────────────────────────────
 
-#[utoipa::path(patch,path="/api/v2/projects/{project_id}/sessions/{id}",request_body=UpdateSession,params(("project_id"=Uuid,Path),("id"=Uuid,Path)),responses((status=200,body=Session)),security(("bearer"=[])))]
-pub async fn update_session(
-    State(state): State<AppState>,
-    principal: Principal,
-    Path(ProjectResource { id, .. }): Path<ProjectResource>,
-    Json(input): Json<UpdateSession>,
-) -> ApiResult<Json<Session>> {
-    principal.control()?;
-    validate_inference(input.provider.as_deref(), input.model.as_deref())?;
-    if input
-        .title
-        .as_ref()
-        .is_some_and(|s| s.trim().is_empty() || s.len() > 160)
-    {
-        return Err(ApiError::bad("title must contain 1..160 bytes"));
-    }
-    let mut tx = principal.transaction(&state).await?;
-    let current = sqlx::query("SELECT * FROM sessions WHERE project_id=$1 AND id=$2 FOR UPDATE")
-        .bind(principal.project_id)
-        .bind(id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(ApiError::not_found)?;
-    let current = store::session(&current)?;
-    if input.provider.is_some() {
-        let consumed: bool = sqlx::query_scalar("SELECT COALESCE(context,'[]'::jsonb) <> '[]'::jsonb OR EXISTS(SELECT 1 FROM runs WHERE session_id=$1) FROM sessions WHERE id=$1")
-            .bind(id).fetch_one(&mut *tx).await?;
-        if consumed {
-            return Err(ApiError::conflict(
-                "provider/model cannot change after any run or consumed provider context; create a new session to change them",
-            ));
-        }
-        validate_session_model(input.model.as_deref(), &state.config)?;
-    }
-    if input.policy.is_some() || input.mode.is_some_and(|mode| mode != current.mode) {
-        if session_run_active(&mut tx, id).await? {
-            return Err(ApiError::conflict(
-                "finish or cancel the active run before changing requested permissions or plan mode",
-            ));
-        }
-    }
-    if let Some(on) = input.auto_approve {
-        sqlx::query("UPDATE sessions SET auto_approve=$3,auto_approved_by=$4,auto_approver_membership_id=$5,auto_approver_membership_version=$6,auto_approver_credential_id=$7,auto_approver_credential_kind=$8 WHERE project_id=$1 AND id=$2")
-            .bind(principal.project_id).bind(id).bind(on)
-            .bind(on.then_some(principal.user_id)).bind(on.then_some(principal.membership_id))
-            .bind(on.then_some(principal.membership_version)).bind(on.then_some(principal.credential_id))
-            .bind(on.then_some(principal.credential_kind.as_str()))
-            .execute(&mut *tx).await?;
-    }
-    let row=sqlx::query("UPDATE sessions SET title=COALESCE($3,title),archived=COALESCE($4,archived),provider=COALESCE($5,provider),model=COALESCE($6,model),policy=COALESCE($7,policy),mode=COALESCE($8,mode) WHERE project_id=$1 AND id=$2 RETURNING *")
-        .bind(principal.project_id).bind(id).bind(input.title.map(|title| store::redact_text(&title, &state.config))).bind(input.archived).bind(input.provider).bind(input.model).bind(input.policy.map(serde_json::to_value).transpose()?).bind(input.mode.map(SessionMode::as_str)).fetch_one(&mut *tx).await?;
-    let session = store::session(&row)?;
-    store::session_update(&mut tx, &session, "session.updated")
-        .await
-        .map_err(|_| ApiError::unavailable("could not persist session update"))?;
-    tx.commit().await?;
-    state.wake.notify_one();
-    Ok(Json(session))
-}
-async fn session_run_active(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    session: Uuid,
-) -> ApiResult<bool> {
-    Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM runs WHERE session_id=$1 AND status IN ('queued','running','awaiting_input'))")
-        .bind(session).fetch_one(&mut **tx).await?)
-}
 /// Live todo list held in process memory (cleared on restart).
 #[derive(serde::Serialize, utoipa::ToSchema)]
 pub struct SessionTodo {
@@ -1483,49 +1526,41 @@ pub struct UpdateTodo {
     pub phases: Vec<TodoPhase>,
     pub expected_revision: u64,
 }
-#[utoipa::path(get,path="/api/v2/projects/{project_id}/sessions/{id}/todo",params(("project_id"=Uuid,Path),("id"=Uuid,Path)),responses((status=200,body=SessionTodo)),security(("bearer"=[])))]
+#[utoipa::path(get,path="/api/v3/bots/{bot_id}/sessions/{session_id}/todo",params(("bot_id"=Uuid,Path),("session_id"=Uuid,Path)),responses((status=200,body=SessionTodo),(status=404,body=ErrorBody)),tag="Agent Chat",security(("cookie"=[]),("bearer"=[])))]
 pub async fn todo(
     State(state): State<AppState>,
     principal: Principal,
-    Path(ProjectResource { id, .. }): Path<ProjectResource>,
+    Path(SessionPath { bot_id, session_id: id }): Path<SessionPath>,
 ) -> ApiResult<Json<SessionTodo>> {
-    owned_session(&state, &principal, id).await?;
+    owned_session(&state, &principal, bot_id, id).await?;
     let (revision, phases) = store::todo(&state, id);
     Ok(Json(SessionTodo { phases, revision }))
 }
-#[utoipa::path(put,path="/api/v2/projects/{project_id}/sessions/{id}/todo",request_body=UpdateTodo,params(("project_id"=Uuid,Path),("id"=Uuid,Path)),responses((status=200,body=SessionTodo),(status=409,body=ErrorBody)),security(("bearer"=[])))]
+/// Replace the todo list (control authority, no active run, compare-and-set on
+/// `expected_revision`); the agent sees the edit as a user reminder.
+#[utoipa::path(put,path="/api/v3/bots/{bot_id}/sessions/{session_id}/todo",request_body=UpdateTodo,params(("bot_id"=Uuid,Path),("session_id"=Uuid,Path)),responses((status=200,body=SessionTodo),(status=403,body=ErrorBody),(status=409,body=ErrorBody)),tag="Agent Chat",security(("cookie"=[]),("bearer"=[])))]
 pub async fn update_todo(
     State(state): State<AppState>,
     principal: Principal,
-    Path(ProjectResource { id, .. }): Path<ProjectResource>,
+    Path(SessionPath { bot_id, session_id: id }): Path<SessionPath>,
     Json(input): Json<UpdateTodo>,
 ) -> ApiResult<Json<SessionTodo>> {
     principal.control()?;
     let phases = starkbot_agent::todo::normalize_phases(input.phases).map_err(ApiError::bad)?;
-    let mut tx = principal.transaction(&state).await?;
-    let row = sqlx::query("SELECT * FROM sessions WHERE project_id=$1 AND id=$2 FOR UPDATE")
-        .bind(principal.project_id)
-        .bind(id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(ApiError::not_found)?;
-    let session = store::session(&row)?;
+    let mut tx = principal.write(&state).await?;
+    let session = session_in(&mut tx, bot_id, id).await?;
     // Same rule as policy changes: an edit can never land between a tool call and its result.
     if session_run_active(&mut tx, id).await? {
-        return Err(ApiError::conflict(
-            "finish or cancel the active run before editing the todo list",
-        ));
+        return Err(ApiError::conflict("finish or cancel the active run before editing the todo list"));
     }
     if store::todo(&state, id).0 != input.expected_revision {
-        return Err(ApiError::conflict(
-            "the todo list changed; reload it and apply your edit again",
-        ));
+        return Err(ApiError::conflict("the todo list changed; reload it and apply your edit again"));
     }
     let mut text = String::from("<system-reminder>The user edited the todo list. It is now:\n");
     for phase in &phases {
         text.push_str(&format!("## {}\n", phase.name));
         for task in &phase.tasks {
-            let status = serde_json::to_value(&task.status)?;
+            let status = serde_json::to_value(task.status)?;
             text.push_str(&format!("- [{}] {}", status.as_str().unwrap_or_default(), task.content));
             if let Some(blocker) = &task.blocker {
                 text.push_str(&format!(" (blocked: {blocker})"));
@@ -1542,26 +1577,26 @@ pub async fn update_todo(
     message.provider_data = Some(json!({"todo":phases}));
     let message = serde_json::to_value(&message)?;
     // The transcript row needs a run; before the first run the edit lives only in provider context.
-    let latest_run: Option<Uuid> = sqlx::query_scalar("SELECT id FROM runs WHERE session_id=$1 ORDER BY created_at DESC,id DESC LIMIT 1")
-        .bind(id).fetch_optional(&mut *tx).await?;
+    let latest_run = sqlx::query("SELECT id FROM runs WHERE session_id=$1 ORDER BY created_at DESC,id DESC LIMIT 1")
+        .bind(db::id(id))
+        .fetch_optional(&mut *tx)
+        .await?
+        .map(|row| row.uuid("id"))
+        .transpose()?;
     if let Some(run_id) = latest_run {
-        sqlx::query("INSERT INTO messages(session_id,run_id,user_id,message) VALUES($1,$2,$3,$4)")
-            .bind(id).bind(run_id).bind(principal.user_id).bind(&message).execute(&mut *tx).await?;
+        insert_message(&mut tx, id, run_id, Some(principal.user_id), &message).await?;
     }
-    sqlx::query("UPDATE sessions SET context=COALESCE(context,'[]'::jsonb)||$2::jsonb WHERE id=$1")
-        .bind(id)
-        .bind(json!([message]))
-        .execute(&mut *tx)
-        .await?;
+    append_context(&mut tx, id, &message).await?;
     store::session_update(&mut tx, &session, "session.updated")
         .await
-        .map_err(|_| ApiError::unavailable("could not persist session update"))?;
-    // The locked session row serializes concurrent edits through this compare-and-set.
+        .map_err(failed("could not persist session update"))?;
+    // The single writer serializes concurrent edits through this compare-and-set.
     let revision = store::compare_set_todo(&state, id, input.expected_revision, phases.clone())
         .ok_or_else(|| ApiError::conflict("the todo list changed; reload it and apply your edit again"))?;
     tx.commit().await?;
     Ok(Json(SessionTodo { phases, revision }))
 }
+
 /// A plan proposed in this session, derived from its `propose_plan` approvals.
 #[derive(serde::Serialize, utoipa::ToSchema)]
 pub struct SessionPlan {
@@ -1575,237 +1610,181 @@ pub struct SessionPlan {
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub resolved_by: Option<Uuid>,
 }
-#[utoipa::path(get,path="/api/v2/projects/{project_id}/sessions/{id}/plans",params(("project_id"=Uuid,Path),("id"=Uuid,Path)),responses((status=200,body=[SessionPlan])),security(("bearer"=[])))]
+/// Plan reviews of the session, newest first (at most 100).
+#[utoipa::path(get,path="/api/v3/bots/{bot_id}/sessions/{session_id}/plans",params(("bot_id"=Uuid,Path),("session_id"=Uuid,Path)),responses((status=200,body=[SessionPlan]),(status=404,body=ErrorBody)),tag="Agent Chat",security(("cookie"=[]),("bearer"=[])))]
 pub async fn plans(
     State(state): State<AppState>,
     principal: Principal,
-    Path(ProjectResource { id, .. }): Path<ProjectResource>,
+    Path(SessionPath { bot_id, session_id: id }): Path<SessionPath>,
 ) -> ApiResult<Json<Vec<SessionPlan>>> {
-    owned_session(&state, &principal, id).await?;
-    let mut tx = principal.transaction(&state).await?;
-    let rows = sqlx::query("SELECT a.* FROM approvals a JOIN runs r ON r.id=a.run_id WHERE r.session_id=$1 AND r.project_id=$2 AND a.tool_call->>'name'='propose_plan' ORDER BY a.created_at DESC,a.id DESC LIMIT 100")
-        .bind(id)
-        .bind(principal.project_id)
+    let mut tx = principal.read(&state).await?;
+    session_in(&mut tx, bot_id, id).await?;
+    let rows = sqlx::query("SELECT a.* FROM approvals a JOIN runs r ON r.id=a.run_id WHERE r.session_id=$1 AND json_extract(a.tool_call,'$.name')='propose_plan' ORDER BY a.created_at DESC,a.id DESC LIMIT 100")
+        .bind(db::id(id))
         .fetch_all(&mut *tx)
         .await?;
+    tx.commit().await?;
+    let now = db::now();
     let mut plans = Vec::with_capacity(rows.len());
     for row in rows {
         let call: ToolCall = serde_json::from_value(row.try_get("tool_call")?)?;
         let status: String = row.try_get("status")?;
-        let expires_at: chrono::DateTime<chrono::Utc> = row.try_get("expires_at")?;
+        let expires_at = row.time("expires_at")?;
         plans.push(SessionPlan {
-            approval_id: row.try_get("id")?,
-            run_id: row.try_get("run_id")?,
+            approval_id: row.uuid("id")?,
+            run_id: row.uuid("run_id")?,
             title: store::redact_text(call.arguments["title"].as_str().unwrap_or_default(), &state.config),
             body: store::redact_text(call.arguments["body"].as_str().unwrap_or_default(), &state.config),
             call_id: call.id,
-            status: if status == "pending" && expires_at < chrono::Utc::now() {
-                "expired".into()
-            } else {
-                status
-            },
+            status: if status == "pending" && expires_at < now { "expired".into() } else { status },
             note: row.try_get("note")?,
-            created_at: row.try_get("created_at")?,
-            resolved_by: row.try_get("resolved_by")?,
+            created_at: row.time("created_at")?,
+            resolved_by: row.opt_uuid("resolved_by")?,
         });
     }
     Ok(Json(plans))
 }
-fn pending_input(row: &sqlx::postgres::PgRow) -> Result<PendingInput, sqlx::Error> {
+
+// ── pending inputs ───────────────────────────────────────────────────────────
+
+fn pending_input(row: &SqliteRow) -> Result<PendingInput, sqlx::Error> {
     Ok(PendingInput {
-        id: row.try_get("id")?,
-        session_id: row.try_get("session_id")?,
-        user_id: row.try_get("user_id")?,
+        id: row.uuid("id")?,
+        session_id: row.uuid("session_id")?,
+        user_id: row.uuid("user_id")?,
         message: row.try_get("message")?,
-        created_at: row.try_get("created_at")?,
+        created_at: row.time("created_at")?,
     })
 }
-#[utoipa::path(get,path="/api/v2/projects/{project_id}/sessions/{id}/inputs",params(("project_id"=Uuid,Path),("id"=Uuid,Path)),responses((status=200,body=[PendingInput])),security(("bearer"=[])))]
+/// Inputs queued behind the active run, oldest first (at most 32).
+#[utoipa::path(get,path="/api/v3/bots/{bot_id}/sessions/{session_id}/inputs",params(("bot_id"=Uuid,Path),("session_id"=Uuid,Path)),responses((status=200,body=[PendingInput]),(status=404,body=ErrorBody)),tag="Agent Chat",security(("cookie"=[]),("bearer"=[])))]
 pub async fn inputs(
     State(state): State<AppState>,
     principal: Principal,
-    Path(ProjectResource { id, .. }): Path<ProjectResource>,
+    Path(SessionPath { bot_id, session_id: id }): Path<SessionPath>,
 ) -> ApiResult<Json<Vec<PendingInput>>> {
-    owned_session(&state, &principal, id).await?;
-    let mut tx = principal.transaction(&state).await?;
-    let rows=sqlx::query("SELECT * FROM pending_inputs WHERE project_id=$1 AND session_id=$2 AND status='pending' ORDER BY created_at,id LIMIT 32")
-        .bind(principal.project_id).bind(id).fetch_all(&mut *tx).await?;
-    Ok(Json(
-        rows.iter().map(pending_input).collect::<Result<_, _>>()?,
-    ))
+    let mut tx = principal.read(&state).await?;
+    session_in(&mut tx, bot_id, id).await?;
+    let rows = sqlx::query("SELECT * FROM pending_inputs WHERE session_id=$1 AND status='pending' ORDER BY created_at,id LIMIT 32")
+        .bind(db::id(id))
+        .fetch_all(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(Json(rows.iter().map(pending_input).collect::<Result<_, _>>()?))
 }
-#[utoipa::path(post,path="/api/v2/projects/{project_id}/sessions/{id}/inputs",request_body=Input,params(("project_id"=Uuid,Path),("id"=Uuid,Path)),responses((status=202,body=PendingInput)),security(("bearer"=[])))]
+/// Queue an input that starts the next run once the session is idle (control authority).
+#[utoipa::path(post,path="/api/v3/bots/{bot_id}/sessions/{session_id}/inputs",request_body=Input,params(("bot_id"=Uuid,Path),("session_id"=Uuid,Path)),responses((status=202,body=PendingInput),(status=403,body=ErrorBody),(status=409,body=ErrorBody)),tag="Agent Chat",security(("cookie"=[]),("bearer"=[])))]
 pub async fn queue_input(
     State(state): State<AppState>,
     principal: Principal,
-    Path(ProjectResource { id, .. }): Path<ProjectResource>,
+    Path(SessionPath { bot_id, session_id: id }): Path<SessionPath>,
     Json(input): Json<Input>,
 ) -> ApiResult<(StatusCode, Json<PendingInput>)> {
     principal.control()?;
     validate_input(&input)?;
-    let session = owned_session(&state, &principal, id).await?;
+    let session = owned_session(&state, &principal, bot_id, id).await?;
     if session.archived {
-        return Err(ApiError::conflict(
-            "unarchive the session before queuing input",
-        ));
+        return Err(ApiError::conflict("unarchive the session before queuing input"));
     }
     let scoped = crate::integrations::state_for_session(&state, &session).await?;
-    let mut tx = principal.transaction(&state).await?;
-    store::command_lock(
-        &mut tx,
-        principal.project_id,
-        principal.user_id,
-        input.command_id,
-    )
-    .await
-    .map_err(|_| ApiError::unavailable("could not serialize input command"))?;
-    let archived: bool = sqlx::query_scalar(
-        "SELECT archived FROM sessions WHERE project_id=$1 AND id=$2 FOR UPDATE",
-    )
-    .bind(principal.project_id)
-    .bind(id)
-    .fetch_one(&mut *tx)
-    .await?;
+    let mut tx = principal.write(&state).await?;
+    let current = session_in(&mut tx, bot_id, id).await?;
     let (text, invoke_skill) = crate::skills::parse_invocation(&input.message);
+    let text = store::redact_text(&text, &scoped.config);
     if let Some(command) = input.command_id {
-        if let Some(previous) = sqlx::query(
-            "SELECT * FROM pending_inputs WHERE project_id=$1 AND user_id=$2 AND command_id=$3",
-        )
-        .bind(principal.project_id)
-        .bind(principal.user_id)
-        .bind(command)
-        .fetch_optional(&mut *tx)
-        .await?
+        if let Some(previous) = sqlx::query("SELECT * FROM pending_inputs WHERE user_id=$1 AND command_id=$2")
+            .bind(db::id(principal.user_id))
+            .bind(db::id(command))
+            .fetch_optional(&mut *tx)
+            .await?
         {
-            if previous.try_get::<Uuid, _>("session_id")? != id
-                || previous.try_get::<String, _>("message")?
-                    != store::redact_text(&text, &scoped.config)
+            if previous.uuid("session_id")? != id
+                || previous.try_get::<String, _>("message")? != text
                 || previous.try_get::<Option<String>, _>("invoke_skill")? != invoke_skill
             {
-                return Err(ApiError::conflict(
-                    "command_id was already used for different input",
-                ));
+                return Err(ApiError::conflict("command_id was already used for different input"));
             }
             return Ok((StatusCode::ACCEPTED, Json(pending_input(&previous)?)));
         }
-        let sent: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM runs WHERE project_id=$1 AND user_id=$2 AND command_id=$3)",
-        )
-        .bind(principal.project_id)
-        .bind(principal.user_id)
-        .bind(command)
-        .fetch_one(&mut *tx)
-        .await?;
+        let sent: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM runs WHERE user_id=$1 AND command_id=$2)")
+            .bind(db::id(principal.user_id))
+            .bind(db::id(command))
+            .fetch_one(&mut *tx)
+            .await?;
         if sent {
-            return Err(ApiError::conflict(
-                "command_id already belongs to a submitted turn",
-            ));
+            return Err(ApiError::conflict("command_id already belongs to a submitted turn"));
         }
     }
-    if archived {
-        return Err(ApiError::conflict(
-            "unarchive the session before queuing input",
-        ));
+    if current.archived {
+        return Err(ApiError::conflict("unarchive the session before queuing input"));
     }
     if let Some(name) = &invoke_skill {
-        crate::skills::validate_invocation(&mut tx, principal.project_id, id, name).await?;
+        crate::skills::validate_invocation(&mut tx, bot_id, id, name).await?;
     }
-    crate::integrations::execution_allowed(&mut tx, principal.project_id).await?;
-    let count:i64=sqlx::query_scalar("SELECT count(*) FROM pending_inputs WHERE project_id=$1 AND session_id=$2 AND status='pending'").bind(principal.project_id).bind(id).fetch_one(&mut *tx).await?;
+    execution_allowed(&mut tx).await?;
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM pending_inputs WHERE session_id=$1 AND status='pending'")
+        .bind(db::id(id))
+        .fetch_one(&mut *tx)
+        .await?;
     if count >= 32 {
         return Err(ApiError::conflict("pending input queue is full"));
     }
-    let row=sqlx::query("INSERT INTO pending_inputs(id,project_id,session_id,user_id,membership_id,membership_version,credential_id,credential_kind,command_id,message,invoke_skill) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING *")
-        .bind(Uuid::new_v4()).bind(principal.project_id).bind(id).bind(principal.user_id).bind(principal.membership_id).bind(principal.membership_version)
-        .bind(principal.credential_id).bind(&principal.credential_kind).bind(input.command_id).bind(store::redact_text(&text,&scoped.config)).bind(&invoke_skill).fetch_one(&mut *tx).await?;
+    let row = sqlx::query("INSERT INTO pending_inputs(id,session_id,user_id,user_version,credential_id,credential_kind,command_id,message,invoke_skill,created_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *")
+        .bind(db::id(Uuid::new_v4()))
+        .bind(db::id(id))
+        .bind(db::id(principal.user_id))
+        .bind(principal.user_version)
+        .bind(db::id(principal.credential_id))
+        .bind(&principal.credential_kind)
+        .bind(db::opt_id(input.command_id))
+        .bind(&text)
+        .bind(&invoke_skill)
+        .bind(db::ts(db::now()))
+        .fetch_one(&mut *tx)
+        .await?;
     let pending = pending_input(&row)?;
-    crate::realtime::emit(
-        &mut tx,
-        principal.project_id,
-        "project",
-        principal.project_id,
-        "session.input_queued",
-        json!({"session_id":id,"input_id":pending.id,"user_id":principal.user_id}),
-    )
-    .await
-    .map_err(|_| ApiError::unavailable("could not persist queued input"))?;
-    crate::realtime::emit(
-        &mut tx,
-        principal.project_id,
-        "session",
-        id,
-        "session.input_queued",
-        serde_json::to_value(&pending)?,
-    )
-    .await
-    .map_err(|_| ApiError::unavailable("could not persist queued input"))?;
+    crate::outbox::emit(&mut tx, "bot", bot_id, "session.input_queued", json!({"session_id":id,"input_id":pending.id,"user_id":principal.user_id}))
+        .await
+        .map_err(failed("could not persist queued input"))?;
+    crate::outbox::emit(&mut tx, "session", id, "session.input_queued", serde_json::to_value(&pending)?)
+        .await
+        .map_err(failed("could not persist queued input"))?;
     tx.commit().await?;
     state.wake.notify_one();
     Ok((StatusCode::ACCEPTED, Json(pending)))
 }
-#[derive(Deserialize)]
-pub struct InputResource {
-    pub id: Uuid,
-    pub input_id: Uuid,
-}
-#[utoipa::path(delete,path="/api/v2/projects/{project_id}/sessions/{id}/inputs/{input_id}",params(("project_id"=Uuid,Path),("id"=Uuid,Path),("input_id"=Uuid,Path)),responses((status=204)),security(("bearer"=[])))]
+/// Withdraw a queued input (control authority).
+#[utoipa::path(delete,path="/api/v3/bots/{bot_id}/sessions/{session_id}/inputs/{input_id}",params(("bot_id"=Uuid,Path),("session_id"=Uuid,Path),("input_id"=Uuid,Path)),responses((status=204),(status=403,body=ErrorBody),(status=404,body=ErrorBody)),tag="Agent Chat",security(("cookie"=[]),("bearer"=[])))]
 pub async fn delete_input(
     State(state): State<AppState>,
     principal: Principal,
-    Path(InputResource { id, input_id, .. }): Path<InputResource>,
+    Path(InputPath { bot_id, session_id: id, input_id }): Path<InputPath>,
 ) -> ApiResult<StatusCode> {
     principal.control()?;
-    let mut tx = principal.transaction(&state).await?;
-    let removed=sqlx::query("UPDATE pending_inputs SET status='withdrawn' WHERE project_id=$1 AND session_id=$2 AND id=$3 AND status='pending' RETURNING user_id")
-        .bind(principal.project_id).bind(id).bind(input_id).fetch_optional(&mut *tx).await?.ok_or_else(ApiError::not_found)?;
-    crate::realtime::emit(&mut tx,principal.project_id,"project",principal.project_id,"session.input_deleted",json!({"session_id":id,"input_id":input_id,"user_id":principal.user_id,"contributor_id":removed.try_get::<Uuid,_>("user_id")?})).await.map_err(|_|ApiError::unavailable("could not persist input removal"))?;
-    crate::realtime::emit(
-        &mut tx,
-        principal.project_id,
-        "session",
-        id,
-        "session.input_deleted",
-        json!({"input_id":input_id,"user_id":principal.user_id}),
-    )
-    .await
-    .map_err(|_| ApiError::unavailable("could not persist input removal"))?;
+    let mut tx = principal.write(&state).await?;
+    session_in(&mut tx, bot_id, id).await?;
+    let removed = sqlx::query("UPDATE pending_inputs SET status='withdrawn' WHERE session_id=$1 AND id=$2 AND status='pending' RETURNING user_id")
+        .bind(db::id(id))
+        .bind(db::id(input_id))
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(ApiError::not_found)?;
+    crate::outbox::emit(&mut tx, "bot", bot_id, "session.input_deleted", json!({"session_id":id,"input_id":input_id,"user_id":principal.user_id,"contributor_id":removed.uuid("user_id")?}))
+        .await
+        .map_err(failed("could not persist input removal"))?;
+    crate::outbox::emit(&mut tx, "session", id, "session.input_deleted", json!({"input_id":input_id,"user_id":principal.user_id}))
+        .await
+        .map_err(failed("could not persist input removal"))?;
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
-pub fn router() -> axum::Router<AppState> {
-    use axum::routing::{delete, get, post};
-    axum::Router::new()
-        .route("/sessions/read-state", get(read_state))
-        .route(
-            "/sessions/{id}/read",
-            get(read_session).post(mark_session_read),
-        )
-        .route("/sessions", get(sessions).post(create_session))
-        .route("/sessions/{id}", get(session).patch(update_session))
-        .route("/sessions/{id}/runs", get(session_runs))
-        .route("/sessions/{id}/messages", get(messages).post(send))
-        .route("/sessions/{id}/inputs", get(inputs).post(queue_input))
-        .route("/sessions/{id}/inputs/{input_id}", delete(delete_input))
-        .route("/sessions/{id}/diff", get(diff))
-        .route("/sessions/{id}/checkouts", get(checkouts))
-        .route("/bot-workspace", get(bot_workspace))
-        .route("/sessions/{id}/todo", get(todo).put(update_todo))
-        .route("/sessions/{id}/plans", get(plans))
-        .route("/sessions/{id}/release-workspace", post(release_workspace))
-        .route("/runs/{id}", get(run))
-        .route("/runs/{id}/trace", get(trace))
-        .route("/runs/{id}/events", get(events))
-        .route("/runs/{id}/steer", post(steer))
-        .route("/runs/{id}/cancel", post(cancel))
-        .route("/runs/{id}/reconcile", post(reconcile))
-        .route("/runs/{id}/approvals", get(approvals))
-        .route("/approvals/{id}/resolve", post(resolve))
-        .merge(crate::skills::project_router())
-}
+
+// ── read positions ───────────────────────────────────────────────────────────
 
 #[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct MarkSessionRead {
+    /// Session stream position (decimal string) read up to.
     pub position: String,
 }
 fn read_view(session_id: Uuid, position: i64, head: i64) -> SessionReadState {
@@ -1816,89 +1795,82 @@ fn read_view(session_id: Uuid, position: i64, head: i64) -> SessionReadState {
         unread: head.saturating_sub(position).to_string(),
     }
 }
-#[utoipa::path(get,path="/api/v2/projects/{project_id}/sessions/read-state",params(("project_id"=Uuid,Path),Page),responses((status=200,body=[SessionReadState])),security(("bearer"=[])))]
+const READ_STATE: &str = "SELECT s.id,COALESCE(r.position,0) AS read_position,COALESCE(h.position,0) AS head FROM sessions s
+  LEFT JOIN session_reads r ON r.session_id=s.id AND r.user_id=$2
+  LEFT JOIN realtime_heads h ON h.stream='session' AND h.resource_id=s.id";
+/// The caller's read position against each session's stream head, newest session first.
+#[utoipa::path(get,path="/api/v3/bots/{bot_id}/sessions/read-state",params(("bot_id"=Uuid,Path),Page),responses((status=200,body=[SessionReadState]),(status=404,body=ErrorBody)),tag="Agent Chat",security(("cookie"=[]),("bearer"=[])))]
 pub async fn read_state(
     State(state): State<AppState>,
     principal: Principal,
+    Path(BotPath { bot_id }): Path<BotPath>,
     Query(page): Query<Page>,
 ) -> ApiResult<Json<Vec<SessionReadState>>> {
-    let mut tx = principal.transaction(&state).await?;
-    let rows=sqlx::query("SELECT s.id,COALESCE(r.position,0) AS read_position,COALESCE(h.position,0) AS head FROM sessions s LEFT JOIN session_reads r ON r.project_id=s.project_id AND r.session_id=s.id AND r.user_id=$2 LEFT JOIN realtime_heads h ON h.project_id=s.project_id AND h.stream='session' AND h.resource_id=s.id WHERE s.project_id=$1 AND ($3::uuid IS NULL OR (s.created_at,s.id)<(SELECT created_at,id FROM sessions WHERE project_id=$1 AND id=$3)) ORDER BY s.created_at DESC,s.id DESC LIMIT $4")
-        .bind(principal.project_id).bind(principal.user_id).bind(page.uuid()?).bind(page.limit(100)).fetch_all(&mut *tx).await?;
+    let mut tx = principal.read(&state).await?;
+    bot_exists(&mut tx, bot_id).await?;
+    let rows = sqlx::query(&format!("{READ_STATE} WHERE s.bot_id=$1 AND ($3 IS NULL OR (s.created_at,s.id)<(SELECT created_at,id FROM sessions WHERE bot_id=$1 AND id=$3)) ORDER BY s.created_at DESC,s.id DESC LIMIT $4"))
+        .bind(db::id(bot_id))
+        .bind(db::id(principal.user_id))
+        .bind(db::opt_id(page.uuid()?))
+        .bind(page.limit(100))
+        .fetch_all(&mut *tx)
+        .await?;
+    tx.commit().await?;
     Ok(Json(
         rows.iter()
-            .map(|row| {
-                Ok(read_view(
-                    row.try_get("id")?,
-                    row.try_get("read_position")?,
-                    row.try_get("head")?,
-                ))
-            })
+            .map(|row| Ok(read_view(row.uuid("id")?, row.try_get("read_position")?, row.try_get("head")?)))
             .collect::<Result<_, sqlx::Error>>()?,
     ))
 }
-#[utoipa::path(get,path="/api/v2/projects/{project_id}/sessions/{id}/read",params(("project_id"=Uuid,Path),("id"=Uuid,Path)),responses((status=200,body=SessionReadState)),security(("bearer"=[])))]
+#[utoipa::path(get,path="/api/v3/bots/{bot_id}/sessions/{session_id}/read",params(("bot_id"=Uuid,Path),("session_id"=Uuid,Path)),responses((status=200,body=SessionReadState),(status=404,body=ErrorBody)),tag="Agent Chat",security(("cookie"=[]),("bearer"=[])))]
 pub async fn read_session(
     State(state): State<AppState>,
     principal: Principal,
-    Path(ProjectResource { id, .. }): Path<ProjectResource>,
+    Path(SessionPath { bot_id, session_id: id }): Path<SessionPath>,
 ) -> ApiResult<Json<SessionReadState>> {
-    let mut tx = principal.transaction(&state).await?;
-    let row=sqlx::query("SELECT s.id,COALESCE(r.position,0) AS read_position,COALESCE(h.position,0) AS head FROM sessions s LEFT JOIN session_reads r ON r.project_id=s.project_id AND r.session_id=s.id AND r.user_id=$3 LEFT JOIN realtime_heads h ON h.project_id=s.project_id AND h.stream='session' AND h.resource_id=s.id WHERE s.project_id=$1 AND s.id=$2")
-        .bind(principal.project_id).bind(id).bind(principal.user_id).fetch_optional(&mut *tx).await?.ok_or_else(ApiError::not_found)?;
-    Ok(Json(read_view(
-        id,
-        row.try_get("read_position")?,
-        row.try_get("head")?,
-    )))
-}
-#[utoipa::path(post,path="/api/v2/projects/{project_id}/sessions/{id}/read",params(("project_id"=Uuid,Path),("id"=Uuid,Path)),request_body=MarkSessionRead,responses((status=200,body=SessionReadState)),security(("bearer"=[])))]
-pub async fn mark_session_read(
-    State(state): State<AppState>,
-    principal: Principal,
-    Path(ProjectResource { id, .. }): Path<ProjectResource>,
-    Json(input): Json<MarkSessionRead>,
-) -> ApiResult<Json<SessionReadState>> {
-    if input.position.is_empty()
-        || input.position.len() > 19
-        || !input.position.bytes().all(|b| b.is_ascii_digit())
-    {
-        return Err(ApiError::bad(
-            "position must be a nonnegative decimal i64 string",
-        ));
-    }
-    let position: i64 = input
-        .position
-        .parse()
-        .map_err(|_| ApiError::bad("position exceeds i64 range"))?;
-    let mut tx = principal.transaction(&state).await?;
-    sqlx::query("SELECT id FROM sessions WHERE project_id=$1 AND id=$2")
-        .bind(principal.project_id)
-        .bind(id)
+    let mut tx = principal.read(&state).await?;
+    let row = sqlx::query(&format!("{READ_STATE} WHERE s.bot_id=$1 AND s.id=$3"))
+        .bind(db::id(bot_id))
+        .bind(db::id(principal.user_id))
+        .bind(db::id(id))
         .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(ApiError::not_found)?;
-    let head = crate::realtime::head(&mut tx, principal.project_id, "session", id)
-        .await
-        .map_err(|_| ApiError::unavailable("could not read session position"))?;
-    if position > head {
-        return Err(ApiError::bad(
-            "read position cannot exceed the committed session head",
-        ));
+    tx.commit().await?;
+    Ok(Json(read_view(id, row.try_get("read_position")?, row.try_get("head")?)))
+}
+/// Advance the caller's read position (never backwards, never past the stream head).
+#[utoipa::path(post,path="/api/v3/bots/{bot_id}/sessions/{session_id}/read",params(("bot_id"=Uuid,Path),("session_id"=Uuid,Path)),request_body=MarkSessionRead,responses((status=200,body=SessionReadState),(status=400,body=ErrorBody),(status=404,body=ErrorBody)),tag="Agent Chat",security(("cookie"=[]),("bearer"=[])))]
+pub async fn mark_session_read(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path(SessionPath { bot_id, session_id: id }): Path<SessionPath>,
+    Json(input): Json<MarkSessionRead>,
+) -> ApiResult<Json<SessionReadState>> {
+    if input.position.is_empty() || input.position.len() > 19 || !input.position.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(ApiError::bad("position must be a nonnegative decimal i64 string"));
     }
-    let advanced:Option<i64>=sqlx::query_scalar("INSERT INTO session_reads(project_id,user_id,session_id,position) VALUES($1,$2,$3,$4) ON CONFLICT(project_id,user_id,session_id) DO UPDATE SET position=EXCLUDED.position,updated_at=clock_timestamp() WHERE session_reads.position<EXCLUDED.position RETURNING position")
-        .bind(principal.project_id).bind(principal.user_id).bind(id).bind(position).fetch_optional(&mut *tx).await?;
-    let actual = if let Some(actual) = advanced {
-        actual
-    } else {
-        sqlx::query_scalar(
-            "SELECT position FROM session_reads WHERE project_id=$1 AND user_id=$2 AND session_id=$3",
-        )
-        .bind(principal.project_id)
-        .bind(principal.user_id)
-        .bind(id)
-        .fetch_one(&mut *tx)
-        .await?
+    let position: i64 = input.position.parse().map_err(|_| ApiError::bad("position exceeds i64 range"))?;
+    let mut tx = principal.write(&state).await?;
+    session_in(&mut tx, bot_id, id).await?;
+    let head = crate::outbox::head(&mut tx, "session", id).await.map_err(failed("could not read session position"))?;
+    if position > head {
+        return Err(ApiError::bad("read position cannot exceed the committed session head"));
+    }
+    let advanced: Option<i64> = sqlx::query_scalar("INSERT INTO session_reads(user_id,session_id,position,updated_at) VALUES($1,$2,$3,$4) ON CONFLICT(user_id,session_id) DO UPDATE SET position=excluded.position,updated_at=excluded.updated_at WHERE session_reads.position<excluded.position RETURNING position")
+        .bind(db::id(principal.user_id))
+        .bind(db::id(id))
+        .bind(position)
+        .bind(db::ts(db::now()))
+        .fetch_optional(&mut *tx)
+        .await?;
+    let actual = match advanced {
+        Some(actual) => actual,
+        None => sqlx::query_scalar("SELECT position FROM session_reads WHERE user_id=$1 AND session_id=$2")
+            .bind(db::id(principal.user_id))
+            .bind(db::id(id))
+            .fetch_one(&mut *tx)
+            .await?,
     };
     tx.commit().await?;
     Ok(Json(read_view(id, actual, head)))

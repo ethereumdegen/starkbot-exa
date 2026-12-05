@@ -15,10 +15,9 @@ pub struct HttpApi {
     pub client: reqwest::Client,
     pub base: String,
     pub token: String,
-    pub project_id: Uuid,
 }
 impl HttpApi {
-    pub async fn new(base: String, token: String, project_id: Uuid) -> Result<Self> {
+    pub async fn new(base: String, token: String) -> Result<Self> {
         let url = reqwest::Url::parse(&base)?;
         if url.host_str().is_none()
             || !url.username().is_empty()
@@ -45,11 +44,10 @@ impl HttpApi {
                 .build()?,
             base: base.trim_end_matches('/').into(),
             token,
-            project_id,
         };
         let response = api
             .client
-            .get(format!("{}/api/v2/me", api.base))
+            .get(format!("{}/api/v3/me", api.base))
             .bearer_auth(&api.token)
             .send()
             .await?;
@@ -57,14 +55,10 @@ impl HttpApi {
             bail!("control API rejected evaluation credential");
         }
         let me: Value = response.json().await?;
-        let project = project_id.to_string();
-        if !me["projects"].as_array().is_some_and(|items| {
-            items.iter().any(|item| {
-                item["id"].as_str() == Some(project.as_str())
-                    && matches!(item["role"].as_str(), Some("admin" | "member"))
-            })
-        }) {
-            bail!("evaluation credential must have control authority in the selected project");
+        if !matches!(me["user"]["role"].as_str(), Some("admin" | "member"))
+            || !matches!(me["credential"]["scope"].as_str(), Some("admin" | "control"))
+        {
+            bail!("evaluation credential needs a member or admin user and a control or admin scope");
         }
         Ok(api)
     }
@@ -79,13 +73,13 @@ impl HttpApi {
             || path.contains("..")
             || path.contains('#')
         {
-            bail!("invalid project-relative evaluation API path");
+            bail!("invalid evaluation API path");
         }
         let mut request = self
             .client
             .request(
                 method.parse()?,
-                format!("{}/api/v2/projects/{}{path}", self.base, self.project_id),
+                format!("{}/api/v3{path}", self.base),
             )
             .bearer_auth(&self.token);
         if let Some(body) = body {
@@ -114,15 +108,15 @@ impl HttpApi {
     ) -> Result<Value> {
         self.request("POST", "/commands", Some(json!({"id":Uuid::new_v4(),"operation":operation,"resource_id":resource_id,"payload":payload}))).await
     }
-    /// Complete durable event trace of one run, paged by cursor.
-    pub async fn trace(&self, run: Uuid) -> Result<Vec<Event>> {
+    /// Complete durable event trace of one of `bot`'s runs, paged by cursor.
+    pub async fn trace(&self, bot: Uuid, run: Uuid) -> Result<Vec<Event>> {
         let mut events = vec![];
         let mut after = 0;
         loop {
             let page: Vec<Event> = self
                 .request(
                     "GET",
-                    &format!("/runs/{run}/trace?after={after}&limit=1000"),
+                    &format!("/bots/{bot}/runs/{run}/trace?after={after}&limit=1000"),
                     None,
                 )
                 .await?;
@@ -149,15 +143,16 @@ impl HttpApi {
 }
 pub struct CancelOnDrop {
     pub api: HttpApi,
+    pub bot: Uuid,
     pub run: Option<Uuid>,
 }
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
         if let Some(run) = self.run.take() {
-            let api = self.api.clone();
+            let (api, bot) = (self.api.clone(), self.bot);
             tokio::spawn(async move {
                 let result = api
-                    .request::<Run>("POST", &format!("/runs/{run}/cancel"), None)
+                    .request::<Run>("POST", &format!("/bots/{bot}/runs/{run}/cancel"), None)
                     .await;
                 if result.is_err() {
                     eprintln!(

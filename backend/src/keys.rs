@@ -100,6 +100,26 @@ fn write_private(dir: &Path, path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     result
 }
 
+/// Names of the keys that a copy of `keys.json` (`file`: its bytes, `None` when absent)
+/// cannot restore: a key whose effective value (`integration` / `secret_store`, falling
+/// back to the file's own) differs from the file's, e.g. set in the environment, or that
+/// is resolved nowhere. Data encrypted under such a key needs that value kept separately.
+pub fn not_in_file(file: Option<&[u8]>, integration: Option<&str>, secret_store: Option<&str>) -> Vec<&'static str> {
+    let stored: Stored = file.and_then(|bytes| serde_json::from_slice(bytes).ok()).unwrap_or_default();
+    [
+        ("INTEGRATION_ENCRYPTION_KEY", integration, stored.integration),
+        ("SECRET_STORE_ENCRYPTION_KEY", secret_store, stored.secret_store),
+    ]
+    .into_iter()
+    .filter(|(_, effective, stored)| {
+        let stored = stored.as_deref().map(str::trim);
+        let effective = effective.map(str::trim).or(stored);
+        effective.is_none() || effective != stored
+    })
+    .map(|(name, ..)| name)
+    .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

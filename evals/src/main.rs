@@ -30,7 +30,7 @@ struct Cli {
 enum Command {
     /// Read-only health/schema/identity/plan checks; model keys are presence-only.
     Doctor,
-    /// Real collaboration/dedup/conflict and issued-key revocation checks in an explicitly isolated test project.
+    /// Real collaboration/dedup/conflict and issued-key revocation checks; creates retained fixtures on a test instance.
     Collaboration {
         #[arg(long)]
         live: bool,
@@ -85,15 +85,6 @@ fn required(name: &str) -> Result<String> {
                 "missing {name}; configure explicitly (no live calls were authorized by defaults)"
             )
         })
-}
-fn isolated_project(project: &str, isolation: &str) -> Result<Uuid> {
-    let id = Uuid::parse_str(project).context("STARKBOT_PROJECT_ID must be a UUID")?;
-    if isolation != project {
-        bail!(
-            "STARKBOT_EVAL_ISOLATED_PROJECT must exactly match STARKBOT_PROJECT_ID; fixtures are real and retained, never use a production project"
-        );
-    }
-    Ok(id)
 }
 fn base() -> String {
     env::var("BUILDR_BASE_URL").unwrap_or_else(|_| "https://buildr.space".into())
@@ -179,8 +170,6 @@ async fn doctor() -> Result<()> {
         "BUILDR_API_KEY",
         "STARKBOT_URL",
         "STARKBOT_API_KEY",
-        "STARKBOT_PROJECT_ID",
-        "STARKBOT_EVAL_ISOLATED_PROJECT",
         "STARKBOT_EVAL_REPO",
     ] {
         if !present(key) {
@@ -199,36 +188,24 @@ async fn doctor() -> Result<()> {
     } else {
         json!({"ok":false,"error":"missing STARKBOT_URL; set the running backend HTTPS URL"})
     };
-    let project = if present("STARKBOT_URL")
-        && present("STARKBOT_API_KEY")
-        && present("STARKBOT_PROJECT_ID")
-    {
-        match Uuid::parse_str(&required("STARKBOT_PROJECT_ID")?) {
-            Ok(project_id) => match HttpApi::new(
-                required("STARKBOT_URL")?,
-                required("STARKBOT_API_KEY")?,
-                project_id,
-            )
-            .await
-            {
-                Ok(api) => match api.request::<Value>("GET", "/integrations", None).await {
-                    Ok(metadata) => {
-                        json!({"ok":true,"project_id":project_id,"integration_count":metadata.as_array().map(Vec::len),"model_calls":0})
-                    }
-                    Err(_) => {
-                        json!({"ok":false,"error":"Could not read project integration metadata; verify membership and scope"})
-                    }
-                },
+    let instance = if present("STARKBOT_URL") && present("STARKBOT_API_KEY") {
+        match HttpApi::new(required("STARKBOT_URL")?, required("STARKBOT_API_KEY")?).await {
+            Ok(api) => match api.request::<Value>("GET", "/integrations", None).await {
+                Ok(metadata) => {
+                    json!({"ok":true,"integration_count":metadata.as_array().map(Vec::len),"model_calls":0})
+                }
                 Err(_) => {
-                    json!({"ok":false,"error":"Credential is not authorized to control selected project"})
+                    json!({"ok":false,"error":"Could not read instance integration metadata; verify role and key scope"})
                 }
             },
-            Err(_) => json!({"ok":false,"error":"STARKBOT_PROJECT_ID must be a UUID"}),
+            Err(_) => {
+                json!({"ok":false,"error":"Credential lacks control authority on the instance (member/admin user, control/admin scope)"})
+            }
         }
     } else {
-        json!({"ok":false,"error":"Missing project URL, key or identifier"})
+        json!({"ok":false,"error":"Missing instance URL or key"})
     };
-    let value = json!({"read_only":true,"paid_model_calls":0,"provisioned_workspaces":0,"buildr":{"health":health,"schema":schema,"whoami":identity,"plan":plan},"backend":backend,"project":project,"credentials_present":{"BUILDR_API_KEY":present("BUILDR_API_KEY"),"STARKBOT_API_KEY":present("STARKBOT_API_KEY")},"model_credentials_check":"Project integration metadata only; secrets remain server-side. No model request and no claim of provider availability.","missing_configuration":missing,"next":"Run remote-coding evals as JSON suites against a bot's Agent Chat: check <suite.json>, then suite <suite.json> --live. Device/session identity is never mocked."});
+    let value = json!({"read_only":true,"paid_model_calls":0,"provisioned_workspaces":0,"buildr":{"health":health,"schema":schema,"whoami":identity,"plan":plan},"backend":backend,"instance":instance,"credentials_present":{"BUILDR_API_KEY":present("BUILDR_API_KEY"),"STARKBOT_API_KEY":present("STARKBOT_API_KEY")},"model_credentials_check":"Instance integration metadata only; secrets remain server-side. No model request and no claim of provider availability.","missing_configuration":missing,"next":"Run remote-coding evals as JSON suites against a bot's Agent Chat: check <suite.json>, then suite <suite.json> --live. Device/session identity is never mocked."});
     println!("{}", serde_json::to_string_pretty(&value)?);
     if !missing.is_empty()
         || value["buildr"]["health"]["ok"] != true
@@ -236,7 +213,7 @@ async fn doctor() -> Result<()> {
         || value["buildr"]["whoami"]["ok"] != true
         || value["buildr"]["plan"]["ok"] != true
         || value["backend"]["ok"] != true
-        || value["project"]["ok"] != true
+        || value["instance"]["ok"] != true
     {
         bail!(
             "doctor found missing configuration or failed read-only checks; no credentials printed and no model/provision calls made"
@@ -424,18 +401,6 @@ mod tests {
     fn output_never_reuses_existing_directory() {
         let path = std::env::temp_dir();
         assert!(private_directory(&path).is_err());
-    }
-    #[test]
-    fn fixtures_require_exact_project_authorization() {
-        let project = Uuid::new_v4().to_string();
-        assert_eq!(
-            isolated_project(&project, &project).unwrap().to_string(),
-            project
-        );
-        assert!(isolated_project(&project, &Uuid::new_v4().to_string()).is_err());
-        assert!(isolated_project(&project, "").is_err());
-        assert!(isolated_project("not-a-uuid", "not-a-uuid").is_err());
-        assert!(isolated_project(&project, &format!(" {project}")).is_err());
     }
     #[test]
     fn collaboration_command_is_explicit_and_live_is_never_default() {

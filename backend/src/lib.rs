@@ -1,18 +1,20 @@
 //! Single-tenant starkbot-exa control plane on SQLite. [`AppState::open`] opens and migrates
 //! `${DATA_DIR}/starkbot.db` and prepares futureauth; [`app`] starts the run worker and the
 //! realtime publisher and binds no sockets; [`routes`] is the router alone.
-//!
-//! Port status: see SINGLE_TENANT_PLAN.md ("Port status"); modules not yet ported are
-//! outside the module tree.
+//! Port status: see SINGLE_TENANT_PLAN.md ("Port status").
+pub mod api;
 pub mod auth;
+pub mod backup;
 pub mod bots;
 pub mod collaboration;
 pub mod config;
 pub mod db;
+pub mod evals;
 pub mod health;
 pub mod integrations;
 pub mod keys;
 pub mod model_catalog;
+pub mod openapi;
 pub mod outbox;
 mod prompts;
 pub mod realtime;
@@ -143,6 +145,10 @@ pub fn routes(state: AppState) -> Router {
         .merge(integrations::router())
         .merge(collaboration::router())
         .merge(realtime::router())
+        .merge(backup::router())
+        .merge(api::router())
+        .merge(evals::router())
+        .merge(openapi::router())
         .route("/health/live", get(health::live))
         .route("/health/ready", get(health::ready))
         .route("/api/v3/health/live", get(health::live))
@@ -196,3 +202,5 @@ mod checkout_lease_tests;
 mod exec_tests;
 #[cfg(test)]
 mod instance_tests;
+#[cfg(test)]
+mod api_tests;

@@ -22,7 +22,7 @@ export function useCountdown(expires: string) {
 function PlanDecision({approval, canWrite, resolve}: {approval: Approval; canWrite: boolean; resolve: (approval: Approval, resolution: ApprovalResolution) => Promise<void>}) {
  const action = useAction();
  const [requesting, setRequesting] = useState(false), [note, setNote] = useState('');
- if (!canWrite) return <p className="muted">A project member with write access must review this plan.</p>;
+ if (!canWrite) return <p className="muted">A member with write access must review this plan.</p>;
  return <div className="agent-plan-decision">
   <ErrorNotice message={action.error}/>
   {requesting ? <form onSubmit={event => { event.preventDefault(); void action.run(async () => { await resolve(approval, {approved: false, note: note.trim()}); setRequesting(false); setNote(''); }); }}>

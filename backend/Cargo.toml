@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-# Only the ported binaries build; see SINGLE_TENANT_PLAN.md "Port status" (admin-key).
+# The only binary is `web` (with its subcommands).
 autobins = false
 
 [[bin]]

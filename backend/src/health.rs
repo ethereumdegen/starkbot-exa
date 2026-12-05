@@ -8,11 +8,29 @@ use axum::{
 };
 use serde_json::{Value, json};
 
+#[derive(utoipa::OpenApi)]
+#[openapi(paths(live, ready))]
+pub struct HealthDoc;
+
+/// Liveness: the process is serving requests.
+#[utoipa::path(
+    get, path="/health/live",
+    responses((status=200,description="{\"status\":\"ok\"}",body=Value)),
+    tag="Health"
+)]
 pub async fn live() -> Json<Value> {
     Json(json!({"status":"ok"}))
 }
 /// 200 when every required setting is configured and the database answers; 503 naming
 /// what is missing otherwise. External credentials are not probed.
+#[utoipa::path(
+    get, path="/health/ready",
+    responses(
+        (status=200,description="{\"ready\":true,\"missing\":[],\"external_credentials\":...}",body=Value),
+        (status=503,description="{\"ready\":false,\"missing\":[...]} naming missing settings, database or draining",body=Value)
+    ),
+    tag="Health"
+)]
 pub async fn ready(State(state): State<AppState>) -> (StatusCode, Json<Value>) {
     let mut missing = state.config.missing();
     if !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM scheduler_lease WHERE singleton=1)")

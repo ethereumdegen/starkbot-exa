@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { date, evalRunListSchema, evalRunSchema, pretty, type EvalAttempt, type EvalCase, type EvalQuestion, type EvalRun, type EvalStatus } from './models';
 import { Markdown } from './Markdown';
-import { ErrorNotice, Loading, useProjectScope, useResource } from './state';
+import { ErrorNotice, Loading, useBotScope, useResource } from './state';
 import './Evals.css';
 
 const POLL_MS = 5000;
@@ -45,10 +45,10 @@ export function EvalsPage() {
 }
 
 function EvalList() {
-  const { base, root } = useProjectScope();
-  const runs = useResource(`${base}/eval-runs?limit=100`, evalRunListSchema);
+  const { base, root } = useBotScope();
+  const runs = useResource(`${base}/evals?limit=100`, evalRunListSchema);
   usePolling(!!runs.data?.some(run => run.status === 'running'), runs.refresh);
-  return <main className="workspace project-picker evals-page">
+  return <main className="workspace page evals-page">
     <header className="evals-header"><div><div className="eyebrow">Quality</div><h1>Evals</h1><p>Suites run against this bot's Agent Chat. Each case links to the real transcripts, with every Jev question's measured value and pass rule.</p></div><FlaskMark className="evals-mark" /></header>
     <ErrorNotice message={runs.error} /><Loading loading={runs.loading} />
     {runs.data && !runs.data.length && <EmptyState keys={`${root}/keys`} />}
@@ -88,11 +88,11 @@ function EmptyState({ keys }: { keys: string }) {
 }
 
 function EvalDetail({ id }: { id: string }) {
-  const { base, root } = useProjectScope();
-  const run = useResource(`${base}/eval-runs/${encodeURIComponent(id)}`, evalRunSchema);
+  const { base, root } = useBotScope();
+  const run = useResource(`${base}/evals/${encodeURIComponent(id)}`, evalRunSchema);
   usePolling(run.data?.status === 'running', run.refresh);
   const data = run.data;
-  return <main className="workspace project-picker evals-page">
+  return <main className="workspace page evals-page">
     <Link className="eval-back" to={`${root}/evals`}>← All eval runs</Link>
     <ErrorNotice message={run.error} /><Loading loading={run.loading} />
     {data && <RunReport run={data} root={root} />}

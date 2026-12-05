@@ -1,4 +1,4 @@
-//! Live upload of a suite run to the target's eval-runs API, so the bot's Evals
+//! Live upload of a suite run to the target bot's evals API, so the bot's Evals
 //! page shows each attempt and Jev verdict as it lands. Uploads run beside the
 //! eval: a failed upload is a warning and never fails, delays or alters it.
 //! While the run is live the uploader re-sends progress at least every
@@ -15,6 +15,7 @@ pub const HEARTBEAT: Duration = Duration::from_secs(60);
 
 pub struct Reporter {
     api: HttpApi,
+    bot: Uuid,
     id: Uuid,
     heartbeat: Duration,
 }
@@ -25,11 +26,11 @@ fn warn(message: &str) {
 
 impl Reporter {
     /// Create the `running` record; `None` (after a warning) when the target refuses.
-    pub async fn start(api: HttpApi, suite: &str, results: &Value) -> Option<Self> {
+    pub async fn start(api: HttpApi, bot: Uuid, suite: &str, results: &Value) -> Option<Self> {
         let created = api
             .request::<Value>(
                 "POST",
-                "/eval-runs",
+                &format!("/bots/{bot}/evals"),
                 Some(json!({"suite": suite, "status": "running", "results": results})),
             )
             .await
@@ -37,11 +38,12 @@ impl Reporter {
                 created["id"]
                     .as_str()
                     .and_then(|id| Uuid::parse_str(id).ok())
-                    .context("eval-runs response lacks id")
+                    .context("evals response lacks id")
             });
         match created {
             Ok(id) => Some(Self {
                 api,
+                bot,
                 id,
                 heartbeat: HEARTBEAT,
             }),
@@ -61,7 +63,7 @@ impl Reporter {
             .api
             .request::<Value>(
                 "PUT",
-                &format!("/eval-runs/{}", self.id),
+                &format!("/bots/{}/evals/{}", self.bot, self.id),
                 Some(json!({"status": status, "results": results})),
             )
             .await
@@ -212,18 +214,18 @@ mod tests {
         time::Instant,
     };
 
-    const PROJECT: Uuid = Uuid::from_u128(1);
+    const BOT: Uuid = Uuid::from_u128(1);
     const RUN: Uuid = Uuid::from_u128(7);
 
     /// Every PUT the target received, with when it arrived (the run's `updated_at`).
     type Uploads = Arc<Mutex<Vec<(Instant, Value)>>>;
 
-    /// A target whose eval-runs API accepts the POST, then answers every PUT with `status`.
+    /// A target whose evals API accepts the POST, then answers every PUT with `status`.
     async fn target(uploads: Uploads, status: StatusCode) -> HttpApi {
         let app = Router::new()
-            .route("/api/v2/me", get(|| async { Json(json!({"projects":[{"id":PROJECT,"role":"member"}]})) }))
-            .route(&format!("/api/v2/projects/{PROJECT}/eval-runs"), post(|| async { (StatusCode::CREATED, Json(json!({"id":RUN}))) }))
-            .route(&format!("/api/v2/projects/{PROJECT}/eval-runs/{RUN}"), put(move |State(uploads): State<Uploads>, Json(body): Json<Value>| async move {
+            .route("/api/v3/me", get(|| async { Json(json!({"user":{"role":"member"},"credential":{"kind":"api_key","scope":"control"}})) }))
+            .route(&format!("/api/v3/bots/{BOT}/evals"), post(|| async { (StatusCode::CREATED, Json(json!({"id":RUN}))) }))
+            .route(&format!("/api/v3/bots/{BOT}/evals/{RUN}"), put(move |State(uploads): State<Uploads>, Json(body): Json<Value>| async move {
                 uploads.lock().unwrap().push((Instant::now(), body));
                 (status, Json(json!({"id":RUN})))
             }))
@@ -231,14 +233,14 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        HttpApi::new(format!("http://{address}"), "sbe_test".into(), PROJECT)
+        HttpApi::new(format!("http://{address}"), "sbe_test".into())
             .await
             .unwrap()
     }
 
     async fn reporter(uploads: Uploads, status: StatusCode) -> Arc<Reporter> {
         let api = target(uploads, status).await;
-        let reporter = Reporter::start(api, "s", &json!({"cases":[],"totals":{}})).await.unwrap();
+        let reporter = Reporter::start(api, BOT, "s", &json!({"cases":[],"totals":{}})).await.unwrap();
         assert_eq!(reporter.id(), RUN);
         Arc::new(reporter)
     }
@@ -355,7 +357,7 @@ mod tests {
     async fn an_unreachable_target_disables_uploads() {
         let mut api = target(Uploads::default(), StatusCode::OK).await;
         api.base = "http://127.0.0.1:9".into();
-        assert!(Reporter::start(api, "s", &json!({"cases":[],"totals":{}})).await.is_none());
+        assert!(Reporter::start(api, BOT, "s", &json!({"cases":[],"totals":{}})).await.is_none());
         let ledger = Arc::new(Ledger::default());
         let outcome = Reporter::track(None, ledger.clone(), progress(&ledger), async { Ok((json!({}), true)) }, pending()).await.unwrap();
         assert_eq!(outcome, (json!({}), true));

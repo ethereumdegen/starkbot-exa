@@ -18,13 +18,12 @@ struct Connection {
     http: reqwest::Client,
     base: String,
     key: String,
-    projects: Vec<Uuid>,
 }
 #[derive(Default)]
 struct Inner {
     connection: Option<Arc<Connection>>,
     stream: Option<(String, CancellationToken)>,
-    socket: Option<(Uuid, CancellationToken, tokio::sync::mpsc::Sender<String>)>,
+    socket: Option<(CancellationToken, tokio::sync::mpsc::Sender<String>)>,
 }
 #[derive(Default)]
 struct NativeState {
@@ -74,56 +73,70 @@ fn is_uuid(value: &str) -> bool {
     Uuid::parse_str(value).is_ok()
 }
 
-/// Only enumerated v2 routes on the verified server are exposed. No shell,
+fn is_limit(value: &str, max: u32) -> bool {
+    value.parse::<u32>().is_ok_and(|v| (1..=max).contains(&v))
+}
+fn is_position(value: &str) -> bool {
+    value.parse::<i64>().is_ok_and(|v| v >= 0)
+}
+
+/// Only enumerated v3 routes on the verified server are exposed. No shell,
 /// filesystem, arbitrary URL, URL credentials or bearer query transport exists.
-fn allow_request(method: &str, path: &str) -> Result<Option<Uuid>> {
+fn allow_request(method: &str, path: &str) -> Result<()> {
     let (route, query) = path.split_once('?').unwrap_or((path, ""));
+    if route.contains(['%', '#', '\\'])
+        || path.contains('#')
+        || (!query.is_empty() && method != "GET")
+    {
+        bail!("Invalid native API path");
+    }
     let parts: Vec<_> = route.split('/').collect();
-    if method == "GET" && route == "/api/v2/me" && query.is_empty() {
-        return Ok(None);
-    }
-    if method == "GET" && route == "/api/v2/projects" {
-        let mut seen = std::collections::HashSet::new();
-        for (key, value) in reqwest::Url::parse(&format!("https://native.invalid{path}"))?.query_pairs() {
-            if !seen.insert(key.to_string()) {
-                bail!("Duplicate query parameter");
-            }
-            let valid = match key.as_ref() {
-                "after" => is_uuid(&value),
-                "limit" => value.parse::<u32>().is_ok_and(|v| (1..=100).contains(&v)),
-                _ => false,
-            };
-            if !valid { bail!("Unsupported query parameter"); }
+    // Bot-scoped routes (`/api/v3/bots/{bot_id}/...`) carry `true`; instance routes `false`.
+    let (bot, rest) = match parts.as_slice() {
+        ["", "api", "v3", "bots", bot, rest @ ..] => {
+            Uuid::parse_str(bot)?;
+            (true, rest)
         }
-        if path.contains(['#', '\\']) { bail!("Invalid native API path"); }
-        return Ok(None);
-    }
-    let ["", "api", "v2", "projects", project, rest @ ..] = parts.as_slice() else {
-        bail!("Unsupported native API path");
+        ["", "api", "v3", rest @ ..] => (false, rest),
+        _ => bail!("Unsupported native API path"),
     };
-    let project = Uuid::parse_str(project)?;
-    let allowed = match (method, rest) {
-        ("GET", []) => true,
-        ("GET" | "POST", ["sessions" | "integrations"]) => true,
-        ("GET", ["sessions", "read-state"]) => true,
-        ("GET" | "POST", ["sessions", id, "read"]) => is_uuid(id),
-        ("GET" | "PATCH", ["sessions", id]) => is_uuid(id),
-        ("GET", ["sessions", id, "messages" | "runs" | "diff" | "inputs"]) => is_uuid(id),
-        ("POST", ["sessions", id, "messages" | "release-workspace" | "inputs"]) => is_uuid(id),
-        ("DELETE", ["sessions", id, "inputs", input]) => is_uuid(id) && is_uuid(input),
-        ("GET", ["runs", id]) => is_uuid(id),
-        ("GET", ["runs", id, "trace" | "approvals"]) => is_uuid(id),
-        ("POST", ["runs", id, "steer" | "cancel" | "reconcile"]) => is_uuid(id),
-        ("POST", ["approvals", id, "resolve"]) => is_uuid(id),
-        ("GET", ["channels" | "boards" | "members" | "keys"]) => true,
-        ("GET", ["usage" | "settings" | "budget" | "policy" | "models"]) => true,
-        ("PUT", ["budget" | "policy"]) => true,
-        ("GET", ["channels" | "boards" | "notes", id]) => is_uuid(id),
-        ("GET", ["channels", id, "messages"]) => is_uuid(id),
-        ("GET", ["notes", id, "revisions"]) => is_uuid(id),
-        ("GET", ["chat", "search"]) => true,
-        ("POST", ["commands"]) => true,
-        ("DELETE", ["integrations", id]) => is_uuid(id),
+    let allowed = match (bot, method, rest) {
+        (false, "GET", ["me" | "bots"]) => true,
+        (true, "GET", []) => true,
+        (true, "GET" | "POST", ["sessions"]) => true,
+        (true, "GET", ["sessions", "read-state"]) => true,
+        (true, "GET" | "POST", ["sessions", id, "read"]) => is_uuid(id),
+        (true, "GET" | "PATCH", ["sessions", id]) => is_uuid(id),
+        (true, "GET", ["workspace" | "skills" | "evals"]) => true,
+        (true, "GET", ["evals", id]) => is_uuid(id),
+        (
+            true,
+            "GET",
+            [
+                "sessions",
+                id,
+                "messages" | "runs" | "diff" | "inputs" | "skills" | "checkouts" | "todo" | "plans",
+            ],
+        ) => is_uuid(id),
+        (true, "PUT", ["sessions", id, "todo"]) => is_uuid(id),
+        (true, "POST", ["sessions", id, "messages" | "release-workspace" | "inputs"]) => {
+            is_uuid(id)
+        }
+        (true, "DELETE", ["sessions", id, "inputs", input]) => is_uuid(id) && is_uuid(input),
+        (true, "GET", ["runs", id]) => is_uuid(id),
+        (true, "GET", ["runs", id, "trace" | "approvals"]) => is_uuid(id),
+        (true, "POST", ["runs", id, "steer" | "cancel" | "reconcile"]) => is_uuid(id),
+        (true, "POST", ["approvals", id, "resolve"]) => is_uuid(id),
+        (false, "GET" | "POST", ["integrations"]) => true,
+        (false, "GET", ["channels" | "boards" | "members" | "keys" | "invitations"]) => true,
+        (false, "GET", ["usage" | "settings" | "budget" | "policy" | "models"]) => true,
+        (false, "PUT", ["budget" | "policy"]) => true,
+        (false, "GET", ["channels" | "boards" | "notes", id]) => is_uuid(id),
+        (false, "GET", ["channels", id, "messages"]) => is_uuid(id),
+        (false, "GET", ["notes", id, "revisions"]) => is_uuid(id),
+        (false, "GET", ["chat", "search"]) => true,
+        (false, "POST", ["commands"]) => true,
+        (false, "DELETE", ["integrations", id]) => is_uuid(id),
         _ => false,
     };
     if !allowed {
@@ -135,54 +148,31 @@ fn allow_request(method: &str, path: &str) -> Result<Option<Uuid>> {
         if !seen.insert(key.to_string()) {
             bail!("Duplicate query parameter");
         }
-        let valid = match (method, rest, key.as_ref()) {
-            ("GET", ["chat", "search"], "q") => !value.trim().is_empty() && value.len() <= 500,
-            ("GET", ["chat", "search"], "channel_id" | "before") => is_uuid(&value),
-            ("GET", ["chat", "search"], "limit") => {
-                value.parse::<u32>().is_ok_and(|v| (1..=100).contains(&v))
+        let valid = match (bot, rest, key.as_ref()) {
+            (false, ["chat", "search"], "q") => !value.trim().is_empty() && value.len() <= 500,
+            (false, ["chat", "search"], "channel_id" | "before") => is_uuid(&value),
+            (false, ["chat", "search"], "limit") => is_limit(&value, 100),
+            (false, ["channels" | "boards"], "after") => is_uuid(&value),
+            (false, ["channels" | "boards"], "limit") => is_limit(&value, 100),
+            (false, ["boards", _], "before") => is_uuid(&value),
+            (false, ["boards", _], "limit") => is_limit(&value, 200),
+            (false, ["channels", _, "messages"], "before") => is_position(&value),
+            (false, ["channels", _, "messages"], "reply_to") => is_uuid(&value),
+            (false, ["channels", _, "messages"], "limit") => is_limit(&value, 100),
+            (true, ["evals"], "limit") => is_limit(&value, 100),
+            (true, ["sessions", _, "diff"], "repo") => !value.is_empty() && value.len() <= 201,
+            (true, ["runs", _, "approvals"], "after") => is_uuid(&value),
+            (true, ["runs", _, "approvals"], "limit") => is_limit(&value, 100),
+            (true, ["sessions", "read-state"], "after") => is_uuid(&value),
+            (true, ["sessions", "read-state"], "limit") => is_limit(&value, 100),
+            (true, ["sessions"] | ["sessions", _, "runs"], "after") => is_uuid(&value),
+            (true, ["sessions", _, "messages"] | ["runs", _, "trace"], "after") => {
+                is_position(&value)
             }
-            (
-                "GET",
-                ["channels" | "boards" | "members" | "keys" | "integrations"],
-                "after",
-            ) => is_uuid(&value),
-            (
-                "GET",
-                ["channels" | "boards" | "members" | "keys" | "integrations"],
-                "limit",
-            ) => value.parse::<u32>().is_ok_and(|v| (1..=100).contains(&v)),
-            ("GET", ["runs", _, "approvals"], "after") => is_uuid(&value),
-            ("GET", ["runs", _, "approvals"], "limit") => {
-                value.parse::<u32>().is_ok_and(|v| (1..=100).contains(&v))
-            }
-            ("GET", ["sessions", "read-state"], "after") => is_uuid(&value),
-            ("GET", ["sessions", "read-state"], "limit") => {
-                value.parse::<u32>().is_ok_and(|v| (1..=100).contains(&v))
-            }
-            ("GET", ["boards", _], "before") => is_uuid(&value),
-            ("GET", ["boards", _], "limit") => {
-                value.parse::<u32>().is_ok_and(|v| (1..=200).contains(&v))
-            }
-            ("GET", ["channels", _, "messages"], "before") => {
-                value.parse::<i64>().is_ok_and(|v| v >= 0)
-            }
-            ("GET", ["channels", _, "messages"], "reply_to") => is_uuid(&value),
-            ("GET", ["channels", _, "messages"], "limit") => {
-                value.parse::<u32>().is_ok_and(|v| (1..=100).contains(&v))
-            }
-            ("GET", ["sessions"], "after") | ("GET", ["sessions", _, "runs"], "after") => {
-                is_uuid(&value)
-            }
-            ("GET", ["sessions", _, "messages"], "after")
-            | ("GET", ["runs", _, "trace"], "after") => value.parse::<i64>().is_ok_and(|v| v >= 0),
-            ("GET", ["sessions", _, "messages"], "before") => {
-                value.parse::<i64>().is_ok_and(|v| v >= 0)
-            }
-            ("GET", ["sessions", _, "messages"], "tail") => value == "true",
-            ("GET", ["sessions"], "limit")
-            | ("GET", ["sessions", _, "runs" | "messages"], "limit")
-            | ("GET", ["runs", _, "trace"], "limit") => {
-                value.parse::<u32>().is_ok_and(|v| (1..=1000).contains(&v))
+            (true, ["sessions", _, "messages"], "before") => is_position(&value),
+            (true, ["sessions", _, "messages"], "tail") => value == "true",
+            (true, ["sessions"] | ["sessions", _, "runs" | "messages"] | ["runs", _, "trace"], "limit") => {
+                is_limit(&value, 1000)
             }
             _ => false,
         };
@@ -190,13 +180,7 @@ fn allow_request(method: &str, path: &str) -> Result<Option<Uuid>> {
             bail!("Unsupported query parameter");
         }
     }
-    if route.contains(['%', '#', '\\'])
-        || path.contains('#')
-        || (!query.is_empty() && method != "GET")
-    {
-        bail!("Invalid native API path");
-    }
-    Ok(Some(project))
+    Ok(())
 }
 async fn request(
     connection: &Connection,
@@ -204,11 +188,7 @@ async fn request(
     path: &str,
     body: Option<Value>,
 ) -> Result<ApiResponse> {
-    if let Some(project) = allow_request(method, path)? {
-        if !connection.projects.contains(&project) {
-            bail!("Project not authorized by verified profile");
-        }
-    }
+    allow_request(method, path)?;
     let mut request = connection
         .http
         .request(
@@ -292,25 +272,14 @@ async fn starkbot_connect(
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
             .build()?;
-        let mut connection = Connection {
-            http,
-            base,
-            key,
-            projects: Vec::new(),
-        };
-        let profile = request(&connection, "GET", "/api/v2/me", None).await?.data;
-        connection.projects = profile["projects"]
-            .as_array()
-            .context("Invalid project membership profile")?
-            .iter()
-            .map(|item| {
-                let id = item["id"].as_str().context("Invalid project ID")?;
-                if !matches!(item["role"].as_str(), Some("admin" | "member" | "viewer")) {
-                    bail!("Invalid project role");
-                }
-                Ok(Uuid::parse_str(id)?)
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let connection = Connection { http, base, key };
+        let profile = request(&connection, "GET", "/api/v3/me", None).await?.data;
+        let user = &profile["user"];
+        if !user["id"].as_str().is_some_and(is_uuid)
+            || !matches!(user["role"].as_str(), Some("admin" | "member" | "viewer"))
+        {
+            bail!("Invalid verified profile");
+        }
         let connection = Arc::new(connection);
         let mut inner = state
             .inner
@@ -319,7 +288,7 @@ async fn starkbot_connect(
         if let Some((_, cancel)) = inner.stream.take() {
             cancel.cancel();
         }
-        if let Some((_, cancel, _)) = inner.socket.take() {
+        if let Some((cancel, _)) = inner.socket.take() {
             cancel.cancel();
         }
         inner.connection = Some(connection);
@@ -337,7 +306,7 @@ fn starkbot_disconnect(state: State<'_, NativeState>) -> Result<(), String> {
     if let Some((_, cancel)) = inner.stream.take() {
         cancel.cancel();
     }
-    if let Some((_, cancel, _)) = inner.socket.take() {
+    if let Some((cancel, _)) = inner.socket.take() {
         cancel.cancel();
     }
     inner.connection = None;
@@ -375,10 +344,12 @@ fn starkbot_stop_stream(state: State<'_, NativeState>, stream_id: String) -> Res
     }
     Ok(())
 }
+
 #[tauri::command]
 fn starkbot_stream(
     app: tauri::AppHandle,
     state: State<'_, NativeState>,
+    bot_id: Uuid,
     run_id: Uuid,
     after: i64,
     stream_id: String,
@@ -391,14 +362,6 @@ fn starkbot_stream(
         return Err("Invalid stream cursor or subscription ID".into());
     }
     let connection = connection(&state)?;
-    let project = state
-        .inner
-        .lock()
-        .map_err(|_| "Native connection lock failed".to_owned())?
-        .socket
-        .as_ref()
-        .map(|socket| socket.0)
-        .ok_or_else(|| "Select a project first".to_owned())?;
     let cancel = CancellationToken::new();
     {
         let mut inner = state
@@ -411,7 +374,7 @@ fn starkbot_stream(
     }
     tauri::async_runtime::spawn(async move {
         let result =
-            stream_events(&app, &connection, project, run_id, after, &stream_id, &cancel).await;
+            stream_events(&app, &connection, bot_id, run_id, after, &stream_id, &cancel).await;
         let error = if cancel.is_cancelled() {
             None
         } else {
@@ -428,7 +391,7 @@ fn starkbot_stream(
 async fn stream_events(
     app: &tauri::AppHandle,
     connection: &Connection,
-    project: Uuid,
+    bot_id: Uuid,
     run_id: Uuid,
     mut cursor: i64,
     stream_id: &str,
@@ -437,7 +400,7 @@ async fn stream_events(
     let request = connection
         .http
         .get(format!(
-            "{}/api/v2/projects/{project}/runs/{run_id}/events?after={cursor}",
+            "{}/api/v3/bots/{bot_id}/runs/{run_id}/events?after={cursor}",
             connection.base
         ))
         .bearer_auth(&connection.key)
@@ -481,13 +444,9 @@ async fn stream_events(
 async fn starkbot_realtime_connect(
     app: tauri::AppHandle,
     state: State<'_, NativeState>,
-    project_id: Uuid,
 ) -> Result<(), String> {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     let connection = connection(&state)?;
-    if !connection.projects.contains(&project_id) {
-        return Err("Project is not authorized".into());
-    }
     let cancel = CancellationToken::new();
     let (sender, mut receiver) = tokio::sync::mpsc::channel::<String>(64);
     {
@@ -495,18 +454,18 @@ async fn starkbot_realtime_connect(
             .inner
             .lock()
             .map_err(|_| "Native connection lock failed".to_owned())?;
-        if let Some((_, old, _)) = inner.socket.take() {
+        if let Some((old, _)) = inner.socket.take() {
             old.cancel();
         }
         if let Some((_, old)) = inner.stream.take() {
             old.cancel();
         }
-        inner.socket = Some((project_id, cancel.clone(), sender));
+        inner.socket = Some((cancel.clone(), sender));
     }
     let result = async {
         let scheme = if connection.base.starts_with("https:") { "wss" } else { "ws" };
         let authority = connection.base.split_once("://").context("Invalid origin")?.1;
-        let mut request = format!("{scheme}://{authority}/api/v2/projects/{project_id}/realtime").into_client_request()?;
+        let mut request = format!("{scheme}://{authority}/api/v3/realtime").into_client_request()?;
         request.headers_mut().insert("authorization", format!("Bearer {}", connection.key).parse()?);
         let mut config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
         config.max_message_size = Some(1024 * 1024);
@@ -552,7 +511,7 @@ async fn starkbot_realtime_connect(
             }
         }.await;
         if !cancel.is_cancelled() {
-            let mut frame = json!({"type":"disconnected","project_id":project_id});
+            let mut frame = json!({"type":"disconnected"});
             if let Err(error) = result {
                 frame["error"] = json!({"message":error.to_string()});
             }
@@ -581,7 +540,7 @@ fn starkbot_realtime_send(state: State<'_, NativeState>, frame: Value) -> Result
         .inner
         .lock()
         .map_err(|_| "Native connection lock failed".to_owned())?;
-    let (_, cancel, sender) = inner
+    let (cancel, sender) = inner
         .socket
         .as_ref()
         .ok_or_else(|| "Connect realtime first".to_owned())?;
@@ -598,7 +557,7 @@ fn starkbot_realtime_disconnect(state: State<'_, NativeState>) -> Result<(), Str
         .inner
         .lock()
         .map_err(|_| "Native connection lock failed".to_owned())?;
-    if let Some((_, cancel, _)) = inner.socket.take() {
+    if let Some((cancel, _)) = inner.socket.take() {
         cancel.cancel();
     }
     if let Some((_, cancel)) = inner.stream.take() {
@@ -642,7 +601,7 @@ fn main() {
                     if let Some((_, cancel)) = inner.stream.take() {
                         cancel.cancel();
                     }
-                    if let Some((_, cancel, _)) = inner.socket.take() {
+                    if let Some((cancel, _)) = inner.socket.take() {
                         cancel.cancel();
                     }
                     inner.connection = None;
@@ -674,7 +633,7 @@ mod tests {
         }
     }
     #[test]
-    fn bridge_restricts_origins_and_project_routes() {
+    fn bridge_restricts_origins_and_v3_routes() {
         assert!(origin("https://agent.example").is_ok());
         assert!(origin("http://127.0.0.1:8080").is_ok());
         for value in [
@@ -686,84 +645,108 @@ mod tests {
             assert!(origin(value).is_err());
         }
         let id = "11111111-1111-4111-8111-111111111111";
-        let base = format!("/api/v2/projects/{id}");
+        let bot = format!("/api/v3/bots/{id}");
+        let api = "/api/v3";
         for path in [
-            format!("{base}/runs/{id}/trace?after=2&limit=1000"),
-            format!("{base}/sessions/{id}/runs?after={id}"),
-            format!("{base}/channels/{id}/messages?before=2"),
-            format!("{base}/chat/search?q=hello%20world"),
+            "/api/v3/me".to_owned(),
+            "/api/v3/bots".to_owned(),
+            bot.clone(),
+            format!("{bot}/runs/{id}/trace?after=2&limit=1000"),
+            format!("{bot}/sessions/{id}/runs?after={id}"),
+            format!("{bot}/runs/{id}/approvals?after={id}&limit=100"),
+            format!("{bot}/sessions/read-state?after={id}&limit=100"),
+            format!("{bot}/sessions/{id}/read"),
+            format!("{bot}/sessions/{id}/messages?tail=true&limit=100"),
+            format!("{bot}/sessions/{id}/messages?before=123&limit=100"),
+            format!("{bot}/sessions?after={id}&limit=100"),
+            format!("{bot}/sessions"),
+            format!("{bot}/sessions/read-state"),
+            format!("{api}/channels/{id}/messages?before=2"),
+            format!("{bot}/workspace"),
+            format!("{bot}/skills"),
+            format!("{bot}/evals?limit=50"),
+            format!("{bot}/evals/{id}"),
+            format!("{bot}/sessions/{id}/skills"),
+            format!("{bot}/sessions/{id}/todo"),
+            format!("{bot}/sessions/{id}/diff?repo=web"),
+            format!("{api}/invitations"),
+            format!("{api}/channels/{id}/messages?reply_to={id}&limit=100"),
+            format!("{api}/chat/search?q=hello%20world"),
+            format!("{api}/chat/search?q=hello&channel_id={id}&before={id}&limit=100"),
+            format!("{api}/members"),
+            format!("{api}/keys"),
+            format!("{api}/integrations"),
+            format!("{api}/boards/{id}?before={id}&limit=200"),
+            format!("{api}/boards?after={id}&limit=100"),
+            format!("{api}/boards"),
+            format!("{api}/channels?after={id}&limit=100"),
+            format!("{api}/notes/{id}/revisions"),
+            format!("{api}/usage"),
         ] {
             assert!(allow_request("GET", &path).is_ok(), "{path}");
         }
         for path in [
-            format!("{base}/channels/{id}/messages?reply_to={id}&limit=100"),
-            format!("{base}/runs/{id}/approvals?after={id}&limit=100"),
-            format!("{base}/members?after={id}&limit=100"),
-            format!("{base}/boards/{id}?before={id}&limit=200"),
-            format!("{base}/chat/search?q=hello&channel_id={id}&before={id}&limit=100"),
-            format!("{base}/notes/{id}/revisions"),
-            format!("{base}/sessions/read-state?after={id}&limit=100"),
-            format!("{base}/sessions/{id}/read"),
-            format!("{base}/sessions/{id}/messages?tail=true&limit=100"),
-            format!("{base}/sessions/{id}/messages?before=123&limit=100"),
-            base.clone(),
-            format!("/api/v2/projects?after={id}&limit=100"),
-            format!("{base}/sessions?after={id}&limit=100"),
-            format!("{base}/boards?after={id}&limit=100"),
-            format!("{base}/sessions"),
-            format!("{base}/boards"),
-            format!("{base}/sessions/read-state"),
-        ] {
-            assert!(allow_request("GET", &path).is_ok(), "{path}");
-        }
-        for path in [
-            format!("{base}/channels/{id}/messages?reply_to=123"),
-            format!("{base}/runs/{id}/approvals?after=123"),
-            format!("{base}/runs/{id}/approvals?limit=101"),
-            format!("{base}/members?limit=101"),
-            format!("{base}/boards/{id}?before=123"),
-            format!("{base}/chat/search?q=hello&before=123"),
-            format!("{base}/notes/{id}/revisions?token=secret"),
-            format!("{base}/sessions/read-state?after=123"),
-            format!("{base}/sessions/read-state?limit=101"),
-            format!("{base}/sessions/{id}/messages?tail=arbitrary"),
-            format!("{base}/sessions/{id}/messages?before=-1"),
-            format!("{base}/sessions?project_id=invalid"),
-            format!("{base}/boards?project_id=invalid"),
-            format!("{base}/sessions/read-state?project_id=invalid"),
-            format!("{base}/sessions?project_id={id}&project_id={id}"),
-            format!("{base}/boards?project_id={id}&project_id={id}"),
-            format!("{base}/sessions/read-state?project_id={id}&project_id={id}"),
-            format!("{base}/projects/invalid"),
-            format!("{base}/projects/{id}?project_id={id}"),
-            format!("{base}/channels?project_id={id}"),
-            format!("{base}/boards/{id}?project_id={id}"),
-        ] {
-            assert!(allow_request("GET", &path).is_err(), "{path}");
-        }
-        for path in [
+            "/api/v3/me?token=secret".to_owned(),
+            format!("/api/v3/bots?after={id}&limit=100"),
+            format!("/api/v3/bots/invalid/sessions"),
+            format!("{bot}?limit=1"),
+            format!("{bot}/channels"),
+            format!("{bot}/members"),
+            format!("{api}/sessions"),
+            format!("{api}/runs/{id}"),
+            format!("{api}/channels/{id}/messages?reply_to=123"),
+            format!("{bot}/runs/{id}/approvals?after=123"),
+            format!("{bot}/runs/{id}/approvals?limit=101"),
+            format!("{api}/members?limit=100"),
+            format!("{api}/keys?after={id}"),
+            format!("{api}/integrations?limit=1"),
+            format!("{api}/boards/{id}?before=123"),
+            format!("{api}/chat/search?q=hello&before=123"),
+            format!("{api}/notes/{id}/revisions?token=secret"),
+            format!("{bot}/sessions/read-state?after=123"),
+            format!("{bot}/sessions/read-state?limit=101"),
+            format!("{bot}/sessions/{id}/messages?tail=arbitrary"),
+            format!("{bot}/sessions/{id}/messages?before=-1"),
+            format!("{bot}/sessions?bot_id={id}"),
+            format!("{api}/channels?bot_id={id}"),
+            format!("{api}/boards/{id}?bot_id={id}"),
             "/api/v1/sessions".to_owned(),
-            format!("{base}/sessions?token=secret"),
-            format!("{base}/sessions?limit=2&limit=3"),
-            format!("{base}/sessions/{id}/messages?after={id}"),
-            format!("{base}/sessions/../keys"),
-            format!("{base}/sessions#x"),
+            format!("{bot}/sessions?token=secret"),
+            format!("{bot}/sessions?limit=2&limit=3"),
+            format!("{bot}/sessions/{id}/messages?after={id}"),
+            format!("{bot}/sessions/../keys"),
+            format!("{bot}/sessions/%2e%2e/keys"),
+            format!("{bot}/sessions#x"),
+            format!("{api}/realtime"),
+            format!("{bot}/runs/{id}/events"),
             "https://evil.example".to_owned(),
         ] {
             assert!(allow_request("GET", &path).is_err(), "{path}");
         }
-        assert!(allow_request("POST", &format!("{base}/sessions/{id}/release-workspace")).is_ok());
-        assert!(allow_request("POST", &format!("{base}/sessions/{id}/read")).is_ok());
-        assert!(allow_request("DELETE", &format!("{base}/runs/{id}")).is_err());
         for (method, path) in [
-            ("POST", "/api/v2/projects".to_owned()),
-            ("POST", format!("{base}/keys")),
-            ("POST", format!("{base}/invitations")),
-            ("PATCH", format!("{base}/members/{id}")),
-            ("DELETE", format!("{base}/members/{id}")),
-            ("GET", "/api/v2/projects?limit=0".to_owned()),
-            ("GET", "/api/v2/projects?limit=2&limit=3".to_owned()),
-            ("GET", "/api/v2/projects?token=secret".to_owned()),
+            ("POST", format!("{bot}/sessions/{id}/release-workspace")),
+            ("POST", format!("{bot}/sessions/{id}/read")),
+            ("POST", format!("{bot}/sessions/{id}/messages")),
+            ("POST", format!("{bot}/runs/{id}/steer")),
+            ("POST", format!("{bot}/approvals/{id}/resolve")),
+            ("DELETE", format!("{bot}/sessions/{id}/inputs/{id}")),
+            ("PATCH", format!("{bot}/sessions/{id}")),
+            ("POST", format!("{api}/commands")),
+            ("PUT", format!("{api}/policy")),
+            ("DELETE", format!("{api}/integrations/{id}")),
+        ] {
+            assert!(allow_request(method, &path).is_ok(), "{method} {path}");
+        }
+        for (method, path) in [
+            ("DELETE", format!("{bot}/runs/{id}")),
+            ("POST", "/api/v3/bots".to_owned()),
+            ("PATCH", bot.clone()),
+            ("POST", format!("{api}/keys")),
+            ("POST", format!("{api}/invitations")),
+            ("PATCH", format!("{api}/members/{id}")),
+            ("DELETE", format!("{api}/members/{id}")),
+            ("POST", format!("{api}/commands?id={id}")),
+            ("POST", format!("{api}/approvals/{id}/resolve")),
         ] {
             assert!(allow_request(method, &path).is_err(), "{method} {path}");
         }

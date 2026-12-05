@@ -548,6 +548,28 @@ pub fn router() -> Router<AppState> {
         .layer(axum::middleware::map_response(private_response))
 }
 
+#[derive(utoipa::OpenApi)]
+#[openapi(
+    paths(
+        send_code,
+        verify_code,
+        send_magic_link,
+        verify_magic_link,
+        session,
+        sign_out,
+        csrf,
+        sessions,
+        revoke_session,
+        revoke_all_sessions,
+        me,
+        device_start,
+        device_poll,
+        device_approve
+    ),
+    components(schemas(EmailInput, VerifyCode, VerifyMagicLink, DevicePoll, DeviceApprove))
+)]
+pub struct AuthDoc;
+
 fn configured_futureauth(state: &AppState) -> ApiResult<()> {
     if state.config.futureauth_secret_key.is_none() {
         return Err(ApiError::unavailable("FUTUREAUTH_SECRET_KEY is not configured"));
@@ -568,12 +590,22 @@ fn client_hints(headers: &HeaderMap) -> (Option<String>, Option<String>) {
     (ip, agent)
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 struct EmailInput {
     email: String,
 }
 /// Sends a one-time sign-in code to the email. Every syntactically valid address gets a
 /// code; admission is decided after verification.
+#[utoipa::path(
+    post, path="/api/v3/auth/code", request_body=EmailInput,
+    responses(
+        (status=200,description="{\"sent\":true}",body=Value),
+        (status=400,description="A valid email address is required"),
+        (status=403,description="Origin does not match PUBLIC_URL"),
+        (status=503,description="Sign-in not configured or delivery failed")
+    ),
+    tag="Auth"
+)]
 async fn send_code(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -592,11 +624,23 @@ async fn send_code(
         })?;
     Ok(Json(json!({"sent":true})))
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 struct VerifyCode {
     email: String,
     code: String,
 }
+/// Verifies a sign-in code, applies the admission policy and sets the `starkbot_session` cookie.
+#[utoipa::path(
+    post, path="/api/v3/auth/code/verify", request_body=VerifyCode,
+    responses(
+        (status=200,description="{user: {id, email, display_name, role}, csrf_token}; sets the session cookie",body=Value),
+        (status=400,description="Invalid or expired code"),
+        (status=403,description="Not admitted, or Origin does not match PUBLIC_URL"),
+        (status=429,description="Too many failed attempts"),
+        (status=503,description="Sign-in verification unavailable")
+    ),
+    tag="Auth"
+)]
 async fn verify_code(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -615,6 +659,17 @@ async fn verify_code(
         .await;
     signed_in(&state, verified).await
 }
+/// Sends a sign-in link to the email.
+#[utoipa::path(
+    post, path="/api/v3/auth/magic-link", request_body=EmailInput,
+    responses(
+        (status=200,description="{\"sent\":true}",body=Value),
+        (status=400,description="A valid email address is required"),
+        (status=403,description="Origin does not match PUBLIC_URL"),
+        (status=503,description="Sign-in not configured or delivery failed")
+    ),
+    tag="Auth"
+)]
 async fn send_magic_link(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -629,10 +684,21 @@ async fn send_magic_link(
     })?;
     Ok(Json(json!({"sent":true})))
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 struct VerifyMagicLink {
     token: String,
 }
+/// Verifies a sign-in link token, applies the admission policy and sets the session cookie.
+#[utoipa::path(
+    post, path="/api/v3/auth/magic-link/verify", request_body=VerifyMagicLink,
+    responses(
+        (status=200,description="{user: {id, email, display_name, role}, csrf_token}; sets the session cookie",body=Value),
+        (status=400,description="Invalid or expired sign-in link"),
+        (status=403,description="Not admitted, or Origin does not match PUBLIC_URL"),
+        (status=503,description="Sign-in verification unavailable")
+    ),
+    tag="Auth"
+)]
 async fn verify_magic_link(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -703,6 +769,15 @@ async fn user_view(connection: &mut SqliteConnection, principal: &Principal) -> 
     }))
 }
 /// The signed-in user, the credential in use and (browser sessions) the CSRF token.
+#[utoipa::path(
+    get, path="/api/v3/me",
+    responses(
+        (status=200,description="{user: {id, email, display_name, role, created_at}, credential: {kind, scope}, csrf_token}",body=Value),
+        (status=401,description="Authentication required")
+    ),
+    security(("cookie"=[]),("bearer"=[])),
+    tag="Auth"
+)]
 async fn me(State(state): State<AppState>, principal: Principal, headers: HeaderMap) -> ApiResult<Json<Value>> {
     let mut tx = principal.read(&state).await?;
     let user = user_view(&mut tx, &principal).await?;
@@ -717,6 +792,16 @@ async fn me(State(state): State<AppState>, principal: Principal, headers: Header
     })))
 }
 /// The current browser session.
+#[utoipa::path(
+    get, path="/api/v3/auth/session",
+    responses(
+        (status=200,description="{user, session: {id, expires_at}, csrf_token}",body=Value),
+        (status=401,description="Authentication required"),
+        (status=403,description="Browser session required")
+    ),
+    security(("cookie"=[])),
+    tag="Auth"
+)]
 async fn session(State(state): State<AppState>, principal: Principal, headers: HeaderMap) -> ApiResult<Json<Value>> {
     principal.browser()?;
     let mut tx = principal.read(&state).await?;
@@ -733,12 +818,33 @@ async fn session(State(state): State<AppState>, principal: Principal, headers: H
         "csrf_token":csrf_token(&token),
     })))
 }
+/// The CSRF token for the current browser session.
+#[utoipa::path(
+    get, path="/api/v3/auth/csrf",
+    responses(
+        (status=200,description="{csrf_token}",body=Value),
+        (status=401,description="Authentication required"),
+        (status=403,description="Browser session required")
+    ),
+    security(("cookie"=[])),
+    tag="Auth"
+)]
 async fn csrf(principal: Principal, headers: HeaderMap) -> ApiResult<Json<Value>> {
     principal.browser()?;
     let token = cookie(&headers, SESSION_COOKIE).ok_or_else(ApiError::unauthorized)?;
     Ok(Json(json!({"csrf_token":csrf_token(&token)})))
 }
 /// Revokes the current browser session and clears its cookie.
+#[utoipa::path(
+    post, path="/api/v3/auth/sign-out",
+    responses(
+        (status=200,description="{\"signed_out\":true}; clears the session cookie",body=Value),
+        (status=401,description="Authentication required"),
+        (status=403,description="Browser session required")
+    ),
+    security(("cookie"=[])),
+    tag="Auth"
+)]
 async fn sign_out(State(state): State<AppState>, principal: Principal) -> ApiResult<Response> {
     principal.browser()?;
     let mut tx = state.db.write().await?;
@@ -753,6 +859,17 @@ async fn sign_out(State(state): State<AppState>, principal: Principal) -> ApiRes
     response.headers_mut().insert(header::SET_COOKIE, session_cookie(&state, "", 0)?);
     Ok(response)
 }
+/// The caller's browser sessions, newest first (up to 200).
+#[utoipa::path(
+    get, path="/api/v3/auth/sessions",
+    responses(
+        (status=200,description="Sessions: [{id, created_at, expires_at, revoked_at, current}]",body=Value),
+        (status=401,description="Authentication required"),
+        (status=403,description="Browser session required")
+    ),
+    security(("cookie"=[])),
+    tag="Auth"
+)]
 async fn sessions(State(state): State<AppState>, principal: Principal) -> ApiResult<Json<Value>> {
     principal.browser()?;
     let mut tx = principal.read(&state).await?;
@@ -771,6 +888,19 @@ async fn sessions(State(state): State<AppState>, principal: Principal) -> ApiRes
         .collect::<sqlx::Result<Vec<_>>>()?;
     Ok(Json(json!(values)))
 }
+/// Revokes one of the caller's browser sessions.
+#[utoipa::path(
+    delete, path="/api/v3/auth/sessions/{id}",
+    params(("id"=Uuid, Path, description="Session id")),
+    responses(
+        (status=200,description="{\"revoked\":true}",body=Value),
+        (status=401,description="Authentication required"),
+        (status=403,description="Browser session required"),
+        (status=404,description="Session not found")
+    ),
+    security(("cookie"=[])),
+    tag="Auth"
+)]
 async fn revoke_session(
     State(state): State<AppState>,
     principal: Principal,
@@ -790,6 +920,17 @@ async fn revoke_session(
     tx.commit().await?;
     Ok(Json(json!({"revoked":true})))
 }
+/// Revokes every browser session of the caller and clears the cookie.
+#[utoipa::path(
+    post, path="/api/v3/auth/sessions/revoke-all",
+    responses(
+        (status=200,description="{\"revoked\":true}; clears the session cookie",body=Value),
+        (status=401,description="Authentication required"),
+        (status=403,description="Browser session required")
+    ),
+    security(("cookie"=[])),
+    tag="Auth"
+)]
 async fn revoke_all_sessions(State(state): State<AppState>, principal: Principal) -> ApiResult<Response> {
     principal.browser()?;
     let mut tx = principal.write(&state).await?;
@@ -808,6 +949,14 @@ async fn revoke_all_sessions(State(state): State<AppState>, principal: Principal
 
 /// Starts a CLI device login: the user approves `user_code` in the browser at
 /// `verification_uri`, and the device polls with `device_code` until a key is minted.
+#[utoipa::path(
+    post, path="/api/v3/device/start",
+    responses(
+        (status=200,description="{device_code, user_code, verification_uri, expires_in, interval}",body=Value),
+        (status=503,description="PUBLIC_URL not configured")
+    ),
+    tag="Auth"
+)]
 async fn device_start(State(state): State<AppState>) -> ApiResult<Json<Value>> {
     let verification_uri = format!("{}/device", public_url(&state)?);
     let code = random_token();
@@ -826,12 +975,22 @@ async fn device_start(State(state): State<AppState>) -> ApiResult<Json<Value>> {
     Ok(Json(json!({"device_code":code,"user_code":user_code,"verification_uri":verification_uri,
         "expires_in":DEVICE_MINUTES*60,"interval":5})))
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 struct DevicePoll {
     device_code: String,
 }
 /// Pending until approved; then mints the approved key once (90 days), provided the
 /// approver's authority is unchanged.
+#[utoipa::path(
+    post, path="/api/v3/device/poll", request_body=DevicePoll,
+    responses(
+        (status=200,description="{\"status\":\"pending\"} or {status: \"approved\", key (sbe_..., shown once), key_id, scope}",body=Value),
+        (status=400,description="Invalid, expired or consumed device code"),
+        (status=403,description="Approver's authority changed"),
+        (status=429,description="Polled faster than every five seconds (slow_down)")
+    ),
+    tag="Auth"
+)]
 async fn device_poll(State(state): State<AppState>, Json(input): Json<DevicePoll>) -> ApiResult<Json<Value>> {
     if input.device_code.len() > 256 {
         return Err(ApiError::bad("invalid device code"));
@@ -891,13 +1050,24 @@ async fn device_poll(State(state): State<AppState>, Json(input): Json<DevicePoll
     tx.commit().await?;
     Ok(Json(json!({"status":"approved","key":key,"key_id":key_id,"scope":scope})))
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 struct DeviceApprove {
     user_code: String,
     name: Option<String>,
     scope: Option<String>,
 }
 /// Browser session and CSRF required. Approves a key (scope capped by role) for the device.
+#[utoipa::path(
+    post, path="/api/v3/device/approve", request_body=DeviceApprove,
+    responses(
+        (status=200,description="{\"approved\":true}",body=Value),
+        (status=400,description="Invalid, expired or already approved device authorization"),
+        (status=401,description="Authentication required"),
+        (status=403,description="Browser session required or scope exceeds role")
+    ),
+    security(("cookie"=[])),
+    tag="Auth"
+)]
 async fn device_approve(
     State(state): State<AppState>,
     principal: Principal,

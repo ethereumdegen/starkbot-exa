@@ -1,7 +1,7 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
 import type { z } from 'zod';
 import { memberSchema, type ChatMessage } from './models';
-import { useMobileNavigation, useProjectScope } from './state';
+import { useMobileNavigation, useWorkspace } from './state';
 import { serverOrigin } from './transport';
 import './ChatComposer.css';
 
@@ -15,14 +15,14 @@ interface ChatComposerProps {
   onTyping: () => void;
 }
 
-// Memory only: drafts survive temporary unmounts, never cross server/account/project/channel boundaries,
+// Memory only: drafts survive temporary unmounts, never cross server/account/channel boundaries,
 // and disappear on page reload. Updating here on input also covers immediate channel changes.
 const drafts = new Map<string, string>();
 const maxLength = 32000;
 
 export function ChatComposer(props: ChatComposerProps) {
-  const {projectId,me}=useProjectScope();
-  const draftKey = JSON.stringify([serverOrigin(), projectId, me.user.id, props.channelId]);
+  const {me}=useWorkspace();
+  const draftKey = JSON.stringify([serverOrigin(), me.user.id, props.channelId]);
   return <ChannelComposer key={draftKey} {...props} draftKey={draftKey} />;
 }
 
@@ -46,7 +46,7 @@ function ChannelComposer({ channelId, channelName, members, reply, onCancelReply
   const pickerOpen = focused && !composing && mention !== null && signature !== dismissed;
   const options = pickerOpen ? members.map(member => ({
     id: member.id,
-    name: member.display_name || member.email || member.user_id,
+    name: member.display_name || member.email,
   })).filter(member => member.name.toLocaleLowerCase().includes(mention!.query.toLocaleLowerCase())).slice(0, 8) : [];
   const selectedIndex = Math.min(activeIndex, Math.max(0, options.length - 1));
 

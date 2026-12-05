@@ -1,9 +1,9 @@
-//! Project-bound v2 client. `login --device` uses real browser approval;
+//! Single-tenant v3 client. `login --device` uses real browser approval;
 //! `login` otherwise consumes an issued key from STARKBOT_API_KEY or piped
-//! stdin. STARKBOT_PROJECT_ID/--project-id selects a verified project.
-//! Keys and the project profile are saved atomically in a private 0600 file;
-//! credentials are never sent to an overridden origin without a new key.
-//! Create bots (each with its agent project) and manage invitations/keys in the browser at /bots.
+//! stdin and validates it against `/api/v3/me`. Sessions and runs belong to a
+//! bot chosen with `--bot`/STARKBOT_BOT_ID. The URL and key are saved atomically
+//! in a private 0600 file; credentials are never sent to an overridden origin
+//! without a new key. Create bots and manage invitations/keys in the browser.
 //! Watches reconnect from durable event IDs; queued inputs stay separate from the active transcript.
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
@@ -29,9 +29,9 @@ use uuid::Uuid;
 struct Cli {
     #[arg(long, env = "STARKBOT_URL", global = true)]
     url: Option<String>,
-    /// Project selected from your verified memberships; overrides the saved profile.
-    #[arg(long, env = "STARKBOT_PROJECT_ID", global = true)]
-    project_id: Option<Uuid>,
+    /// Bot whose sessions, runs and approvals a command addresses.
+    #[arg(long, env = "STARKBOT_BOT_ID", global = true)]
+    bot: Option<Uuid>,
     #[command(subcommand)]
     command: Command,
 }
@@ -43,12 +43,12 @@ enum Command {
         #[arg(long)]
         device: bool,
     },
-    /// Print your current verified user and project memberships.
+    /// Print your current verified user, role and credential.
     Me,
-    /// List/select projects. Create bots in the browser at SERVER/bots.
-    Project {
+    /// List bots. Create bots in the browser at SERVER/bots.
+    Bot {
         #[command(subcommand)]
-        command: ProjectCommand,
+        command: BotCommand,
     },
     Chat {
         #[command(subcommand)]
@@ -107,15 +107,9 @@ enum Command {
     },
 }
 #[derive(Subcommand)]
-enum ProjectCommand {
-    List {
-        #[arg(long)]
-        after: Option<Uuid>,
-        #[arg(long, default_value_t=50, value_parser=clap::value_parser!(u32).range(1..=100))]
-        limit: u32,
-    },
-    /// Validate and save the project for this server and credential.
-    Select { project: Uuid },
+enum BotCommand {
+    List,
+    Show { bot: Uuid },
 }
 #[derive(Subcommand)]
 enum SessionCommand {
@@ -267,18 +261,16 @@ impl NewSession {
 struct Config {
     url: String,
     api_key: String,
-    project_id: Uuid,
-    profile: Value,
 }
 
 struct Api {
     http: reqwest::Client,
     url: String,
     key: String,
-    project_id: Option<Uuid>,
+    bot: Option<Uuid>,
 }
 impl Api {
-    fn new(url: &str, key: String) -> Result<Self> {
+    fn new(url: &str, key: String, bot: Option<Uuid>) -> Result<Self> {
         Ok(Self {
             http: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
@@ -286,14 +278,14 @@ impl Api {
                 .build()?,
             url: validate_url(url)?,
             key,
-            project_id: None,
+            bot,
         })
     }
-    fn project_path(&self, path: &str) -> Result<String> {
-        let project = self.project_id.context(
-            "Select a project with --project-id or `starkbot project select UUID`; create bots in the browser at /bots",
-        )?;
-        Ok(format!("/api/v2/projects/{project}{path}"))
+    fn bot_path(&self, path: &str) -> Result<String> {
+        let bot = self
+            .bot
+            .context("Choose a bot with --bot or STARKBOT_BOT_ID; see `starkbot bot list`")?;
+        Ok(format!("/api/v3/bots/{bot}{path}"))
     }
     async fn global(
         &self,
@@ -303,39 +295,13 @@ impl Api {
     ) -> Result<Value> {
         Ok(self.response(method, path, body).await?.0)
     }
-    async fn verify(&mut self, selected: Option<Uuid>) -> Result<Value> {
-        let profile = self
-            .global(reqwest::Method::GET, "/api/v2/me", None)
-            .await?;
-        self.bind_profile(&profile, selected)?;
+    async fn verify(&self) -> Result<Value> {
+        let profile = self.get("/api/v3/me").await?;
+        check_profile(&profile)?;
         Ok(profile)
     }
-    fn bind_profile(&mut self, profile: &Value, selected: Option<Uuid>) -> Result<()> {
-        let projects = profile["projects"]
-            .as_array()
-            .context("Invalid project membership profile")?;
-        let project = selected.or_else(|| {
-            (projects.len() == 1)
-                .then(|| {
-                    projects[0]["id"]
-                        .as_str()
-                        .and_then(|id| Uuid::parse_str(id).ok())
-                })
-                .flatten()
-        });
-        if let Some(project) = project {
-            if !projects.iter().any(|item| {
-                item["id"].as_str() == Some(project.to_string().as_str())
-                    && matches!(item["role"].as_str(), Some("admin" | "member" | "viewer"))
-            }) {
-                bail!("Credential is not authorized for the selected project");
-            }
-            self.project_id = Some(project);
-        }
-        Ok(())
-    }
     async fn command(&self, operation: &str, resource_id: Uuid, payload: Value) -> Result<Value> {
-        self.post("/commands", json!({"id":Uuid::new_v4(),"operation":operation,"resource_id":resource_id,"payload":payload})).await
+        self.post("/api/v3/commands", json!({"id":Uuid::new_v4(),"operation":operation,"resource_id":resource_id,"payload":payload})).await
     }
     async fn response(
         &self,
@@ -375,29 +341,22 @@ impl Api {
         Ok((value, next_cursor))
     }
     async fn get(&self, path: &str) -> Result<Value> {
-        Ok(self
-            .response(reqwest::Method::GET, &self.project_path(path)?, None)
-            .await?
-            .0)
-    }
-    fn save_project(&self, project: Uuid, profile: &Value) -> Result<()> {
-        save_config(&Config {
-            url: self.url.clone(),
-            api_key: self.key.clone(),
-            profile: profile.clone(),
-            project_id: project,
-        })
+        Ok(self.response(reqwest::Method::GET, path, None).await?.0)
     }
     async fn post(&self, path: &str, body: Value) -> Result<Value> {
         Ok(self
-            .response(reqwest::Method::POST, &self.project_path(path)?, Some(body))
+            .response(reqwest::Method::POST, path, Some(body))
+            .await?
+            .0)
+    }
+    async fn patch(&self, path: &str, body: Value) -> Result<Value> {
+        Ok(self
+            .response(reqwest::Method::PATCH, path, Some(body))
             .await?
             .0)
     }
     async fn page(&self, path: &str) -> Result<Value> {
-        let (value, cursor) = self
-            .response(reqwest::Method::GET, &self.project_path(path)?, None)
-            .await?;
+        let (value, cursor) = self.response(reqwest::Method::GET, path, None).await?;
         if let Some(cursor) = cursor {
             eprintln!("Next cursor: {cursor} (use --after)");
         }
@@ -413,7 +372,7 @@ impl Api {
                 page_path.push_str(&format!("&after={cursor}"));
             }
             let (value, next) = self
-                .response(reqwest::Method::GET, &self.project_path(&page_path)?, None)
+                .response(reqwest::Method::GET, &page_path, None)
                 .await?;
             let Value::Array(page) = value else {
                 bail!("Expected paginated array");
@@ -432,7 +391,7 @@ impl Api {
     }
     async fn run(&self, id: Uuid) -> Result<Run> {
         Ok(serde_json::from_value(
-            self.get(&format!("/runs/{id}")).await?,
+            self.get(&self.bot_path(&format!("/runs/{id}"))?).await?,
         )?)
     }
 
@@ -447,7 +406,7 @@ impl Api {
                 .get(format!(
                     "{}{}",
                     self.url,
-                    self.project_path(&format!("/runs/{id}/events?after={cursor}"))?
+                    self.bot_path(&format!("/runs/{id}/events?after={cursor}"))?
                 ))
                 .bearer_auth(&self.key)
                 .header("Accept", "text/event-stream")
@@ -514,7 +473,7 @@ impl Api {
                     // from the cursor before exiting, using the durable JSON trace endpoint.
                     loop {
                         let events: Vec<Event> = serde_json::from_value(
-                            self.get(&format!("/runs/{id}/trace?after={cursor}&limit=1000"))
+                            self.get(&self.bot_path(&format!("/runs/{id}/trace?after={cursor}&limit=1000"))?)
                                 .await?,
                         )?;
                         let count = events.len();
@@ -629,7 +588,7 @@ fn load_config() -> Result<Option<Config>> {
         }
     }
     let config = serde_json::from_slice(&fs::read(path)?).context(
-        "Invalid client config; log in again with a new project key using `starkbot login`",
+        "Invalid client config; log in again with `starkbot login`",
     )?;
     Ok(Some(config))
 }
@@ -672,22 +631,32 @@ fn load_config() -> Result<Option<Config>> {
 #[cfg(not(unix))]
 fn save_config(_: &Config) -> Result<()> {
     bail!(
-        "Secure persisted login requires Unix permissions; use STARKBOT_API_KEY, STARKBOT_PROJECT_ID and STARKBOT_URL on this platform"
+        "Secure persisted login requires Unix permissions; use STARKBOT_API_KEY and STARKBOT_URL on this platform"
     )
 }
 fn print_json(value: &Value) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(value)?);
     Ok(())
 }
+/// `/api/v3/me` must name a user holding one of the instance roles.
+fn check_profile(profile: &Value) -> Result<()> {
+    if !matches!(
+        profile["user"]["role"].as_str(),
+        Some("admin" | "member" | "viewer")
+    ) {
+        bail!("Invalid user profile");
+    }
+    Ok(())
+}
 
 /// Device credentials are obtained only from the real server approval flow;
 /// neither the browser URL nor polling output contains a bearer credential.
 async fn device_key(url: &str) -> Result<String> {
-    let api = Api::new(url, String::new())?;
+    let api = Api::new(url, String::new(), None)?;
     let start = api
         .global(
             reqwest::Method::POST,
-            "/api/v2/device/start",
+            "/api/v3/device/start",
             Some(json!({})),
         )
         .await?;
@@ -725,7 +694,7 @@ async fn device_key(url: &str) -> Result<String> {
         let poll = api
             .global(
                 reqwest::Method::POST,
-                "/api/v2/device/poll",
+                "/api/v3/device/poll",
                 Some(json!({"device_code":code})),
             )
             .await?;
@@ -773,22 +742,16 @@ async fn main() -> Result<()> {
         if key.is_empty() || key.chars().any(char::is_whitespace) {
             bail!("Expected one nonempty API key");
         }
-        let mut api = Api::new(&url, key.clone())?;
+        let api = Api::new(&url, key.clone(), None)?;
         let profile = api
-            .verify(cli.project_id)
+            .verify()
             .await
             .context("Login authentication failed; config was not changed")?;
-        let project_id = api
-            .project_id
-            .context("No authorized project; create a bot in the browser at /bots")?;
-        save_config(&Config {
-            url,
-            api_key: key,
-            profile,
-            project_id,
-        })?;
+        save_config(&Config { url, api_key: key })?;
         eprintln!(
-            "Authenticated for project {project_id}. Saved permission-restricted client config."
+            "Authenticated as {} ({}). Saved permission-restricted client config.",
+            profile["user"]["email"].as_str().unwrap_or("unknown"),
+            profile["user"]["role"].as_str().unwrap_or("unknown"),
         );
         return Ok(());
     }
@@ -802,17 +765,6 @@ async fn main() -> Result<()> {
         .url
         .or_else(|| config.as_ref().map(|c| c.url.clone()))
         .unwrap_or_else(|| "http://127.0.0.1:8080".into());
-    let selected = match &cli.command {
-        Command::Project {
-            command: ProjectCommand::Select { project },
-        } => Some(*project),
-        _ => cli.project_id.or_else(|| {
-            config
-                .as_ref()
-                .filter(|c| c.url == url)
-                .map(|c| c.project_id)
-        }),
-    };
     let key = environment_key
         .or_else(|| {
             config
@@ -821,41 +773,25 @@ async fn main() -> Result<()> {
                 .map(|c| c.api_key.clone())
         })
         .context("Not logged in: use starkbot login --url URL, or STARKBOT_API_KEY")?;
-    let mut api = Api::new(&url, key)?;
-    let profile = api.verify(selected).await?;
+    let api = Api::new(&url, key, cli.bot)?;
     let value = match cli.command {
         Command::Login { .. } => unreachable!(),
-        Command::Me => profile,
-        Command::Project { command } => match command {
-            ProjectCommand::List { after, limit } => {
-                let mut path = format!("/api/v2/projects?limit={limit}");
-                if let Some(after) = after {
-                    path.push_str(&format!("&after={after}"));
-                }
-                api.global(reqwest::Method::GET, &path, None).await?
-            }
-            ProjectCommand::Select { project } => {
-                let value = api
-                    .global(
-                        reqwest::Method::GET,
-                        &format!("/api/v2/projects/{project}"),
-                        None,
-                    )
-                    .await?;
-                api.verify(Some(project)).await?;
-                api.save_project(project, &profile)?;
-                value
-            }
+        Command::Me => api.verify().await?,
+        Command::Bot { command } => match command {
+            BotCommand::List => api.get("/api/v3/bots").await?,
+            BotCommand::Show { bot } => api.get(&format!("/api/v3/bots/{bot}")).await?,
         },
         Command::Chat { command } => match command {
             ChatCommand::Channels { after, limit } => {
-                let mut path = format!("/channels?limit={limit}");
+                let mut path = format!("/api/v3/channels?limit={limit}");
                 if let Some(after) = after {
                     path.push_str(&format!("&after={after}"));
                 }
                 api.get(&path).await?
             }
-            ChatCommand::Show { channel } => api.get(&format!("/channels/{channel}")).await?,
+            ChatCommand::Show { channel } => {
+                api.get(&format!("/api/v3/channels/{channel}")).await?
+            }
             ChatCommand::Send {
                 channel,
                 message,
@@ -874,12 +810,12 @@ async fn main() -> Result<()> {
                         .query()
                         .context("Missing encoded query")?
                         .to_owned();
-                api.get(&format!("/chat/search?{query}")).await?
+                api.get(&format!("/api/v3/chat/search?{query}")).await?
             }
         },
         Command::Task { command } => match command {
             TaskCommand::Boards { after, limit } => {
-                let mut path = format!("/boards?limit={limit}");
+                let mut path = format!("/api/v3/boards?limit={limit}");
                 if let Some(after) = after {
                     path.push_str(&format!("&after={after}"));
                 }
@@ -890,13 +826,13 @@ async fn main() -> Result<()> {
                 before,
                 limit,
             } => {
-                let mut path = format!("/boards/{board}?limit={limit}");
+                let mut path = format!("/api/v3/boards/{board}?limit={limit}");
                 if let Some(before) = before {
                     path.push_str(&format!("&before={before}"));
                 }
                 api.get(&path).await?
             }
-            TaskCommand::Show { note } => api.get(&format!("/notes/{note}")).await?,
+            TaskCommand::Show { note } => api.get(&format!("/api/v3/notes/{note}")).await?,
             TaskCommand::Create { board, title, body } => {
                 api.command(
                     "note.create",
@@ -906,7 +842,7 @@ async fn main() -> Result<()> {
                 .await?
             }
             TaskCommand::Comment { note, message } => {
-                let task = api.get(&format!("/notes/{note}")).await?;
+                let task = api.get(&format!("/api/v3/notes/{note}")).await?;
                 let board = task["note"]["board_id"]
                     .as_str()
                     .context("Task has no board")?;
@@ -921,75 +857,78 @@ async fn main() -> Result<()> {
         Command::Session { command } => match command {
             SessionCommand::New(args) => {
                 let body = args.into_request();
-                api.post("/sessions", serde_json::to_value(body)?).await?
+                api.post(&api.bot_path("/sessions")?, serde_json::to_value(body)?)
+                    .await?
             }
             SessionCommand::List { limit, after } => {
-                let mut path = format!("/sessions?limit={limit}");
+                let mut path = api.bot_path(&format!("/sessions?limit={limit}"))?;
                 if let Some(after) = after {
                     path.push_str(&format!("&after={after}"));
                 }
                 api.page(&path).await?
             }
-            SessionCommand::Show { session } => api.get(&format!("/sessions/{session}")).await?,
+            SessionCommand::Show { session } => {
+                api.get(&api.bot_path(&format!("/sessions/{session}"))?)
+                    .await?
+            }
             SessionCommand::Runs { session } => {
-                api.all(&format!("/sessions/{session}/runs")).await?
+                api.all(&api.bot_path(&format!("/sessions/{session}/runs"))?)
+                    .await?
             }
             SessionCommand::Messages { session } => {
-                api.all(&format!("/sessions/{session}/messages")).await?
+                api.all(&api.bot_path(&format!("/sessions/{session}/messages"))?)
+                    .await?
             }
             SessionCommand::Rename { session, title } => {
-                api.response(
-                    reqwest::Method::PATCH,
-                    &api.project_path(&format!("/sessions/{session}"))?,
-                    Some(json!({"title":title})),
+                api.patch(
+                    &api.bot_path(&format!("/sessions/{session}"))?,
+                    json!({"title":title}),
                 )
                 .await?
-                .0
             }
             SessionCommand::Configure {
                 session,
                 provider,
                 model,
             } => {
-                api.response(
-                    reqwest::Method::PATCH,
-                    &api.project_path(&format!("/sessions/{session}"))?,
-                    Some(json!({"provider":provider,"model":model})),
+                api.patch(
+                    &api.bot_path(&format!("/sessions/{session}"))?,
+                    json!({"provider":provider,"model":model}),
                 )
                 .await?
-                .0
             }
             SessionCommand::Archive { session, restore } => {
-                api.response(
-                    reqwest::Method::PATCH,
-                    &api.project_path(&format!("/sessions/{session}"))?,
-                    Some(json!({"archived":!restore})),
+                api.patch(
+                    &api.bot_path(&format!("/sessions/{session}"))?,
+                    json!({"archived":!restore}),
                 )
                 .await?
-                .0
             }
             SessionCommand::Queue { session, message } => {
                 api.post(
-                    &format!("/sessions/{session}/inputs"),
+                    &api.bot_path(&format!("/sessions/{session}/inputs"))?,
                     json!({"message":message}),
                 )
                 .await?
             }
             SessionCommand::Inputs { session } => {
-                api.get(&format!("/sessions/{session}/inputs")).await?
+                api.get(&api.bot_path(&format!("/sessions/{session}/inputs"))?)
+                    .await?
             }
             SessionCommand::RemoveInput { session, input } => {
-                api.response(
+                api.global(
                     reqwest::Method::DELETE,
-                    &api.project_path(&format!("/sessions/{session}/inputs/{input}"))?,
+                    &api.bot_path(&format!("/sessions/{session}/inputs/{input}"))?,
                     None,
                 )
                 .await?
-                .0
             }
             SessionCommand::ReleaseWorkspace { session } => {
-                api.post(&format!("/sessions/{session}/release-workspace"), json!({}))
-                    .await?
+                api.post(
+                    &api.bot_path(&format!("/sessions/{session}/release-workspace"))?,
+                    json!({}),
+                )
+                .await?
             }
         },
         Command::Send {
@@ -999,7 +938,7 @@ async fn main() -> Result<()> {
         } => {
             let value = api
                 .post(
-                    &format!("/sessions/{session}/messages"),
+                    &api.bot_path(&format!("/sessions/{session}/messages"))?,
                     json!({"message": message,"command_id":Uuid::new_v4()}),
                 )
                 .await?;
@@ -1011,31 +950,42 @@ async fn main() -> Result<()> {
             value
         }
         Command::Watch { run, after, json } => return api.watch(run, after, json).await,
-        Command::Status { run } => api.get(&format!("/runs/{run}")).await?,
+        Command::Status { run } => api.get(&api.bot_path(&format!("/runs/{run}"))?).await?,
         Command::Steer { run, message } => {
             api.post(
-                &format!("/runs/{run}/steer"),
+                &api.bot_path(&format!("/runs/{run}/steer"))?,
                 json!({"message": message,"command_id":Uuid::new_v4()}),
             )
             .await?
         }
-        Command::Cancel { run } => api.post(&format!("/runs/{run}/cancel"), json!({})).await?,
-        Command::Reconcile { run } => {
-            api.post(&format!("/runs/{run}/reconcile"), json!({}))
+        Command::Cancel { run } => {
+            api.post(&api.bot_path(&format!("/runs/{run}/cancel"))?, json!({}))
                 .await?
         }
-        Command::Approvals { run } => api.get(&format!("/runs/{run}/approvals")).await?,
+        Command::Reconcile { run } => {
+            api.post(&api.bot_path(&format!("/runs/{run}/reconcile"))?, json!({}))
+                .await?
+        }
+        Command::Approvals { run } => {
+            api.get(&api.bot_path(&format!("/runs/{run}/approvals"))?)
+                .await?
+        }
         Command::Approve { approval, reject } => {
             api.post(
-                &format!("/approvals/{approval}/resolve"),
+                &api.bot_path(&format!("/approvals/{approval}/resolve"))?,
                 json!({"approved": !reject}),
             )
             .await?
         }
-        Command::Diff { session } => api.get(&format!("/sessions/{session}/diff")).await?,
-        Command::Trace { run, after } => {
-            api.get(&format!("/runs/{run}/trace?after={after}&limit=1000"))
+        Command::Diff { session } => {
+            api.get(&api.bot_path(&format!("/sessions/{session}/diff"))?)
                 .await?
+        }
+        Command::Trace { run, after } => {
+            api.get(&api.bot_path(&format!(
+                "/runs/{run}/trace?after={after}&limit=1000"
+            ))?)
+            .await?
         }
     };
     print_json(&value)
@@ -1058,7 +1008,7 @@ mod tests {
         else {
             panic!("Expected new session command");
         };
-        (cli.project_id, args.into_request())
+        (cli.bot, args.into_request())
     }
 
     #[test]
@@ -1113,47 +1063,54 @@ mod tests {
     }
 
     #[test]
-    fn project_selection_is_global_and_profile_has_no_parent_tenant() {
-        let project = "11111111-1111-4111-8111-111111111111";
-        let (selected, _) = new_session(&["--project-id", project]);
-        assert_eq!(selected, Some(Uuid::parse_str(project).unwrap()));
-        let profile: Config = serde_json::from_value(json!({
-            "url":"https://agent.example", "api_key":"test-only", "profile":{}, "project_id":project,
-        })).unwrap();
-        assert_eq!(profile.project_id, Uuid::parse_str(project).unwrap());
-    }
-
-    #[test]
-    fn project_profile_binding_rejects_foreign_authority_and_removed_roles() {
-        let project = Uuid::new_v4();
-        let foreign = Uuid::new_v4();
-        let mut api = Api::new("https://agent.example", "test-only".into()).unwrap();
-        let profile = json!({"user":{"id":Uuid::new_v4()},"projects":[{"id":project,"name":"Test","role":"viewer"}],"csrf_token":null});
-        api.bind_profile(&profile, None).unwrap();
-        assert_eq!(api.project_id, Some(project));
+    fn bot_selection_is_global_and_profile_holds_only_url_and_key() {
+        let bot = "11111111-1111-4111-8111-111111111111";
+        let (selected, _) = new_session(&["--bot", bot]);
+        assert_eq!(selected, Some(Uuid::parse_str(bot).unwrap()));
+        let api = Api::new("https://agent.example", "test-only".into(), selected).unwrap();
         assert_eq!(
-            api.project_path("/sessions").unwrap(),
-            format!("/api/v2/projects/{project}/sessions")
+            api.bot_path("/sessions").unwrap(),
+            format!("/api/v3/bots/{bot}/sessions")
         );
-        assert!(api.bind_profile(&profile, Some(foreign)).is_err());
-        let invalid = json!({"projects":[{"id":project,"role":"owner"}]});
-        assert!(api.bind_profile(&invalid, Some(project)).is_err());
-        assert!(api.bind_profile(&json!({"projects":null}), None).is_err());
+        let unbound = Api::new("https://agent.example", "test-only".into(), None).unwrap();
+        assert!(unbound.bot_path("/sessions").is_err());
+        let profile: Config = serde_json::from_value(
+            json!({"url":"https://agent.example", "api_key":"test-only"}),
+        )
+        .unwrap();
+        assert_eq!(profile.url, "https://agent.example");
+        assert!(
+            serde_json::from_value::<Config>(json!({
+                "url":"https://agent.example", "api_key":"test-only", "project_id":bot, "profile":{},
+            }))
+            .is_err(),
+            "legacy project profiles are rejected"
+        );
     }
 
     #[test]
-    fn project_creation_and_parent_scope_are_not_key_commands() {
-        assert!(Cli::try_parse_from(["starkbot", "project", "create", "Tenant"]).is_err());
+    fn profile_requires_an_instance_role() {
+        for role in ["admin", "member", "viewer"] {
+            check_profile(&json!({"user":{"id":Uuid::new_v4(),"role":role},"credential":{"kind":"api_key","scope":"read"}})).unwrap();
+        }
+        assert!(check_profile(&json!({"user":{"role":"owner"}})).is_err());
+        assert!(check_profile(&json!({"user":null})).is_err());
+    }
+
+    #[test]
+    fn project_and_parent_scope_commands_are_gone() {
+        assert!(Cli::try_parse_from(["starkbot", "project", "list"]).is_err());
         assert!(
             Cli::try_parse_from([
                 "starkbot",
-                "--org",
+                "--project-id",
                 "11111111-1111-4111-8111-111111111111",
                 "me"
             ])
             .is_err()
         );
         assert!(Cli::try_parse_from(["starkbot", "org"]).is_err());
+        assert!(Cli::try_parse_from(["starkbot", "bot", "list"]).is_ok());
         assert!(validate_url("https://agent.example/steal").is_err());
         assert!(validate_url("https://token@agent.example").is_err());
     }

@@ -18,7 +18,6 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use uuid::Uuid;
 
 /// Spice's outer timeout leaves room for cancellation, trace download and archiving.
 const OUTER_TIMEOUT_MARGIN: Duration = Duration::from_secs(120);
@@ -61,7 +60,7 @@ pub struct SuiteArgs {
     pub baseline: Option<PathBuf>,
     pub live: bool,
     pub cases: Vec<String>,
-    /// Upload progress and results to the target's eval-runs API (bot Evals page).
+    /// Upload progress and results to the target bot's evals API (bot Evals page).
     pub upload: bool,
 }
 
@@ -118,31 +117,6 @@ fn spice_case(case: &ResolvedCase) -> TestCase {
         builder = builder.expect_judge_threshold(&case.id, 1.0);
     }
     builder.build()
-}
-
-async fn agent_project(url: &str, key: &str, bot: Uuid) -> Result<Uuid> {
-    let response = reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?
-        .get(format!("{}/api/v2/bots/{bot}", url.trim_end_matches('/')))
-        .bearer_auth(key)
-        .send()
-        .await
-        .context("reach target.url")?;
-    match response.status().as_u16() {
-        200 => {}
-        401 => bail!("target rejected the API key (expired, revoked or malformed)"),
-        404 => bail!(
-            "bot {bot} is not visible to this key; create the key on that bot's API keys page"
-        ),
-        status => bail!("GET /api/v2/bots/{bot}: HTTP {status}"),
-    }
-    let bot: Value = response.json().await?;
-    bot["agent_project"]["id"]
-        .as_str()
-        .and_then(|id| Uuid::parse_str(id).ok())
-        .context("bot response lacks agent_project.id")
 }
 
 fn private_directory(path: &Path) -> Result<()> {
@@ -260,10 +234,13 @@ pub async fn run(args: SuiteArgs) -> Result<()> {
         .map(|path| SuiteReport::load_from_file(path))
         .transpose()
         .context("--baseline must be a readable report.json from an earlier run")?;
-    let project_id = agent_project(&config.target.url, &key, config.target.bot_id).await?;
-    let api = HttpApi::new(config.target.url.clone(), key, project_id).await?;
+    let api = HttpApi::new(config.target.url.clone(), key).await?;
+    let bot = config.target.bot_id;
+    api.request::<Value>("GET", &format!("/bots/{bot}"), None)
+        .await
+        .with_context(|| format!("bot {bot} is not on the target instance"))?;
 
-    let target = json!({"url": config.target.url, "bot_id": config.target.bot_id, "agent_project_id": project_id});
+    let target = json!({"url": config.target.url, "bot_id": bot});
     private_directory(&args.output)?;
     fs::create_dir(args.output.join("traces"))?;
     write_json(
@@ -278,7 +255,7 @@ pub async fn run(args: SuiteArgs) -> Result<()> {
         move || progress(&suite, &target, &cases, &ledger)
     };
     let reporter = if args.upload {
-        Reporter::start(api.clone(), &config.name, &progress())
+        Reporter::start(api.clone(), bot, &config.name, &progress())
             .await
             .map(Arc::new)
     } else {

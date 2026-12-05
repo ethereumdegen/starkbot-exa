@@ -1,63 +1,63 @@
-# Paid organization control plane. Apply only after backing up and draining legacy
-# work. Provision the restricted runtime DB role with admin-key first; DATABASE_URL
-# must NOT be the database owner. Configure genuine Google OAuth callback access.
+# starkbot-exa on Render: the prebuilt image plus a persistent disk at /data (database,
+# generated keys, backups). See docs/hosting.md ("Render").
+#
+# Cost: a persistent disk needs a paid instance. 0.5c-512mb is $7/month, the disk
+# $0.25/GB/month (1 GB here, growable later, never shrinkable): about $7.25/month plus
+# any workspace plan fee (render.com/pricing, checked 2026-12).
+# One instance only: SQLite has a single writer, and a service with a disk cannot scale
+# out. Deploys stop the old instance before starting the new one (a few seconds of
+# downtime), because a disk attaches to one instance at a time.
+# The image does not redeploy by itself when a new tag is pushed: deploy manually, from a
+# deploy hook, or pin `image.url` to an immutable single-tenant-<sha10> tag and edit it.
 services:
   - type: web
     name: starkbot-exa
-    runtime: docker
+    runtime: image
+    image:
+      url: ghcr.io/ethereumdegen/starkbot-exa:single-tenant
     plan: 0.5c-512mb
     region: oregon
     numInstances: 1
-    dockerfilePath: ./Dockerfile
-    dockerContext: .
-    dockerCommand: /usr/local/bin/web
-    preDeployCommand: /usr/local/bin/migrate
-    healthCheckPath: /health/live
-    autoDeployTrigger: "off"
+    healthCheckPath: /health/ready
+    disk:
+      name: starkbot-data
+      mountPath: /data
+      sizeGB: 1
     envVars:
-      - key: DATABASE_URL
+      # PUBLIC_URL is not needed: it falls back to RENDER_EXTERNAL_URL
+      # (https://<service>.onrender.com). Add it with the exact origin when you attach a
+      # custom domain.
+      - key: FUTUREAUTH_SECRET_KEY
         sync: false
-      - key: MIGRATION_DATABASE_URL
-        fromDatabase:
-          name: starkbot-exa-db
-          property: connectionString
-      - key: REDIS_URL
-        fromService:
-          type: keyvalue
-          name: starkbot-exa-realtime
-          property: connectionString
-      - key: GOOGLE_CLIENT_ID
+      - key: ADMIN_EMAILS
         sync: false
-      - key: GOOGLE_CLIENT_SECRET
+      - key: ALLOWED_EMAIL_DOMAINS
         sync: false
+      # Kept by Render (base64 of 32 random bytes), so they survive the loss of the disk
+      # and Litestream needs nothing more. Never change them after the first boot:
+      # connection secrets and Secrets Store values are encrypted with them.
       - key: INTEGRATION_ENCRYPTION_KEY
         generateValue: true
       - key: SECRET_STORE_ENCRYPTION_KEY
         generateValue: true
-      - key: HOST
-        value: 0.0.0.0
+      - key: DATA_DIR
+        value: /data
       - key: RUST_LOG
         value: info
       - key: BUILDR_BASE_URL
         value: https://buildr.space
-      # Model/Buildr credentials are configured per organization in Settings.
       - key: OPENAI_BASE_URL
         value: https://api.openai.com/v1
       - key: ANTHROPIC_BASE_URL
         value: https://api.anthropic.com/v1
-  - type: keyvalue
-    name: starkbot-exa-realtime
-    region: oregon
-    plan: 256mb
-    ipAllowList: []
-    maxmemoryPolicy: allkeys-lru
-    persistenceMode: "off"
-
-databases:
-  - name: starkbot-exa-db
-    plan: 0.1c-256mb
-    region: oregon
-    databaseName: starkbot_exa
-    user: starkbot
-    postgresMajorVersion: "17"
-    ipAllowList: []
+      # Optional Litestream replication to S3-compatible storage (leave empty to disable).
+      - key: LITESTREAM_REPLICA_URL
+        sync: false
+      - key: LITESTREAM_ACCESS_KEY_ID
+        sync: false
+      - key: LITESTREAM_SECRET_ACCESS_KEY
+        sync: false
+      - key: LITESTREAM_ENDPOINT
+        sync: false
+      - key: LITESTREAM_REGION
+        sync: false

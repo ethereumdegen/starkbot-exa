@@ -3,7 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 
 export type Data = Record<string, unknown>;
-const frameSchema = z.object({type:z.string(),project_id:z.string().optional(),message:z.string().optional(),resource_id:z.string().optional(),error:z.object({message:z.string()}).optional(),event:z.object({id:z.string(),project_id:z.string(),stream:z.enum(['project','channel','board','session']),resource_id:z.string(),position:z.string().regex(/^\d+$/),kind:z.string(),data:z.record(z.unknown())}).optional()}).passthrough();
+const frameSchema = z.object({type:z.string(),message:z.string().optional(),stream:z.string().optional(),resource_id:z.string().optional(),error:z.union([z.string(),z.object({message:z.string()})]).optional(),event:z.object({id:z.string(),stream:z.enum(['instance','bot','channel','board','session']),resource_id:z.string(),position:z.string().regex(/^\d+$/),kind:z.string(),data:z.record(z.unknown())}).optional()}).passthrough();
 type Frame = z.infer<typeof frameSchema>;
 export const native = '__TAURI_INTERNALS__' in window;
 let csrf = '';
@@ -23,7 +23,7 @@ function nativeFailure(reason:unknown):never {
 export function api<T>(path: string, method: string, body: unknown, signal: AbortSignal | undefined, schema: z.ZodType<T,z.ZodTypeDef,unknown>, onCursor?: (cursor:string|null)=>void): Promise<T>;
 export function api(path: string, method?: string, body?: unknown, signal?: AbortSignal, schema?: undefined, onCursor?: (cursor:string|null)=>void): Promise<unknown>;
 export async function api(path: string, method = 'GET', body?: unknown, signal?: AbortSignal, schema?: z.ZodType<unknown,z.ZodTypeDef,unknown>, onCursor?: (cursor:string|null)=>void): Promise<unknown> {
-  if (!path.startsWith('/api/v2/') && !path.startsWith('/auth/')) throw new Error('Unsupported API route');
+  if (!path.startsWith('/api/v3/')) throw new Error('Unsupported API route');
   const query=new URL(path,location.origin).searchParams;
   const previous=path.includes('/messages?')&&(query.get('tail')==='true'||query.has('before'));
   if (native) {
@@ -32,8 +32,9 @@ export async function api(path: string, method = 'GET', body?: unknown, signal?:
     onCursor?.((previous?response.prev_cursor:response.next_cursor) || null);
     return schema ? schema.parse(response.data) : response.data;
   }
-  if (!['GET', 'HEAD'].includes(method) && !csrf && path !== '/auth/logout') {
-    const response = await fetch('/api/v2/auth/csrf', { credentials: 'same-origin', signal });
+  // Signed-out sign-in requests have no session (and so no CSRF token) to fetch.
+  if (!['GET', 'HEAD'].includes(method) && !csrf && !/^\/api\/v3\/auth\/(code|magic-link)(\/verify)?$/.test(path)) {
+    const response = await fetch('/api/v3/auth/csrf', { credentials: 'same-origin', signal });
     if (response.ok) setCsrf(z.object({csrf_token:z.string()}).parse(await response.json()).csrf_token);
   }
   const response = await fetch(path, { method, credentials: 'same-origin', signal, headers: { 'Accept': 'application/json', ...(body === undefined ? {} : {'Content-Type': 'application/json'}), ...(csrf ? {'X-CSRF-Token': csrf} : {}) }, body: body === undefined ? undefined : JSON.stringify(body) });
@@ -51,15 +52,17 @@ export async function nativeConnect(baseUrl: string, apiKey: string) {
 }
 export async function disconnect() {
   if (native) await invoke('starkbot_disconnect');
-  else await api('/auth/logout', 'POST', {});
+  else await api('/api/v3/auth/sign-out', 'POST', {}).catch(reason => { if (!(reason instanceof ApiError && reason.status === 401)) throw reason; });
   connectedOrigin = window.location.origin;
   setCsrf();
 }
 export function errorText(error: unknown): string { return error instanceof Error ? error.message : String(error); }
 export function position(value: unknown): bigint { return typeof value === 'string' && /^\d+$/.test(value) ? BigInt(value) : 0n; }
 export function uuid() { return crypto.randomUUID(); }
-export type Stream = 'project' | 'channel' | 'board' | 'session';
-export type Envelope = {id: string; project_id: string; stream: Stream; resource_id: string; position: string; kind: string; data: Data};
+/** `instance` (resource: the nil UUID; members, bots, channels, boards), `bot` (a bot's Agent Chat activity), a channel, a board, a session. */
+export type Stream = 'instance' | 'bot' | 'channel' | 'board' | 'session';
+export const INSTANCE = '00000000-0000-0000-0000-000000000000';
+export type Envelope = {id: string; stream: Stream; resource_id: string; position: string; kind: string; data: Data};
 type Subscription = {stream: Stream; id: string; cursor: string; handlers: Set<(event?: Envelope) => Promise<void>>; chain: Promise<void>};
 let nativeClosing:Promise<unknown>=Promise.resolve();
 
@@ -74,7 +77,7 @@ export class Realtime {
   private timer?: number;
   private generation = 0;
   private ephemeralListeners = new Set<(frame: Data) => void>();
-  constructor(public projectId: string, private status: (state: string) => void) { void this.connect(); }
+  constructor(private status: (state: string) => void) { void this.connect(); }
   private async connect() {
     if (this.stopped) return;
     const generation = ++this.generation;
@@ -85,9 +88,9 @@ export class Realtime {
         if(this.stopped||generation!==this.generation)return;
         this.unlisten = await listen<unknown>('starkbot-realtime', event => { const frame = frameSchema.safeParse(event.payload); if (frame.success) this.receive(frame.data); });
         if (this.stopped || generation !== this.generation) { this.unlisten(); return; }
-        await invoke('starkbot_realtime_connect', {projectId: this.projectId});
+        await invoke('starkbot_realtime_connect');
       } else {
-        const url = new URL(`/api/v2/projects/${this.projectId}/realtime`, location.origin);
+        const url = new URL('/api/v3/realtime', location.origin);
         url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
         const socket = new WebSocket(url);
         this.socket = socket;
@@ -105,13 +108,12 @@ export class Realtime {
   }
   private receive(frame: Frame) {
     if (this.stopped) return;
-    if (frame.project_id && frame.project_id !== this.projectId) return;
     if (frame.type === 'hello') {
       this.retry = 0; this.status(frame.presence_available===false?'Connected · presence unavailable':'Connected');
       for (const sub of this.subscriptions.values()) this.send({type:'subscribe', stream:sub.stream, resource_id:sub.id, after:sub.cursor});
     } else if (frame.type === 'event') {
       const event = frame.event;
-      if (!event || event.project_id !== this.projectId || !/^\d+$/.test(event.position)) return;
+      if (!event || !/^\d+$/.test(event.position)) return;
       for(const listener of this.ephemeralListeners)listener({...frame,resource_id:event.resource_id,stream:event.stream});
       const sub = this.subscriptions.get(`${event.stream}:${event.resource_id}`);
       if (!sub) return;
@@ -121,12 +123,12 @@ export class Realtime {
         if (position(event.position) > position(sub.cursor)) sub.cursor = event.position;
       }).catch(() => { this.status('Sync failed · retrying canonical state'); this.send({type:'subscribe',stream:sub.stream,resource_id:sub.id,after:sub.cursor}); });
     } else if (frame.type === 'resync_required') {
-      const targets = [...this.subscriptions.values()].filter(sub => !frame.resource_id || frame.resource_id === sub.id);
+      const targets = [...this.subscriptions.values()].filter(sub => (!frame.stream || frame.stream === sub.stream) && (!frame.resource_id || frame.resource_id === sub.id));
       const head=typeof frame.position==='string'?frame.position:'0';
       for (const sub of targets) { sub.cursor = '0'; sub.chain = sub.chain.then(async () => { await Promise.all([...sub.handlers].map(handler => handler())); if(position(head)>position(sub.cursor))sub.cursor=head; this.send({type:'subscribe',stream:sub.stream,resource_id:sub.id,after:sub.cursor}); }).catch(() => this.status('Resync failed · reconnect to retry')); }
     } else if (frame.type === 'degraded' || frame.type === 'status') this.status(frame.presence_available===true?'Connected':frame.message || 'Connected · presence unavailable');
     else if (frame.type === 'closed' || frame.type === 'disconnected') this.reconnect();
-    else if (frame.type === 'error') this.status(frame.error?.message || 'Realtime error');
+    else if (frame.type === 'error') this.status(typeof frame.error === 'string' ? frame.error : frame.error?.message || 'Realtime error');
     else for (const listener of this.ephemeralListeners) listener(frame);
   }
   send(frame: Data) {

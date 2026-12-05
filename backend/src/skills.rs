@@ -43,6 +43,13 @@ pub fn router() -> Router<AppState> {
         .layer(axum::middleware::map_response(crate::auth::private_response))
 }
 
+#[derive(utoipa::OpenApi)]
+#[openapi(
+    paths(list, create, update, remove, bot_skills, set_bot_skill, session_skills),
+    components(schemas(SkillInput, SkillPatch, Toggle))
+)]
+pub struct SkillDoc;
+
 fn validate(name: &str, description: &str, body: &str) -> ApiResult<()> {
     if !validate::skill_name(name) {
         return Err(ApiError::bad("name must match [a-z0-9][a-z0-9-]{0,63}"));
@@ -79,6 +86,16 @@ async fn bot_exists(tx: &mut SqliteConnection, bot_id: Uuid) -> ApiResult<()> {
 }
 
 /// The caller's own library.
+#[utoipa::path(
+    get, path="/api/v3/skills",
+    responses(
+        (status=200,description="The caller's skills, each with `bots` (array of bot ids it is enabled on)",body=Value),
+        (status=401,description="Authentication required"),
+        (status=403,description="Browser session required")
+    ),
+    security(("cookie"=[])),
+    tag="Skills"
+)]
 async fn list(State(state): State<AppState>, principal: Principal) -> ApiResult<Json<Value>> {
     principal.browser()?;
     let mut tx = principal.read(&state).await?;
@@ -90,7 +107,7 @@ async fn list(State(state): State<AppState>, principal: Principal) -> ApiResult<
     Ok(Json(Value::Array(rows.iter().map(skill_view).collect::<ApiResult<Vec<_>>>()?)))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 struct SkillInput {
     name: String,
@@ -100,6 +117,19 @@ struct SkillInput {
     hidden: bool,
 }
 
+/// Add a skill to the caller's library.
+#[utoipa::path(
+    post, path="/api/v3/skills", request_body=SkillInput,
+    responses(
+        (status=201,description="The created skill",body=Value),
+        (status=400,description="Invalid name, description or body"),
+        (status=401,description="Authentication required"),
+        (status=403,description="Browser session required"),
+        (status=409,description="The caller already has a skill with this name")
+    ),
+    security(("cookie"=[])),
+    tag="Skills"
+)]
 async fn create(State(state): State<AppState>, principal: Principal, Json(input): Json<SkillInput>) -> ApiResult<(StatusCode, Json<Value>)> {
     principal.browser()?;
     let description = input.description.trim();
@@ -149,7 +179,7 @@ async fn name_conflict(tx: &mut SqliteConnection, bot: Uuid, skill: Uuid, name: 
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 struct SkillPatch {
     name: Option<String>,
@@ -159,6 +189,21 @@ struct SkillPatch {
     expected_updated_at: DateTime<Utc>,
 }
 
+/// Edit one of the caller's skills (optimistic: `expected_updated_at` must match).
+#[utoipa::path(
+    patch, path="/api/v3/skills/{id}", request_body=SkillPatch,
+    params(("id"=Uuid, Path, description="Skill id")),
+    responses(
+        (status=200,description="The updated skill",body=Value),
+        (status=400,description="Invalid name, description or body"),
+        (status=401,description="Authentication required"),
+        (status=403,description="Browser session required"),
+        (status=404,description="Skill not found"),
+        (status=409,description="Skill changed since loaded, or name already taken")
+    ),
+    security(("cookie"=[])),
+    tag="Skills"
+)]
 async fn update(
     State(state): State<AppState>,
     principal: Principal,
@@ -225,6 +270,19 @@ async fn update(
     Ok(Json(result))
 }
 
+/// Delete one of the caller's skills.
+#[utoipa::path(
+    delete, path="/api/v3/skills/{id}",
+    params(("id"=Uuid, Path, description="Skill id")),
+    responses(
+        (status=204,description="Deleted"),
+        (status=401,description="Authentication required"),
+        (status=403,description="Browser session required"),
+        (status=404,description="Skill not found")
+    ),
+    security(("cookie"=[])),
+    tag="Skills"
+)]
 async fn remove(State(state): State<AppState>, principal: Principal, Path(id): Path<Uuid>) -> ApiResult<StatusCode> {
     principal.browser()?;
     let mut tx = principal.write(&state).await?;
@@ -241,6 +299,17 @@ async fn remove(State(state): State<AppState>, principal: Principal, Path(id): P
 }
 
 /// The bot's active skills and the caller's own library with its enabled state there.
+#[utoipa::path(
+    get, path="/api/v3/bots/{bot_id}/skills",
+    params(("bot_id"=Uuid, Path, description="Bot id")),
+    responses(
+        (status=200,description="{active, mine, can_disable_others, can_enable}",body=Value),
+        (status=401,description="Authentication required"),
+        (status=404,description="Bot not found")
+    ),
+    security(("cookie"=[]),("bearer"=[])),
+    tag="Skills"
+)]
 async fn bot_skills(State(state): State<AppState>, principal: Principal, Path(bot_id): Path<Uuid>) -> ApiResult<Json<Value>> {
     let mut tx = principal.read(&state).await?;
     bot_exists(&mut tx, bot_id).await?;
@@ -285,7 +354,7 @@ async fn bot_skills(State(state): State<AppState>, principal: Principal, Path(bo
     Ok(Json(json!({"active":active,"mine":mine,"can_disable_others":principal.admin().is_ok(),"can_enable":principal.control().is_ok()})))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 struct Toggle {
     enabled: bool,
@@ -293,6 +362,22 @@ struct Toggle {
 
 /// Owners enable (with control authority) or disable their own skill on a bot; admins may
 /// only disable other users' skills.
+#[utoipa::path(
+    put, path="/api/v3/bots/{bot_id}/skills/{skill_id}", request_body=Toggle,
+    params(
+        ("bot_id"=Uuid, Path, description="Bot id"),
+        ("skill_id"=Uuid, Path, description="Skill id")
+    ),
+    responses(
+        (status=204,description="Enabled state updated"),
+        (status=401,description="Authentication required"),
+        (status=403,description="Browser session or authority required"),
+        (status=404,description="Bot or skill not found"),
+        (status=409,description="A skill with this name is already active on the bot")
+    ),
+    security(("cookie"=[])),
+    tag="Skills"
+)]
 async fn set_bot_skill(
     State(state): State<AppState>,
     principal: Principal,
@@ -343,6 +428,20 @@ async fn set_bot_skill(
 }
 
 /// Skills invocable in a session (`/skill:` completion).
+#[utoipa::path(
+    get, path="/api/v3/bots/{bot_id}/sessions/{session_id}/skills",
+    params(
+        ("bot_id"=Uuid, Path, description="Bot id"),
+        ("session_id"=Uuid, Path, description="Session id")
+    ),
+    responses(
+        (status=200,description="Skill summaries: [{name, description, source, ...}]",body=[Value]),
+        (status=401,description="Authentication required"),
+        (status=404,description="Session not found")
+    ),
+    security(("cookie"=[]),("bearer"=[])),
+    tag="Skills"
+)]
 async fn session_skills(
     State(state): State<AppState>,
     principal: Principal,

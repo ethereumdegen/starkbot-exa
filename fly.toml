@@ -1,0 +1,50 @@
+# starkbot-exa on Fly.io: the prebuilt image, one Machine, one volume at /data.
+# See docs/hosting.md ("Fly.io"). In short:
+#   fly launch --no-deploy --copy-config --name <app>   # then set `app` and PUBLIC_URL below
+#   fly volumes create starkbot_data --size 1 --region <primary_region>
+#   fly secrets set FUTUREAUTH_SECRET_KEY=... ADMIN_EMAILS=... \
+#     INTEGRATION_ENCRYPTION_KEY="$(openssl rand -base64 32)" \
+#     SECRET_STORE_ENCRYPTION_KEY="$(openssl rand -base64 32)"
+#   fly deploy --ha=false
+# Exactly one Machine: SQLite has a single writer and a volume belongs to one Machine.
+# Always deploy with --ha=false (otherwise the first deploy creates two Machines, each
+# with its own empty volume) and never `fly scale count` above 1.
+app = "starkbot-exa"
+primary_region = "iad"
+# Graceful shutdown (the run worker stops and releases its lease) before SIGKILL.
+kill_timeout = "60s"
+
+[build]
+  image = "ghcr.io/ethereumdegen/starkbot-exa:single-tenant"
+
+[env]
+  # The exact external origin: https://<app>.fly.dev, or your custom domain.
+  PUBLIC_URL = "https://starkbot-exa.fly.dev"
+  DATA_DIR = "/data"
+  RUST_LOG = "info"
+
+[mounts]
+  source = "starkbot_data"
+  destination = "/data"
+  initial_size = "1gb"
+  # Daily volume snapshots kept for this many days (Fly's default is 5).
+  snapshot_retention = 14
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  # The run worker and realtime publisher run in the background: never stop the Machine.
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+
+  [[http_service.checks]]
+    method = "GET"
+    path = "/health/ready"
+    interval = "30s"
+    timeout = "5s"
+    grace_period = "20s"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"
