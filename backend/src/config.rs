@@ -1,39 +1,51 @@
 use starkbot_agent::ProviderConfig;
-use std::env;
+use std::path::PathBuf;
 
-#[derive(Clone)]
+/// Process configuration (SINGLE_TENANT_PLAN.md, "Required configuration").
+#[derive(Clone, Debug)]
 pub struct Config {
-    pub database_url: Option<String>,
+    /// Exact external origin (`PUBLIC_URL`, falling back to Render's `RENDER_EXTERNAL_URL`),
+    /// without a trailing slash. Required: cookies, CSRF origin checks and links use it.
+    pub public_url: Option<String>,
+    /// futureauth project secret (`vx_sec_…`) used to deliver sign-in codes. Required.
+    pub futureauth_secret_key: Option<String>,
+    pub futureauth_api_url: String,
+    pub futureauth_project_name: String,
+    /// Lowercased emails that are admins (`ADMIN_EMAILS`, comma-separated). Required.
+    pub admin_emails: Vec<String>,
+    /// Lowercased domains whose users may join as members without an invitation.
+    pub allowed_email_domains: Vec<String>,
+    /// Database, keys and backups (`DATA_DIR`; `./data` when unset).
+    pub data_dir: PathBuf,
     pub buildr_base_url: String,
     pub buildr_api_key: Option<String>,
     pub openai_key: Option<String>,
     pub openai_base_url: String,
     pub anthropic_key: Option<String>,
     pub anthropic_base_url: String,
-    pub public_url: String,
-    pub google_client_id: Option<String>,
-    pub google_client_secret: Option<String>,
-    pub redis_url: Option<String>,
-    pub encryption_key: Option<String>,
-    pub secrets_encryption_key: Option<String>,
+    /// `INTEGRATION_ENCRYPTION_KEY`: environment, else generated into `keys.json`.
+    pub encryption_key: String,
+    /// `SECRET_STORE_ENCRYPTION_KEY`: environment, else generated into `keys.json`.
+    pub secrets_encryption_key: String,
     pub secure_cookies: bool,
     pub max_turns: usize,
     pub context_bytes: usize,
     /// Wall-clock seconds one run may hold the deployment-wide scheduler lease.
     pub max_run_secs: usize,
+    /// Values redacted from traces and errors.
     pub secrets: Vec<String>,
-}
-fn optional(name: &str) -> Option<String> {
-    env::var(name).ok().filter(|s| !s.trim().is_empty())
 }
 /// Default model turns per run (`STARKBOT_MAX_TURNS`, 1..=`starkbot_agent::MAX_TURNS`).
 pub const DEFAULT_MAX_TURNS: usize = 100;
 /// Default context budget in bytes (`STARKBOT_CONTEXT_BYTES`, 4096..=`starkbot_agent::MAX_CONTEXT_BYTES`).
 pub const DEFAULT_CONTEXT_BYTES: usize = 524_288;
 /// Default wall-clock limit per run in seconds (`STARKBOT_MAX_RUN_SECS`, 60..=86400).
-/// One run at a time holds the scheduler lease, so this bounds how long any project
-/// can keep every other project's queued runs waiting.
+/// One run at a time holds the scheduler lease, so this bounds how long any bot can keep
+/// every other bot's queued runs waiting.
 pub const DEFAULT_MAX_RUN_SECS: usize = 3600;
+pub const DEFAULT_DATA_DIR: &str = "./data";
+pub const DEFAULT_FUTUREAUTH_API_URL: &str = "https://future-auth.com";
+pub const DEFAULT_FUTUREAUTH_PROJECT_NAME: &str = "starkbot-exa";
 /// A numeric setting: unset or blank means `default`; anything else must be an
 /// integer within `range`, otherwise startup fails naming the variable.
 pub fn bounded_setting(
@@ -57,10 +69,36 @@ pub fn bounded_setting(
             )
         })
 }
+fn list(value: Option<String>, normalize: impl Fn(&str) -> String) -> Vec<String> {
+    let mut items: Vec<String> = value
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(normalize)
+        .collect();
+    items.sort();
+    items.dedup();
+    items
+}
+/// The exact origin of an absolute http(s) URL, failing on anything else.
+fn origin(name: &str, value: &str) -> anyhow::Result<String> {
+    let url = reqwest::Url::parse(value).map_err(|_| anyhow::anyhow!("{name} must be an absolute URL, got {value:?}"))?;
+    anyhow::ensure!(
+        matches!(url.scheme(), "http" | "https") && url.host_str().is_some() && url.username().is_empty() && url.password().is_none(),
+        "{name} must be an http(s) origin, got {value:?}"
+    );
+    Ok(url.origin().ascii_serialization())
+}
 impl Config {
-    /// Fails on invalid run-budget settings (`STARKBOT_MAX_TURNS`, `STARKBOT_CONTEXT_BYTES`,
-    /// `STARKBOT_MAX_RUN_SECS`).
+    /// Reads the environment and resolves the encryption keys (generating
+    /// `${DATA_DIR}/keys.json` when needed). Fails on invalid values, naming the variable.
     pub fn from_env() -> anyhow::Result<Self> {
+        Self::from_lookup(|name| std::env::var(name).ok())
+    }
+    /// [`Config::from_env`] over an arbitrary variable source.
+    pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> anyhow::Result<Self> {
+        let optional = |name: &str| lookup(name).filter(|s| !s.trim().is_empty());
         let max_turns = bounded_setting(
             "STARKBOT_MAX_TURNS",
             optional("STARKBOT_MAX_TURNS").as_deref(),
@@ -79,34 +117,54 @@ impl Config {
             DEFAULT_MAX_RUN_SECS,
             60..=86_400,
         )?;
+        let public_url = match optional("PUBLIC_URL") {
+            Some(value) => Some(origin("PUBLIC_URL", value.trim())?),
+            None => optional("RENDER_EXTERNAL_URL")
+                .map(|value| origin("RENDER_EXTERNAL_URL", value.trim()))
+                .transpose()?,
+        };
+        let futureauth_api_url = optional("FUTUREAUTH_API_URL")
+            .map(|value| value.trim().trim_end_matches('/').to_owned())
+            .unwrap_or_else(|| DEFAULT_FUTUREAUTH_API_URL.into());
+        origin("FUTUREAUTH_API_URL", &futureauth_api_url)?;
+        let admin_emails = list(optional("ADMIN_EMAILS"), str::to_lowercase);
+        if let Some(bad) = admin_emails.iter().find(|email| crate::auth::normalize_email(email).is_none()) {
+            anyhow::bail!("ADMIN_EMAILS contains an invalid email address: {bad:?}");
+        }
+        let allowed_email_domains = list(optional("ALLOWED_EMAIL_DOMAINS"), |domain| {
+            domain.trim_start_matches('@').to_lowercase()
+        });
+        if let Some(bad) = allowed_email_domains
+            .iter()
+            .find(|domain| domain.is_empty() || domain.contains('@') || !domain.contains('.'))
+        {
+            anyhow::bail!("ALLOWED_EMAIL_DOMAINS contains an invalid domain: {bad:?}");
+        }
+        let data_dir = PathBuf::from(optional("DATA_DIR").unwrap_or_else(|| DEFAULT_DATA_DIR.into()));
+        let keys = crate::keys::load(
+            &data_dir,
+            optional("INTEGRATION_ENCRYPTION_KEY"),
+            optional("SECRET_STORE_ENCRYPTION_KEY"),
+        )?;
         let buildr_api_key = optional("BUILDR_API_KEY");
         let openai_key = optional("OPENAI_API_KEY");
         let anthropic_key = optional("ANTHROPIC_API_KEY");
-        let google_client_secret = optional("GOOGLE_CLIENT_SECRET");
-        let encryption_key = optional("INTEGRATION_ENCRYPTION_KEY");
-        let secrets_encryption_key = optional("SECRET_STORE_ENCRYPTION_KEY");
-        let secrets = [
-            &buildr_api_key,
-            &openai_key,
-            &anthropic_key,
-            &google_client_secret,
-            &encryption_key,
-            &secrets_encryption_key,
-        ]
-        .into_iter()
-        .filter_map(|s| s.clone())
-        .collect();
-        let public_url = optional("PUBLIC_URL")
-            .or_else(|| optional("RENDER_EXTERNAL_URL"))
-            .unwrap_or_else(|| {
-                format!(
-                    "http://127.0.0.1:{}",
-                    optional("PORT").unwrap_or_else(|| "8080".into())
-                )
-            });
-        let secure_cookies = public_url.starts_with("https://");
+        let futureauth_secret_key = optional("FUTUREAUTH_SECRET_KEY");
+        let secrets = [&buildr_api_key, &openai_key, &anthropic_key, &futureauth_secret_key]
+            .into_iter()
+            .filter_map(|s| s.clone())
+            .chain([keys.integration.clone(), keys.secret_store.clone()])
+            .collect();
+        let secure_cookies = public_url.as_deref().is_some_and(|url| url.starts_with("https://"));
         Ok(Self {
-            database_url: optional("DATABASE_URL"),
+            public_url,
+            futureauth_secret_key,
+            futureauth_api_url,
+            futureauth_project_name: optional("FUTUREAUTH_PROJECT_NAME")
+                .unwrap_or_else(|| DEFAULT_FUTUREAUTH_PROJECT_NAME.into()),
+            admin_emails,
+            allowed_email_domains,
+            data_dir,
             buildr_base_url: optional("BUILDR_BASE_URL")
                 .unwrap_or_else(|| "https://buildr.space".into()),
             buildr_api_key,
@@ -116,12 +174,8 @@ impl Config {
                 .unwrap_or_else(|| "https://api.openai.com/v1".into()),
             anthropic_base_url: optional("ANTHROPIC_BASE_URL")
                 .unwrap_or_else(|| "https://api.anthropic.com/v1".into()),
-            public_url,
-            google_client_id: optional("GOOGLE_CLIENT_ID"),
-            google_client_secret,
-            redis_url: optional("REDIS_URL"),
-            encryption_key,
-            secrets_encryption_key,
+            encryption_key: keys.integration,
+            secrets_encryption_key: keys.secret_store,
             secure_cookies,
             max_turns,
             context_bytes,
@@ -145,13 +199,17 @@ impl Config {
             max_output_tokens: 8192,
         })
     }
+    /// Required settings that are not configured.
     pub fn missing(&self) -> Vec<String> {
         let mut missing = vec![];
-        if self.database_url.is_none() {
-            missing.push("DATABASE_URL".into());
+        if self.public_url.is_none() {
+            missing.push("PUBLIC_URL".into());
         }
-        if self.google_client_id.is_none() || self.google_client_secret.is_none() {
-            missing.push("GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET".into());
+        if self.futureauth_secret_key.is_none() {
+            missing.push("FUTUREAUTH_SECRET_KEY".into());
+        }
+        if self.admin_emails.is_empty() {
+            missing.push("ADMIN_EMAILS".into());
         }
         missing
     }
@@ -160,6 +218,54 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::tests::TempDir;
+    use std::collections::HashMap;
+
+    fn config(dir: &TempDir, vars: &[(&str, &str)]) -> anyhow::Result<Config> {
+        let mut map: HashMap<String, String> =
+            vars.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+        map.entry("DATA_DIR".into()).or_insert_with(|| dir.0.display().to_string());
+        Config::from_lookup(|name| map.get(name).cloned())
+    }
+
+    #[test]
+    fn missing_reports_exactly_the_required_settings() {
+        let dir = TempDir::new();
+        let empty = config(&dir, &[]).unwrap();
+        assert_eq!(empty.missing(), vec!["PUBLIC_URL", "FUTUREAUTH_SECRET_KEY", "ADMIN_EMAILS"]);
+        let complete = config(&dir, &[
+            ("PUBLIC_URL", "https://bot.example.com/"),
+            ("FUTUREAUTH_SECRET_KEY", "vx_sec_test"),
+            ("ADMIN_EMAILS", " Ada@Example.com ,bob@example.com,"),
+            ("ALLOWED_EMAIL_DOMAINS", "@Example.org, example.net"),
+        ])
+        .unwrap();
+        assert!(complete.missing().is_empty());
+        assert_eq!(complete.public_url.as_deref(), Some("https://bot.example.com"));
+        assert!(complete.secure_cookies);
+        assert_eq!(complete.admin_emails, vec!["ada@example.com", "bob@example.com"]);
+        assert_eq!(complete.allowed_email_domains, vec!["example.net", "example.org"]);
+        assert_eq!(complete.futureauth_api_url, DEFAULT_FUTUREAUTH_API_URL);
+        assert_eq!(complete.futureauth_project_name, DEFAULT_FUTUREAUTH_PROJECT_NAME);
+        assert!(complete.secrets.contains(&"vx_sec_test".to_owned()));
+        assert!(complete.secrets.contains(&complete.encryption_key));
+        let render = config(&dir, &[("RENDER_EXTERNAL_URL", "https://starkbot.onrender.com")]).unwrap();
+        assert_eq!(render.public_url.as_deref(), Some("https://starkbot.onrender.com"));
+    }
+
+    #[test]
+    fn invalid_values_fail_naming_the_variable() {
+        let dir = TempDir::new();
+        for (name, value) in [
+            ("PUBLIC_URL", "starkbot.example.com"),
+            ("ADMIN_EMAILS", "not-an-email"),
+            ("ALLOWED_EMAIL_DOMAINS", "localhost"),
+            ("FUTUREAUTH_API_URL", "ftp://auth.example.com"),
+        ] {
+            let error = config(&dir, &[(name, value)]).unwrap_err().to_string();
+            assert!(error.contains(name), "{error}");
+        }
+    }
 
     #[test]
     fn run_budget_settings_default_parse_and_reject_out_of_range_values() {

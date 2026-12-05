@@ -99,7 +99,8 @@ pub struct Session {
     pub id: Uuid,
     pub user_id: Option<Uuid>,
     pub title: String,
-    pub project_id: Uuid,
+    /// The bot whose Agent Chat this session belongs to.
+    pub bot_id: Uuid,
     pub task_id: Option<Uuid>,
     pub archived: bool,
     #[serde(default)]

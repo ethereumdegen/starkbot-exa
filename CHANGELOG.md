@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Single-tenant on SQLite, phase A: database, configuration, sign-in (in progress on `single-tenant-sqlite`)
+
+- One SQLite database (`${DATA_DIR}/starkbot.db`, WAL, one `BEGIN IMMEDIATE` writer plus a read-only pool) with a fresh schema (`0001_single_tenant.sql`); the Postgres migrations, row-level security, SQL functions and roles are gone. Conventions (TEXT RFC 3339 microsecond `Z` timestamps, TEXT UUIDs, STRICT tables, FTS5 chat search) are in `SINGLE_TENANT_PLAN.md`.
+- `INTEGRATION_ENCRYPTION_KEY` and `SECRET_STORE_ENCRYPTION_KEY` are generated once into `${DATA_DIR}/keys.json` (0600) unless set in the environment. Required settings are now `PUBLIC_URL`, `FUTUREAUTH_SECRET_KEY` and `ADMIN_EMAILS`; `DATABASE_URL`, `MIGRATION_DATABASE_URL`, `GOOGLE_CLIENT_ID`/`SECRET` and `REDIS_URL` are removed.
+- Sign-in by emailed code or magic link (futureauth) replaces Google: `ADMIN_EMAILS` are admins, email-bound invitations grant their role, `ALLOWED_EMAIL_DOMAINS` join as members, anyone else is refused with no session. Instance-wide roles (admin, member, viewer), user-bound API keys capped by role and revoked on downgrade or disable, device login, members and invitations under `/api/v3`.
+- The store core and the scheduler lease (claim, fence, heartbeat, expiry, fair queue per bot) run on SQLite. The remaining modules are temporarily out of the build (see "Port status" in `SINGLE_TENANT_PLAN.md`).
+
 ### Bot settings: name and color; model under the composer; settings gear
 
 - Bots get a **Settings** page (navigation entry, `/bots/{id}/settings`) to rename and recolor the bot. `PATCH /api/v2/bots/{id}` `{name?, color?}` (browser sessions) is allowed for the bot's admins and its owner (creator) while still a member, refused (`403`) for other members and viewers and `404` for non-members; renaming also renames the agent project to "<name> Agent". Migration `0015` splits the `bots` row policy per command: members read, the creator inserts, owner or admin updates (the old all-command policy let only the creator update, regardless of current membership, and any member delete).

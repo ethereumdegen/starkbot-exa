@@ -355,7 +355,7 @@ mod tests {
     const APPROVAL: Uuid = Uuid::from_u128(4);
 
     fn session() -> Value {
-        json!({"id":SESSION,"user_id":null,"title":"t","project_id":PROJECT,"task_id":null,"archived":false,"updated_at":"2026-12-04T00:00:00Z","provider":null,"model":null,"workspace_id":null,"policy":Permissions::default().policy(),"mode":"default","created_at":"2026-12-04T00:00:00Z"})
+        json!({"id":SESSION,"user_id":null,"title":"t","bot_id":PROJECT,"task_id":null,"archived":false,"updated_at":"2026-12-04T00:00:00Z","provider":null,"model":null,"workspace_id":null,"policy":Permissions::default().policy(),"mode":"default","created_at":"2026-12-04T00:00:00Z"})
     }
     fn run(stub: &Stub) -> Value {
         let done = !stub.resolved.lock().unwrap().is_empty();

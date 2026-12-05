@@ -1,32 +1,40 @@
-use crate::config::Config;
+//! Durable run state shared by the API, the runtime and the scheduler. Every write runs in
+//! a `BEGIN IMMEDIATE` transaction on the single writer (`Db::write`), so there are no row
+//! locks: invariants (fence token, status, version) are re-checked inside the transaction.
+use crate::{
+    config::Config,
+    db::{self, Db, RowExt, Tx},
+};
 use anyhow::{Context, Result, bail};
+use chrono::{Datelike, TimeZone, Utc};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use sqlx::{PgPool, Postgres, Row, Transaction, postgres::PgRow};
+use sqlx::{Row, SqliteConnection, sqlite::SqliteRow};
 use starkbot_core::{Event, Message, Run, Session, ToolCall, ToolResult};
 use uuid::Uuid;
 
 pub const EVENT_BUDGET: i64 = 16 * 1024 * 1024;
-pub fn session(row: &PgRow) -> Result<Session, sqlx::Error> {
+fn decode<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, sqlx::Error> {
+    serde_json::from_value(value).map_err(|e| sqlx::Error::Decode(Box::new(e)))
+}
+pub fn session(row: &SqliteRow) -> Result<Session, sqlx::Error> {
     Ok(Session {
-        id: row.try_get("id")?,
-        project_id: row.try_get("project_id")?,
-        user_id: row.try_get("user_id")?,
+        id: row.uuid("id")?,
+        bot_id: row.uuid("bot_id")?,
+        user_id: row.opt_uuid("user_id")?,
         title: row.try_get("title")?,
-        task_id: row.try_get("task_id")?,
+        task_id: row.opt_uuid("task_id")?,
         archived: row.try_get("archived")?,
         run_status: row
             .try_get::<Option<String>, _>("run_status")?
-            .map(|status| serde_json::from_value(json!(status)))
-            .transpose()
-            .map_err(|e| sqlx::Error::Decode(Box::new(e)))?,
-        updated_at: row.try_get("updated_at")?,
+            .map(|status| decode(json!(status)))
+            .transpose()?,
+        updated_at: row.time("updated_at")?,
         provider: row.try_get("provider")?,
         model: row.try_get("model")?,
-        workspace_id: row.try_get("workspace_id")?,
-        policy: serde_json::from_value(row.try_get("policy")?)
-            .map_err(|e| sqlx::Error::Decode(Box::new(e)))?,
-        created_at: row.try_get("created_at")?,
+        workspace_id: row.opt_uuid("workspace_id")?,
+        policy: decode(row.try_get("policy")?)?,
+        created_at: row.time("created_at")?,
         mode: starkbot_core::SessionMode::parse(row.try_get("mode")?)
             .ok_or_else(|| sqlx::Error::Decode("invalid session mode".into()))?,
         auto_approve: row.try_get("auto_approve")?,
@@ -38,11 +46,7 @@ pub fn todo(state: &crate::AppState, session: Uuid) -> (u64, Vec<starkbot_core::
     todos.get(&session).cloned().unwrap_or_default()
 }
 /// Replaces a session's live todo list and returns its new revision.
-pub fn set_todo(
-    state: &crate::AppState,
-    session: Uuid,
-    phases: Vec<starkbot_core::TodoPhase>,
-) -> u64 {
+pub fn set_todo(state: &crate::AppState, session: Uuid, phases: Vec<starkbot_core::TodoPhase>) -> u64 {
     let mut todos = state.todos.lock().unwrap_or_else(|e| e.into_inner());
     let entry = todos.entry(session).or_default();
     entry.0 += 1;
@@ -65,30 +69,28 @@ pub fn compare_set_todo(
     entry.1 = phases;
     Some(entry.0)
 }
-pub fn run(row: &PgRow) -> Result<Run, sqlx::Error> {
+pub fn run(row: &SqliteRow) -> Result<Run, sqlx::Error> {
     let status: String = row.try_get("status")?;
     Ok(Run {
-        id: row.try_get("id")?,
-        session_id: row.try_get("session_id")?,
-        user_id: row.try_get("user_id")?,
-        cancelled_by: row.try_get("cancelled_by")?,
-        status: serde_json::from_value(json!(status))
-            .map_err(|e| sqlx::Error::Decode(Box::new(e)))?,
+        id: row.uuid("id")?,
+        session_id: row.uuid("session_id")?,
+        user_id: row.opt_uuid("user_id")?,
+        cancelled_by: row.opt_uuid("cancelled_by")?,
+        status: decode(json!(status))?,
         final_text: row.try_get("final_text")?,
         error: row.try_get("error")?,
-        usage: serde_json::from_value(row.try_get("usage")?)
-            .map_err(|e| sqlx::Error::Decode(Box::new(e)))?,
+        usage: decode(row.try_get("usage")?)?,
         remote_job: row.try_get("remote_job")?,
-        created_at: row.try_get("created_at")?,
+        created_at: row.time("created_at")?,
     })
 }
-pub fn event(row: &PgRow) -> Result<Event, sqlx::Error> {
+pub fn event(row: &SqliteRow) -> Result<Event, sqlx::Error> {
     Ok(Event {
         id: row.try_get("id")?,
-        run_id: row.try_get("run_id")?,
+        run_id: row.uuid("run_id")?,
         kind: row.try_get("kind")?,
         data: public_value(&row.try_get::<Value, _>("data")?),
-        created_at: row.try_get("created_at")?,
+        created_at: row.time("created_at")?,
     })
 }
 pub fn truncate(s: &str, max: usize) -> String {
@@ -134,12 +136,7 @@ pub fn sanitize(value: &Value, config: &Config) -> Value {
         }
         match value {
             Value::String(s) => json!(truncate(&redact_text(s, config), 32_768)),
-            Value::Array(v) => Value::Array(
-                v.iter()
-                    .take(256)
-                    .map(|v| inner(v, config, depth + 1))
-                    .collect(),
-            ),
+            Value::Array(v) => Value::Array(v.iter().take(256).map(|v| inner(v, config, depth + 1)).collect()),
             Value::Object(v) => Value::Object(
                 v.iter()
                     .take(256)
@@ -147,22 +144,9 @@ pub fn sanitize(value: &Value, config: &Config) -> Value {
                         let lower = k.to_ascii_lowercase();
                         let secret = matches!(
                             lower.as_str(),
-                            "authorization"
-                                | "api_key"
-                                | "apikey"
-                                | "access_token"
-                                | "refresh_token"
-                                | "password"
-                                | "secret"
+                            "authorization" | "api_key" | "apikey" | "access_token" | "refresh_token" | "password" | "secret"
                         );
-                        (
-                            k.clone(),
-                            if secret {
-                                json!("[REDACTED]")
-                            } else {
-                                inner(v, config, depth + 1)
-                            },
-                        )
+                        (k.clone(), if secret { json!("[REDACTED]") } else { inner(v, config, depth + 1) })
                     })
                     .collect(),
             ),
@@ -187,15 +171,8 @@ pub fn sanitize_call(call: &ToolCall, config: &Config) -> ToolCall {
 pub fn sanitize_message(message: &Message, config: &Config) -> Message {
     let mut message = message.clone();
     message.text = truncate(&redact_text(&message.text, config), 196_608);
-    message.tool_calls = message
-        .tool_calls
-        .iter()
-        .map(|call| sanitize_call(call, config))
-        .collect();
-    message.tool_call_id = message
-        .tool_call_id
-        .as_ref()
-        .map(|id| redact_text(id, config));
+    message.tool_calls = message.tool_calls.iter().map(|call| sanitize_call(call, config)).collect();
+    message.tool_call_id = message.tool_call_id.as_ref().map(|id| redact_text(id, config));
     message.provider_data = None;
     message
 }
@@ -203,142 +180,163 @@ pub fn unresolved_disposition(disposition: Option<&str>) -> bool {
     !matches!(
         disposition,
         None | Some(
-            "remote_finished"
-                | "remote_not_started"
-                | "cancelled_before_dispatch"
-                | "blocked_dependency"
-                | "remote_unknown_settled"
+            "remote_finished" | "remote_not_started" | "cancelled_before_dispatch" | "blocked_dependency" | "remote_unknown_settled"
         )
     )
 }
 pub fn unresolved_result(result: &ToolResult) -> bool {
     unresolved_disposition(result.disposition.as_deref())
         || (result.remote_job_id.is_some()
-            && !matches!(
-                result.disposition.as_deref(),
-                Some("remote_finished" | "remote_not_started")
-            ))
+            && !matches!(result.disposition.as_deref(), Some("remote_finished" | "remote_not_started")))
 }
-/// Queries only indexed session/run journals and returns one boolean, regardless of history size.
+/// The newest run of `session_id` with an unresolved remote effect (the run to reconcile),
+/// ignoring one call. A write/edit settled by reading its file back
+/// (`remote_unknown_settled`) is resolved like `remote_finished`/`remote_not_started`.
+pub async fn unresolved_run(
+    connection: &mut SqliteConnection,
+    session_id: Uuid,
+    exclude_run: Option<Uuid>,
+    exclude_call: Option<&str>,
+) -> Result<Option<Uuid>> {
+    const RESOLVED: &str = "('','remote_finished','remote_not_started','cancelled_before_dispatch','blocked_dependency','remote_unknown_settled')";
+    let sql = format!(
+        "SELECT i.run_id FROM tool_invocations i JOIN runs r ON r.id=i.run_id
+          WHERE r.session_id=$1 AND ($2 IS NULL OR i.run_id<>$2 OR i.call_id<>$3)
+          AND (COALESCE(json_extract(i.result,'$.disposition'),'') NOT IN {RESOLVED}
+           OR COALESCE(json_extract(i.checkpoint,'$.result.disposition'),'') NOT IN {RESOLVED}
+           OR (json_extract(i.result,'$.remote_job_id') IS NOT NULL AND COALESCE(json_extract(i.result,'$.disposition'),'') NOT IN ('remote_finished','remote_not_started'))
+           OR (json_extract(i.checkpoint,'$.result.remote_job_id') IS NOT NULL AND COALESCE(json_extract(i.checkpoint,'$.result.disposition'),'') NOT IN ('remote_finished','remote_not_started'))
+           OR ((i.state='indeterminate' OR (i.state='started' AND i.permission<>'read'))
+            AND NOT (COALESCE(json_extract(i.checkpoint,'$.phase'),'')='completed' AND COALESCE(json_type(i.checkpoint,'$.result'),'')='object'
+             AND COALESCE(json_extract(i.checkpoint,'$.result.disposition'),'') IN {RESOLVED})))
+          ORDER BY r.created_at DESC,r.id LIMIT 1"
+    );
+    Ok(sqlx::query(&sql)
+        .bind(db::id(session_id))
+        .bind(db::opt_id(exclude_run))
+        .bind(exclude_call)
+        .fetch_optional(&mut *connection)
+        .await?
+        .map(|row| row.uuid("run_id"))
+        .transpose()?)
+}
+/// Whether `session_id` has an unresolved remote effect; one indexed query regardless of
+/// history size.
 pub async fn has_unresolved(
-    connection: &mut sqlx::PgConnection,
+    connection: &mut SqliteConnection,
     session_id: Uuid,
     exclude_run: Option<Uuid>,
     exclude_call: Option<&str>,
 ) -> Result<bool> {
-    Ok(
-        sqlx::query_scalar("SELECT starkbot_session_unresolved($1,$2,$3)")
-            .bind(session_id)
-            .bind(exclude_run)
-            .bind(exclude_call)
-            .fetch_one(connection)
-            .await?,
-    )
+    Ok(unresolved_run(connection, session_id, exclude_run, exclude_call).await?.is_some())
 }
 pub fn digest(value: &Value) -> Result<String> {
     Ok(hex::encode(Sha256::digest(serde_json::to_vec(value)?)))
 }
-pub async fn append_event(
-    tx: &mut Transaction<'_, Postgres>,
-    run_id: Uuid,
-    kind: &str,
-    data: Value,
-) -> Result<()> {
+/// Copies a run's status into its session (`run_status`) and touches the session; every
+/// writer of `runs.status` calls this (it replaces the Postgres trigger).
+pub async fn sync_run_status(tx: &mut SqliteConnection, run_id: Uuid) -> Result<()> {
+    sqlx::query("UPDATE sessions SET run_status=(SELECT status FROM runs WHERE id=$1),updated_at=$2 WHERE id=(SELECT session_id FROM runs WHERE id=$1)")
+        .bind(db::id(run_id))
+        .bind(db::ts(db::now()))
+        .execute(&mut *tx)
+        .await?;
+    Ok(())
+}
+pub async fn append_event(tx: &mut SqliteConnection, run_id: Uuid, kind: &str, data: Value) -> Result<()> {
     let data = public_value(&data);
-    let binding = sqlx::query("SELECT project_id,session_id,status FROM runs WHERE id=$1")
-        .bind(run_id)
-        .fetch_one(&mut **tx)
+    let binding = sqlx::query("SELECT s.bot_id,r.session_id,r.status FROM runs r JOIN sessions s ON s.id=r.session_id WHERE r.id=$1")
+        .bind(db::id(run_id))
+        .fetch_one(&mut *tx)
         .await?;
-    let project_id: Uuid = binding.try_get("project_id")?;
-    let session_id: Uuid = binding.try_get("session_id")?;
-    // Project head always precedes session head; notifications carry bounded metadata,
+    let bot_id = binding.uuid("bot_id")?;
+    let session_id = binding.uuid("session_id")?;
+    // The bot head always precedes the session head; notifications carry bounded metadata,
     // while full transcripts remain in their original durable journals.
-    crate::realtime::emit(tx,project_id,"project",project_id,"session.activity",
+    crate::outbox::emit(tx, "bot", bot_id, "session.activity",
         json!({"session_id":session_id,"run_id":run_id,"kind":kind,"status":binding.try_get::<String,_>("status")?})).await?;
-    crate::realtime::emit(
-        tx,
-        project_id,
-        "session",
-        session_id,
-        "session.activity",
-        json!({"run_id":run_id,"kind":kind}),
-    )
-    .await?;
+    crate::outbox::emit(tx, "session", session_id, "session.activity", json!({"run_id":run_id,"kind":kind})).await?;
+    let stamp = db::ts(db::now());
     let bytes = serde_json::to_vec(&data)?.len() as i64;
-    let row=sqlx::query("UPDATE runs SET event_bytes=event_bytes+$2 WHERE id=$1 AND event_bytes+$2 <= $3 RETURNING id").bind(run_id).bind(bytes).bind(EVENT_BUDGET).fetch_optional(&mut **tx).await?;
-    if row.is_some() {
-        sqlx::query("INSERT INTO events(run_id,kind,data) VALUES($1,$2,$3)")
-            .bind(run_id)
-            .bind(kind)
-            .bind(data)
-            .execute(&mut **tx)
-            .await?;
-    } else {
-        let first = sqlx::query(
-            "UPDATE runs SET output_limited=true WHERE id=$1 AND NOT output_limited RETURNING id",
-        )
-        .bind(run_id)
-        .fetch_optional(&mut **tx)
+    let row = sqlx::query("UPDATE runs SET event_bytes=event_bytes+$2 WHERE id=$1 AND event_bytes+$2<=$3 RETURNING id")
+        .bind(db::id(run_id))
+        .bind(bytes)
+        .bind(EVENT_BUDGET)
+        .fetch_optional(&mut *tx)
         .await?;
+    let insert = "INSERT INTO events(run_id,kind,data,created_at) VALUES($1,$2,$3,$4)";
+    if row.is_some() {
+        sqlx::query(insert).bind(db::id(run_id)).bind(kind).bind(&data).bind(&stamp).execute(&mut *tx).await?;
+    } else {
+        let first = sqlx::query("UPDATE runs SET output_limited=1 WHERE id=$1 AND NOT output_limited RETURNING id")
+            .bind(db::id(run_id))
+            .fetch_optional(&mut *tx)
+            .await?;
         if first.is_some() {
-            sqlx::query("INSERT INTO events(run_id,kind,data) VALUES($1,'output_limit',$2)").bind(run_id).bind(json!({"message":"event output limit reached; finalized messages remain available"})).execute(&mut **tx).await?;
+            sqlx::query(insert)
+                .bind(db::id(run_id))
+                .bind("output_limit")
+                .bind(json!({"message":"event output limit reached; finalized messages remain available"}))
+                .bind(&stamp)
+                .execute(&mut *tx)
+                .await?;
         }
         if matches!(kind, "run_end" | "approval_requested" | "error") {
-            sqlx::query("INSERT INTO events(run_id,kind,data) VALUES($1,$2,$3)")
-                .bind(run_id)
-                .bind(kind)
-                .bind(data)
-                .execute(&mut **tx)
-                .await?;
+            sqlx::query(insert).bind(db::id(run_id)).bind(kind).bind(&data).bind(&stamp).execute(&mut *tx).await?;
         }
     }
     Ok(())
 }
-#[derive(Clone)]
+/// The lease remaining when a fenced transaction starts must exceed this margin.
+pub const LEASE_MARGIN: chrono::Duration = chrono::Duration::seconds(3);
+/// The executing run's claim on the scheduler lease. Every runtime write goes through
+/// [`Fence::transaction`], which re-checks the lease (holder, token, run, unexpired with
+/// margin) and the run's fence and status inside the write transaction.
+#[derive(Clone, Debug)]
 pub struct Fence {
-    pub pool: PgPool,
-    pub project_id: Uuid,
+    pub db: Db,
     pub run_id: Uuid,
     pub holder: Uuid,
     pub token: i64,
 }
 impl Fence {
-    pub async fn transaction(&self) -> Result<Transaction<'_, Postgres>> {
+    pub async fn transaction(&self) -> Result<Tx> {
         tokio::time::timeout(std::time::Duration::from_secs(5), self.transaction_inner())
             .await
             .context("execution fence check timed out")?
     }
-    async fn transaction_inner(&self) -> Result<Transaction<'_, Postgres>> {
-        let mut tx = tenant_tx(&self.pool, self.project_id).await?;
-        let valid:bool=sqlx::query_scalar("SELECT holder=$1 AND token=$2 AND run_id=$3 AND expires_at>clock_timestamp()+interval '3 seconds' FROM scheduler_lease WHERE singleton FOR UPDATE")
-            .bind(self.holder).bind(self.token).bind(self.run_id).fetch_one(&mut *tx).await?;
+    async fn transaction_inner(&self) -> Result<Tx> {
+        let mut tx = self.db.write().await?;
+        let valid: bool = sqlx::query_scalar(
+            "SELECT COALESCE(holder=$1 AND token=$2 AND run_id=$3 AND expires_at>$4,0) FROM scheduler_lease WHERE singleton=1",
+        )
+        .bind(db::id(self.holder))
+        .bind(self.token)
+        .bind(db::id(self.run_id))
+        .bind(db::ts(db::now() + LEASE_MARGIN))
+        .fetch_one(&mut *tx)
+        .await?;
         if !valid {
             bail!("execution lease lost");
         }
-        let row = sqlx::query("SELECT fence,status FROM runs WHERE id=$1 FOR UPDATE")
-            .bind(self.run_id)
+        let row = sqlx::query("SELECT fence,status FROM runs WHERE id=$1")
+            .bind(db::id(self.run_id))
             .fetch_one(&mut *tx)
             .await?;
-        if row.try_get::<i64, _>("fence")? != self.token
-            || row.try_get::<String, _>("status")? != "running"
-        {
+        if row.try_get::<i64, _>("fence")? != self.token || row.try_get::<String, _>("status")? != "running" {
             bail!("execution fenced");
         }
         Ok(tx)
     }
     pub async fn check(&self) -> Result<()> {
-        self.transaction()
-            .await?
-            .commit()
-            .await
-            .context("checking execution fence")
+        self.transaction().await?.commit().await.context("checking execution fence")
     }
-    /// New effects require current actor, credential, membership and connection authority.
-    /// Ordinary fence transactions intentionally remain usable for truthful cleanup.
-    pub async fn effect_transaction(&self) -> Result<Transaction<'_, Postgres>> {
+    /// New effects require current actor, credential and connection authority, and an
+    /// unexhausted token budget. Ordinary fence transactions stay usable for truthful cleanup.
+    pub async fn effect_transaction(&self) -> Result<Tx> {
         let mut tx = self.transaction().await?;
         let cancelled: bool = sqlx::query_scalar("SELECT cancel_requested FROM runs WHERE id=$1")
-            .bind(self.run_id)
+            .bind(db::id(self.run_id))
             .fetch_one(&mut *tx)
             .await?;
         if cancelled {
@@ -347,9 +345,7 @@ impl Fence {
         if !run_authorized(&mut tx, self.run_id).await? {
             bail!("initiating authority or integration was revoked");
         }
-        crate::integrations::execution_allowed(&mut tx, self.project_id)
-            .await
-            .map_err(|e| anyhow::anyhow!("{}", e.2))?;
+        execution_allowed(&mut tx).await?;
         Ok(tx)
     }
     pub async fn effect_check(&self) -> Result<()> {
@@ -357,46 +353,50 @@ impl Fence {
         Ok(())
     }
 }
-pub async fn events(
-    pool: &PgPool,
-    project_id: Uuid,
-    run_id: Uuid,
-    after: i64,
-    limit: i64,
-) -> Result<Vec<Event>, sqlx::Error> {
-    let mut tx = tenant_tx(pool, project_id).await?;
-    sqlx::query("SELECT id,run_id,kind,data,created_at FROM events WHERE run_id=$1 AND id>$2 ORDER BY id LIMIT $3").bind(run_id).bind(after).bind(limit).fetch_all(&mut *tx).await?.iter().map(event).collect()
+/// Tokens reported this UTC calendar month: `(input, output)`.
+pub async fn month_usage(tx: &mut SqliteConnection) -> Result<(i64, i64)> {
+    let now = db::now();
+    let start = Utc
+        .with_ymd_and_hms(now.year(), now.month(), 1, 0, 0, 0)
+        .single()
+        .context("start of month")?;
+    let row = sqlx::query(
+        "SELECT COALESCE(SUM(CAST(json_extract(usage,'$.input_tokens') AS INTEGER)),0) AS input_tokens,
+                COALESCE(SUM(CAST(json_extract(usage,'$.output_tokens') AS INTEGER)),0) AS output_tokens
+           FROM runs WHERE created_at>=$1",
+    )
+    .bind(db::ts(start))
+    .fetch_one(&mut *tx)
+    .await?;
+    Ok((row.try_get("input_tokens")?, row.try_get("output_tokens")?))
 }
-
-pub async fn tenant_tx(
-    pool: &PgPool,
-    project_id: Uuid,
-) -> Result<Transaction<'_, Postgres>, sqlx::Error> {
-    let mut tx = pool.begin().await?;
-    sqlx::query("SELECT set_config('app.project_id',$1,true)")
-        .bind(project_id.to_string())
-        .execute(&mut *tx)
+/// Checked before every new model effect: fails once this month's reported input plus
+/// output tokens reach the instance's `monthly_token_limit`. In-flight calls may finish
+/// above the budget.
+pub async fn execution_allowed(tx: &mut SqliteConnection) -> Result<()> {
+    let limit: Option<i64> = sqlx::query_scalar("SELECT CAST(json_extract(budget,'$.monthly_token_limit') AS INTEGER) FROM settings WHERE singleton=1")
+        .fetch_one(&mut *tx)
         .await?;
-    Ok(tx)
-}
-pub async fn command_lock(
-    tx: &mut Transaction<'_, Postgres>,
-    project: Uuid,
-    user: Uuid,
-    command: Option<Uuid>,
-) -> Result<()> {
-    if let Some(command) = command {
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
-            .bind(format!("starkbot:agent:{project}:{user}:{command}"))
-            .execute(&mut **tx)
-            .await?;
+    if let Some(limit) = limit {
+        let (input, output) = month_usage(tx).await?;
+        if input.saturating_add(output).max(0) >= limit {
+            bail!("instance monthly token budget is exhausted");
+        }
     }
     Ok(())
 }
-pub fn intersect_policy(
-    requested: &starkbot_core::Policy,
-    allowed: &starkbot_core::Policy,
-) -> starkbot_core::Policy {
+pub async fn events(db: &Db, run_id: Uuid, after: i64, limit: i64) -> Result<Vec<Event>, sqlx::Error> {
+    sqlx::query("SELECT id,run_id,kind,data,created_at FROM events WHERE run_id=$1 AND id>$2 ORDER BY id LIMIT $3")
+        .bind(db::id(run_id))
+        .bind(after)
+        .bind(limit)
+        .fetch_all(&db.reader)
+        .await?
+        .iter()
+        .map(event)
+        .collect()
+}
+pub fn intersect_policy(requested: &starkbot_core::Policy, allowed: &starkbot_core::Policy) -> starkbot_core::Policy {
     starkbot_core::Policy {
         allow_provision: requested.allow_provision && allowed.allow_provision,
         allow_write: requested.allow_write && allowed.allow_write,
@@ -405,174 +405,123 @@ pub fn intersect_policy(
         allow_public_preview: requested.allow_public_preview && allowed.allow_public_preview,
     }
 }
-/// Auto mode's standing approver: the member who enabled it, while their membership,
+/// Auto mode's standing approver: the member who enabled it, while their version,
 /// credential and control scope are still current. `None` when auto mode is off or revoked.
-pub async fn auto_approver(
-    tx: &mut Transaction<'_, Postgres>,
-    project_id: Uuid,
-    session_id: Uuid,
-) -> Result<Option<Uuid>> {
-    let row = sqlx::query("SELECT auto_approve,auto_approved_by,auto_approver_membership_id,auto_approver_membership_version,auto_approver_credential_id,auto_approver_credential_kind FROM sessions WHERE project_id=$1 AND id=$2")
-        .bind(project_id).bind(session_id).fetch_one(&mut **tx).await?;
+pub async fn auto_approver(tx: &mut SqliteConnection, session_id: Uuid) -> Result<Option<Uuid>> {
+    let row = sqlx::query("SELECT auto_approve,auto_approved_by,auto_approver_user_version,auto_approver_credential_id,auto_approver_credential_kind FROM sessions WHERE id=$1")
+        .bind(db::id(session_id))
+        .fetch_one(&mut *tx)
+        .await?;
     if !row.try_get::<bool, _>("auto_approve")? {
         return Ok(None);
     }
-    let user: Option<Uuid> = row.try_get("auto_approved_by")?;
+    let user = row.opt_uuid("auto_approved_by")?;
     let authorized = actor_authorized(
         tx,
-        project_id,
         user,
-        row.try_get("auto_approver_membership_id")?,
-        row.try_get("auto_approver_membership_version")?,
-        row.try_get("auto_approver_credential_id")?,
+        row.try_get("auto_approver_user_version")?,
+        row.opt_uuid("auto_approver_credential_id")?,
         row.try_get::<Option<String>, _>("auto_approver_credential_kind")?.as_deref(),
     )
     .await?;
     Ok(user.filter(|_| authorized))
 }
-pub async fn session_update(
-    tx: &mut Transaction<'_, Postgres>,
-    session: &Session,
-    kind: &str,
-) -> Result<()> {
-    crate::realtime::emit(
-        tx,
-        session.project_id,
-        "project",
-        session.project_id,
-        kind,
-        serde_json::to_value(session)?,
-    )
-    .await?;
-    crate::realtime::emit(
-        tx,
-        session.project_id,
-        "session",
-        session.id,
-        kind,
-        json!({"session":session}),
-    )
-    .await?;
+/// Publishes a session change to its bot's stream and its own stream.
+pub async fn session_update(tx: &mut SqliteConnection, session: &Session, kind: &str) -> Result<()> {
+    crate::outbox::emit(tx, "bot", session.bot_id, kind, serde_json::to_value(session)?).await?;
+    crate::outbox::emit(tx, "session", session.id, kind, json!({"session":session})).await?;
     Ok(())
 }
+/// Whether a pinned actor still holds control authority: the same user at the same
+/// version, an unrevoked credential with control or admin scope, and a member or admin role.
 pub async fn actor_authorized(
-    tx: &mut Transaction<'_, Postgres>,
-    project_id: Uuid,
+    tx: &mut SqliteConnection,
     user_id: Option<Uuid>,
-    membership_id: Option<Uuid>,
-    membership_version: Option<i64>,
+    user_version: Option<i64>,
     credential_id: Option<Uuid>,
     credential_kind: Option<&str>,
 ) -> Result<bool> {
-    let (Some(user), Some(member), Some(version), Some(credential), Some(kind)) = (
-        user_id,
-        membership_id,
-        membership_version,
-        credential_id,
-        credential_kind,
-    ) else {
+    let (Some(user), Some(version), Some(credential), Some(kind)) = (user_id, user_version, credential_id, credential_kind) else {
         return Ok(false);
     };
-    let current = sqlx::query("SELECT * FROM starkbot_lock_principal($1,$2,$3)")
-        .bind(credential)
-        .bind(kind)
-        .bind(project_id)
-        .fetch_optional(&mut **tx)
-        .await?;
-    let Some(current) = current else {
+    let Some(current) = crate::auth::Principal::resolve(tx, credential, kind).await? else {
         return Ok(false);
     };
-    Ok(current.try_get::<Uuid, _>("user_id")? == user
-        && current.try_get::<Uuid, _>("membership_id")? == member
-        && current.try_get::<i64, _>("membership_version")? == version
-        && matches!(
-            current.try_get::<String, _>("scope")?.as_str(),
-            "control" | "admin"
-        )
-        && matches!(
-            current.try_get::<String, _>("role")?.as_str(),
-            "admin" | "member"
-        ))
+    Ok(current.user_id == user
+        && current.user_version == version
+        && matches!(current.scope.as_str(), "control" | "admin")
+        && matches!(current.role.as_str(), "admin" | "member"))
 }
-pub async fn run_authorized(tx: &mut Transaction<'_, Postgres>, run_id: Uuid) -> Result<bool> {
-    let row = sqlx::query("SELECT * FROM runs WHERE id=$1")
-        .bind(run_id)
-        .fetch_one(&mut **tx)
-        .await?;
-    let buildr: Option<Uuid> = row.try_get("integration_id")?;
+/// Whether a run may still act: its pinned connections are live at their pinned versions,
+/// and its initiator, every accepted steering contributor and every consumed approval's
+/// approver still hold control authority.
+pub async fn run_authorized(tx: &mut SqliteConnection, run_id: Uuid) -> Result<bool> {
+    let row = sqlx::query("SELECT * FROM runs WHERE id=$1").bind(db::id(run_id)).fetch_one(&mut *tx).await?;
+    let buildr = row.opt_uuid("integration_id")?;
     let buildr_version: Option<i64> = row.try_get("integration_version")?;
-    let Some(provider) = row.try_get::<Option<Uuid>, _>("provider_integration_id")? else {
+    let Some(provider) = row.opt_uuid("provider_integration_id")? else {
         return Ok(false);
     };
     if buildr.is_some() != buildr_version.is_some() {
         return Ok(false);
     }
-    let ids = [provider, buildr.unwrap_or(provider)];
-    let connections=sqlx::query("SELECT id,version,revoked_at FROM project_integrations WHERE project_id=$1 AND id=ANY($2) ORDER BY id FOR SHARE")
-        .bind(row.try_get::<Uuid,_>("project_id")?).bind(ids.as_slice()).fetch_all(&mut **tx).await?;
+    let connections = sqlx::query("SELECT id,version,revoked_at FROM integrations WHERE id IN ($1,$2) ORDER BY id")
+        .bind(db::id(provider))
+        .bind(db::id(buildr.unwrap_or(provider)))
+        .fetch_all(&mut *tx)
+        .await?;
     if connections.len() != 1 + usize::from(buildr.is_some()) {
         return Ok(false);
     }
     for connection in connections {
-        let expected: Option<i64> = if Some(connection.try_get::<Uuid, _>("id")?) == buildr {
+        let expected: Option<i64> = if Some(connection.uuid("id")?) == buildr {
             buildr_version
         } else {
             row.try_get("provider_integration_version")?
         };
-        if Some(connection.try_get::<i64, _>("version")?) != expected
-            || connection
-                .try_get::<Option<chrono::DateTime<chrono::Utc>>, _>("revoked_at")?
-                .is_some()
-        {
+        if Some(connection.try_get::<i64, _>("version")?) != expected || connection.opt_time("revoked_at")?.is_some() {
             return Ok(false);
         }
     }
     if !actor_authorized(
         tx,
-        row.try_get("project_id")?,
-        row.try_get("user_id")?,
-        row.try_get("membership_id")?,
-        row.try_get("membership_version")?,
-        row.try_get("credential_id")?,
-        row.try_get::<Option<String>, _>("credential_kind")?
-            .as_deref(),
+        row.opt_uuid("user_id")?,
+        row.try_get("user_version")?,
+        row.opt_uuid("credential_id")?,
+        row.try_get::<Option<String>, _>("credential_kind")?.as_deref(),
     )
     .await?
     {
         return Ok(false);
     }
-    let contributors=sqlx::query("SELECT DISTINCT user_id,membership_id,membership_version,credential_id,credential_kind FROM steering WHERE run_id=$1 AND accepted ORDER BY user_id,credential_id")
-        .bind(run_id).fetch_all(&mut **tx).await?;
+    let contributors = sqlx::query("SELECT DISTINCT user_id,user_version,credential_id,credential_kind FROM steering WHERE run_id=$1 AND accepted ORDER BY user_id,credential_id")
+        .bind(db::id(run_id))
+        .fetch_all(&mut *tx)
+        .await?;
     for contributor in contributors {
         if !actor_authorized(
             tx,
-            row.try_get("project_id")?,
-            contributor.try_get("user_id")?,
-            contributor.try_get("membership_id")?,
-            contributor.try_get("membership_version")?,
-            contributor.try_get("credential_id")?,
-            contributor
-                .try_get::<Option<String>, _>("credential_kind")?
-                .as_deref(),
+            contributor.opt_uuid("user_id")?,
+            contributor.try_get("user_version")?,
+            contributor.opt_uuid("credential_id")?,
+            contributor.try_get::<Option<String>, _>("credential_kind")?.as_deref(),
         )
         .await?
         {
             return Ok(false);
         }
     }
-    let approvers=sqlx::query("SELECT DISTINCT resolved_by,approver_membership_id,approver_membership_version,approver_credential_id,approver_credential_kind FROM approvals WHERE run_id=$1 AND status='consumed' ORDER BY resolved_by,approver_credential_id")
-        .bind(run_id).fetch_all(&mut **tx).await?;
+    let approvers = sqlx::query("SELECT DISTINCT resolved_by,approver_user_version,approver_credential_id,approver_credential_kind FROM approvals WHERE run_id=$1 AND status='consumed' ORDER BY resolved_by,approver_credential_id")
+        .bind(db::id(run_id))
+        .fetch_all(&mut *tx)
+        .await?;
     for approver in approvers {
         if !actor_authorized(
             tx,
-            row.try_get("project_id")?,
-            approver.try_get("resolved_by")?,
-            approver.try_get("approver_membership_id")?,
-            approver.try_get("approver_membership_version")?,
-            approver.try_get("approver_credential_id")?,
-            approver
-                .try_get::<Option<String>, _>("approver_credential_kind")?
-                .as_deref(),
+            approver.opt_uuid("resolved_by")?,
+            approver.try_get("approver_user_version")?,
+            approver.opt_uuid("approver_credential_id")?,
+            approver.try_get::<Option<String>, _>("approver_credential_kind")?.as_deref(),
         )
         .await?
         {
@@ -581,8 +530,10 @@ pub async fn run_authorized(tx: &mut Transaction<'_, Postgres>, run_id: Uuid) ->
     }
     Ok(true)
 }
+/// Queues a run for `session`, pinning the initiating principal and the live provider
+/// (and Buildr, when connected) connections at their current versions.
 pub async fn insert_run(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut SqliteConnection,
     session: &Session,
     principal: &crate::auth::Principal,
     command_id: Option<Uuid>,
@@ -591,50 +542,47 @@ pub async fn insert_run(
         .provider
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("select a provider and model before sending"))?;
-    anyhow::ensure!(
-        session.model.is_some(),
-        "select a provider and model before sending"
-    );
-    anyhow::ensure!(
-        principal.project_id == session.project_id,
-        "session does not belong to the initiating project"
-    );
-    let buildr = sqlx::query("SELECT id,version FROM project_integrations WHERE project_id=$1 AND kind='buildr' AND revoked_at IS NULL FOR SHARE")
-        .bind(session.project_id)
-        .fetch_optional(&mut **tx)
+    anyhow::ensure!(session.model.is_some(), "select a provider and model before sending");
+    let buildr = sqlx::query("SELECT id,version FROM integrations WHERE kind='buildr' AND revoked_at IS NULL")
+        .fetch_optional(&mut *tx)
         .await?;
-    let buildr_id = buildr
-        .as_ref()
-        .map(|r| r.try_get::<Uuid, _>("id"))
-        .transpose()?;
-    let buildr_version = buildr
-        .as_ref()
-        .map(|r| r.try_get::<i64, _>("version"))
-        .transpose()?;
-    let connection = sqlx::query("SELECT id,version FROM project_integrations WHERE project_id=$1 AND kind=$2 AND revoked_at IS NULL FOR SHARE")
-        .bind(session.project_id).bind(provider).fetch_optional(&mut **tx).await?
-        .ok_or_else(|| anyhow::anyhow!("selected provider connection unavailable; connect it in project settings"))?;
+    let buildr_id = buildr.as_ref().map(|r| r.uuid("id")).transpose()?;
+    let buildr_version = buildr.as_ref().map(|r| r.try_get::<i64, _>("version")).transpose()?;
+    let connection = sqlx::query("SELECT id,version FROM integrations WHERE kind=$1 AND revoked_at IS NULL")
+        .bind(provider)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("selected provider connection unavailable; connect it in instance settings"))?;
     let id = Uuid::new_v4();
-    sqlx::query("INSERT INTO runs(id,project_id,session_id,user_id,membership_id,membership_version,credential_id,credential_kind,integration_id,integration_version,provider_integration_id,provider_integration_version,command_id,status) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,'queued')")
-        .bind(id).bind(session.project_id).bind(session.id).bind(principal.user_id).bind(principal.membership_id).bind(principal.membership_version)
-        .bind(principal.credential_id).bind(&principal.credential_kind).bind(buildr_id)
-        .bind(buildr_version).bind(connection.try_get::<Uuid,_>("id")?)
-        .bind(connection.try_get::<i64,_>("version")?).bind(command_id).execute(&mut **tx).await?;
+    sqlx::query("INSERT INTO runs(id,session_id,user_id,user_version,credential_id,credential_kind,integration_id,integration_version,provider_integration_id,provider_integration_version,command_id,status,created_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'queued',$12)")
+        .bind(db::id(id))
+        .bind(db::id(session.id))
+        .bind(db::id(principal.user_id))
+        .bind(principal.user_version)
+        .bind(db::id(principal.credential_id))
+        .bind(&principal.credential_kind)
+        .bind(db::opt_id(buildr_id))
+        .bind(buildr_version)
+        .bind(db::id(connection.uuid("id")?))
+        .bind(connection.try_get::<i64, _>("version")?)
+        .bind(db::opt_id(command_id))
+        .bind(db::ts(db::now()))
+        .execute(&mut *tx)
+        .await?;
+    sync_run_status(tx, id).await?;
     Ok(id)
 }
 
 /// Durable tool binding of a session: the bot workspace it is attached to and that
 /// workspace's authoritative checkouts, plus the bot workspace this run's pinned
 /// Buildr connection may attach it to.
-pub async fn tool_context(
-    tx: &mut Transaction<'_, Postgres>,
-    session_id: Uuid,
-    run_id: Uuid,
-) -> Result<starkbot_core::ToolContext> {
-    let row = sqlx::query("SELECT project_id,workspace_id FROM sessions WHERE id=$1")
-        .bind(session_id).fetch_one(&mut **tx).await?;
-    let mut workspace_id: Option<Uuid> = row.try_get("workspace_id")?;
-    let bot_workspace = reusable_bot_workspace(tx, row.try_get("project_id")?, run_id).await?;
+pub async fn tool_context(tx: &mut SqliteConnection, session_id: Uuid, run_id: Uuid) -> Result<starkbot_core::ToolContext> {
+    let row = sqlx::query("SELECT bot_id,workspace_id FROM sessions WHERE id=$1")
+        .bind(db::id(session_id))
+        .fetch_one(&mut *tx)
+        .await?;
+    let mut workspace_id = row.opt_uuid("workspace_id")?;
+    let bot_workspace = reusable_bot_workspace(tx, row.uuid("bot_id")?, run_id).await?;
     // A run never uses a workspace its pinned Buildr connection may not reuse (created
     // by a revoked or replaced connection, or retired): tools see no binding, and
     // workspace_create re-attaches or provisions. Read-only API views (nil run) keep it.
@@ -650,93 +598,122 @@ pub async fn tool_context(
     })
 }
 /// The bot's workspace, only when it was created by the exact live Buildr connection
-/// `run_id` is pinned to; other runs create a new one.
-pub async fn reusable_bot_workspace(
-    tx: &mut Transaction<'_, Postgres>,
-    project_id: Uuid,
-    run_id: Uuid,
-) -> Result<Option<Uuid>> {
-    Ok(sqlx::query_scalar("SELECT b.workspace_id FROM bot_workspaces b JOIN runs r ON r.id=$2 AND r.project_id=b.project_id AND r.integration_id=b.integration_id AND r.integration_version=b.integration_version JOIN project_integrations k ON k.project_id=b.project_id AND k.id=b.integration_id AND k.version=b.integration_version AND k.kind='buildr' AND k.revoked_at IS NULL WHERE b.project_id=$1")
-        .bind(project_id).bind(run_id).fetch_optional(&mut **tx).await?)
+/// `run_id` (a run of this bot) is pinned to; other runs create a new one.
+pub async fn reusable_bot_workspace(tx: &mut SqliteConnection, bot_id: Uuid, run_id: Uuid) -> Result<Option<Uuid>> {
+    Ok(sqlx::query(
+        "SELECT b.workspace_id FROM bot_workspaces b
+          JOIN runs r ON r.id=$2 AND r.integration_id=b.integration_id AND r.integration_version=b.integration_version
+          JOIN sessions s ON s.id=r.session_id AND s.bot_id=b.bot_id
+          JOIN integrations k ON k.id=b.integration_id AND k.version=b.integration_version AND k.kind='buildr' AND k.revoked_at IS NULL
+          WHERE b.bot_id=$1",
+    )
+    .bind(db::id(bot_id))
+    .bind(db::id(run_id))
+    .fetch_optional(&mut *tx)
+    .await?
+    .map(|row| row.uuid("workspace_id"))
+    .transpose()?)
 }
 /// Checkouts of `workspace_id`, oldest first, seen by `session_id`: its own branch in
 /// each and who holds each working-tree lease.
 pub async fn workspace_checkouts(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut SqliteConnection,
     session_id: Uuid,
     workspace_id: Option<Uuid>,
 ) -> Result<Vec<starkbot_core::Checkout>> {
     let Some(workspace_id) = workspace_id else { return Ok(Vec::new()) };
-    // Another session's lease carries that holder's state, judged like `session_idle`:
-    // `active` with a run queued, running or awaiting input; else `unreconciled`, naming
-    // the run to reconcile, with unresolved remote effects; else `idle`.
-    sqlx::query("SELECT w.repo,w.dir,b.branch,w.default_branch,w.lease_session_id,CASE WHEN w.lease_session_id IS NULL OR w.lease_session_id=$1 THEN NULL WHEN EXISTS(SELECT 1 FROM runs r WHERE r.session_id=w.lease_session_id AND r.status IN ('queued','running','awaiting_input')) THEN 'active' WHEN u.run_id IS NOT NULL THEN 'unreconciled' ELSE 'idle' END AS holder,u.run_id AS unresolved_run FROM workspace_checkouts w LEFT JOIN checkout_branches b ON b.workspace_id=w.workspace_id AND b.dir=w.dir AND b.session_id=$1 LEFT JOIN LATERAL (SELECT starkbot_unresolved_run(w.lease_session_id,NULL,NULL) AS run_id WHERE w.lease_session_id<>$1) u ON true WHERE w.workspace_id=$2 ORDER BY w.created_at,w.dir")
-        .bind(session_id).bind(workspace_id).fetch_all(&mut **tx).await?
-        .iter()
-        .map(|row| Ok(starkbot_core::Checkout {
+    let rows = sqlx::query(
+        "SELECT w.repo,w.dir,b.branch,w.default_branch,w.lease_session_id,
+          EXISTS(SELECT 1 FROM runs r WHERE r.session_id=w.lease_session_id AND r.status IN ('queued','running','awaiting_input')) AS holder_active
+          FROM workspace_checkouts w
+          LEFT JOIN checkout_branches b ON b.workspace_id=w.workspace_id AND b.dir=w.dir AND b.session_id=$1
+          WHERE w.workspace_id=$2 ORDER BY w.created_at,w.dir",
+    )
+    .bind(db::id(session_id))
+    .bind(db::id(workspace_id))
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut checkouts = Vec::with_capacity(rows.len());
+    for row in rows {
+        let holder_session = row.opt_uuid("lease_session_id")?;
+        // Another session's lease carries that holder's state, judged like `session_idle`:
+        // `active` with a run queued, running or awaiting input; else `unreconciled`, naming
+        // the run to reconcile, with unresolved remote effects; else `idle`.
+        let lease = match holder_session.filter(|holder| *holder != session_id) {
+            None => None,
+            Some(holder) => {
+                let (state, run_id) = if row.try_get::<bool, _>("holder_active")? {
+                    ("active", None)
+                } else {
+                    match unresolved_run(tx, holder, None, None).await? {
+                        Some(run) => ("unreconciled", Some(run)),
+                        None => ("idle", None),
+                    }
+                };
+                Some(starkbot_core::LeaseHolder { run_id, session_id: holder, holder: state.into() })
+            }
+        };
+        checkouts.push(starkbot_core::Checkout {
             repo: row.try_get("repo")?,
             dir: row.try_get("dir")?,
             branch: row.try_get("branch")?,
             default_branch: row.try_get("default_branch")?,
-            lease_session_id: row.try_get("lease_session_id")?,
-            lease: match (row.try_get::<Option<Uuid>, _>("lease_session_id")?, row.try_get::<Option<String>, _>("holder")?) {
-                (Some(session_id), Some(holder)) => Some(starkbot_core::LeaseHolder {
-                    run_id: if holder == "unreconciled" { row.try_get("unresolved_run")? } else { None },
-                    session_id,
-                    holder,
-                }),
-                _ => None,
-            },
-        }))
-        .collect()
+            lease_session_id: holder_session,
+            lease,
+        });
+    }
+    Ok(checkouts)
 }
-/// Explicit per-workspace run guard: serializes on `workspace_id` and reports whether a
-/// run other than `run_id` is running in a session bound to it. The global scheduler
-/// lease already admits one root run; this keeps shared workspaces serialized if not.
-pub async fn workspace_busy(
-    tx: &mut Transaction<'_, Postgres>,
-    workspace_id: Uuid,
-    run_id: Uuid,
-) -> Result<bool> {
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
-        .bind(format!("starkbot:workspace:{workspace_id}"))
-        .execute(&mut **tx)
-        .await?;
-    Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sessions s JOIN runs r ON r.project_id=s.project_id AND r.session_id=s.id WHERE s.workspace_id=$1 AND r.status='running' AND r.id<>$2)")
-        .bind(workspace_id).bind(run_id).fetch_one(&mut **tx).await?)
+/// Explicit per-workspace run guard: whether a run other than `run_id` is running in a
+/// session bound to `workspace_id`. The global scheduler lease already admits one root
+/// run; this keeps shared workspaces serialized if that changes.
+pub async fn workspace_busy(tx: &mut SqliteConnection, workspace_id: Uuid, run_id: Uuid) -> Result<bool> {
+    Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sessions s JOIN runs r ON r.session_id=s.id WHERE s.workspace_id=$1 AND r.status='running' AND r.id<>$2)")
+        .bind(db::id(workspace_id))
+        .bind(db::id(run_id))
+        .fetch_one(&mut *tx)
+        .await?)
 }
 /// Whether `session_id` is idle: no run queued, running or awaiting input, and no
 /// unresolved remote effects. Only an idle session's checkout lease may be reclaimed
 /// (clean tree) or taken over (dirty tree, with the user's approval).
-pub async fn session_idle(tx: &mut Transaction<'_, Postgres>, session_id: Uuid) -> Result<bool> {
+pub async fn session_idle(tx: &mut SqliteConnection, session_id: Uuid) -> Result<bool> {
     let active: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM runs WHERE session_id=$1 AND status IN ('queued','running','awaiting_input'))")
-        .bind(session_id).fetch_one(&mut **tx).await?;
+        .bind(db::id(session_id))
+        .fetch_one(&mut *tx)
+        .await?;
     Ok(!active && !has_unresolved(tx, session_id, None, None).await?)
 }
 /// The run of `session_id` the user must reconcile: its newest run with unresolved
 /// remote effects, when it has no run queued, running or awaiting input.
-pub async fn unreconciled_run(tx: &mut Transaction<'_, Postgres>, session_id: Uuid) -> Result<Option<Uuid>> {
-    Ok(sqlx::query_scalar("SELECT starkbot_unresolved_run($1,NULL,NULL) WHERE NOT EXISTS(SELECT 1 FROM runs WHERE session_id=$1 AND status IN ('queued','running','awaiting_input'))")
-        .bind(session_id).fetch_optional(&mut **tx).await?.flatten())
+pub async fn unreconciled_run(tx: &mut SqliteConnection, session_id: Uuid) -> Result<Option<Uuid>> {
+    let active: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM runs WHERE session_id=$1 AND status IN ('queued','running','awaiting_input'))")
+        .bind(db::id(session_id))
+        .fetch_one(&mut *tx)
+        .await?;
+    if active {
+        return Ok(None);
+    }
+    unresolved_run(tx, session_id, None, None).await
 }
 
 pub async fn approval_binding(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut SqliteConnection,
     run_id: Uuid,
     context: &starkbot_core::ToolContext,
     call: &starkbot_core::ToolCall,
 ) -> Result<Value> {
-    let row=sqlx::query("SELECT project_id,user_id,membership_id,membership_version,credential_id,credential_kind,integration_id,integration_version,provider_integration_id,provider_integration_version FROM runs WHERE id=$1")
-        .bind(run_id).fetch_one(&mut **tx).await?;
-    let mut binding =
-        json!({"project_id":row.try_get::<Uuid,_>("project_id")?,"session_id":context.session_id,
+    let row = sqlx::query("SELECT s.bot_id,r.user_id,r.user_version,r.credential_id,r.credential_kind,r.integration_id,r.integration_version,r.provider_integration_id,r.provider_integration_version FROM runs r JOIN sessions s ON s.id=r.session_id WHERE r.id=$1")
+        .bind(db::id(run_id))
+        .fetch_one(&mut *tx)
+        .await?;
+    let mut binding = json!({"bot_id":row.uuid("bot_id")?,"session_id":context.session_id,
         "workspace_id":context.workspace_id,
         "owned_publication_branch":format!("starkbot/{}",context.session_id),
-        "user_id":row.try_get::<Option<Uuid>,_>("user_id")?,"membership_id":row.try_get::<Option<Uuid>,_>("membership_id")?,
-        "membership_version":row.try_get::<Option<i64>,_>("membership_version")?,"credential_id":row.try_get::<Option<Uuid>,_>("credential_id")?,
-        "credential_kind":row.try_get::<Option<String>,_>("credential_kind")?,"integration_id":row.try_get::<Option<Uuid>,_>("integration_id")?,
-        "integration_version":row.try_get::<Option<i64>,_>("integration_version")?,
-        "provider_integration_id":row.try_get::<Option<Uuid>,_>("provider_integration_id")?,
+        "user_id":row.opt_uuid("user_id")?,"user_version":row.try_get::<Option<i64>,_>("user_version")?,
+        "credential_id":row.opt_uuid("credential_id")?,"credential_kind":row.try_get::<Option<String>,_>("credential_kind")?,
+        "integration_id":row.opt_uuid("integration_id")?,"integration_version":row.try_get::<Option<i64>,_>("integration_version")?,
+        "provider_integration_id":row.opt_uuid("provider_integration_id")?,
         "provider_integration_version":row.try_get::<Option<i64>,_>("provider_integration_version")?});
     // The exact repository/checkout the action targets. Absent for tools without
     // one, so their approval digests are unchanged.
@@ -761,15 +738,11 @@ pub fn public_value(value: &Value) -> Value {
 
 /// Complete only orphaned calls belonging to terminal runs. This never invokes a tool.
 /// A new run must not adopt old call IDs into its own effect journal.
-pub async fn repair_terminal_tools(
-    tx: &mut Transaction<'_, Postgres>,
-    session_id: Uuid,
-) -> Result<()> {
-    let context: Option<Value> =
-        sqlx::query_scalar("SELECT context FROM sessions WHERE id=$1 FOR UPDATE")
-            .bind(session_id)
-            .fetch_one(&mut **tx)
-            .await?;
+pub async fn repair_terminal_tools(tx: &mut SqliteConnection, session_id: Uuid) -> Result<()> {
+    let context: Option<Value> = sqlx::query_scalar("SELECT context FROM sessions WHERE id=$1")
+        .bind(db::id(session_id))
+        .fetch_one(&mut *tx)
+        .await?;
     let Some(context) = context else {
         return Ok(());
     };
@@ -785,8 +758,17 @@ pub async fn repair_terminal_tools(
     }
     let mut repaired = false;
     for call_id in pending {
-        let origin=sqlx::query("SELECT m.run_id,r.status,r.remote_job,i.state,i.permission,i.result,i.checkpoint FROM messages m JOIN runs r ON r.id=m.run_id LEFT JOIN tool_invocations i ON i.run_id=m.run_id AND i.call_id=$2 WHERE m.session_id=$1 AND m.message->>'role'='assistant' AND m.message->'tool_calls' @> jsonb_build_array(jsonb_build_object('id',$2::text)) ORDER BY m.id DESC LIMIT 1")
-            .bind(session_id).bind(&call_id).fetch_optional(&mut **tx).await?;
+        let origin = sqlx::query(
+            "SELECT m.run_id,r.status,r.remote_job,i.state,i.permission,i.result,i.checkpoint FROM messages m
+              JOIN runs r ON r.id=m.run_id LEFT JOIN tool_invocations i ON i.run_id=m.run_id AND i.call_id=$2
+              WHERE m.session_id=$1 AND json_extract(m.message,'$.role')='assistant'
+              AND EXISTS(SELECT 1 FROM json_each(m.message,'$.tool_calls') c WHERE json_extract(c.value,'$.id')=$2)
+              ORDER BY m.id DESC LIMIT 1",
+        )
+        .bind(db::id(session_id))
+        .bind(&call_id)
+        .fetch_optional(&mut *tx)
+        .await?;
         let Some(origin) = origin else {
             bail!("pending assistant tool call has no durable originating message");
         };
@@ -794,7 +776,7 @@ pub async fn repair_terminal_tools(
         if !matches!(status.as_str(), "succeeded" | "failed" | "cancelled") {
             continue;
         }
-        let run_id: Uuid = origin.try_get("run_id")?;
+        let run_id = origin.uuid("run_id")?;
         let state: Option<String> = origin.try_get("state")?;
         let checkpoint: Option<Value> = origin.try_get("checkpoint")?;
         let saved:Option<Value>=origin.try_get::<Option<Value>,_>("result")?
@@ -815,29 +797,15 @@ pub async fn repair_terminal_tools(
                 .filter(|v| v["tool_call_id"].as_str() == Some(call_id.as_str()));
             let remote_job_id = checkpoint
                 .as_ref()
-                .and_then(|v| {
-                    v["job_id"]
-                        .as_str()
-                        .or_else(|| v["result"]["remote_job_id"].as_str())
-                })
+                .and_then(|v| v["job_id"].as_str().or_else(|| v["result"]["remote_job_id"].as_str()))
                 .or_else(|| remote.as_ref().and_then(|v| v["job_id"].as_str()))
                 .map(str::to_owned);
             let dispatched = matches!(state.as_deref(), Some("started" | "indeterminate"));
             let permission: Option<String> = origin.try_get("permission")?;
-            let disposition = if dispatched
-                && permission.as_deref() == Some("read")
-                && state.as_deref() != Some("indeterminate")
-            {
+            let disposition = if dispatched && permission.as_deref() == Some("read") && state.as_deref() != Some("indeterminate") {
                 None
             } else {
-                Some(
-                    if dispatched {
-                        "interrupted_remote_unknown"
-                    } else {
-                        "cancelled_before_dispatch"
-                    }
-                    .into(),
-                )
+                Some(if dispatched { "interrupted_remote_unknown" } else { "cancelled_before_dispatch" }.into())
             };
             ToolResult {
                 content: json!({"error":format!("The originating run ended ({status}) before this tool result was recorded. This call will not be replayed. A dispatched remote operation may still be running or may have completed; inspect remote evidence before attempting it again."),"originating_run_id":run_id,"dispatched_or_indeterminate":dispatched,"remote_job":remote}),
@@ -848,52 +816,45 @@ pub async fn repair_terminal_tools(
         };
         let value = serde_json::to_value(&result)?;
         if known {
-            sqlx::query(
-                "UPDATE tool_invocations SET state=$3,result=$4 WHERE run_id=$1 AND call_id=$2",
-            )
-            .bind(run_id)
-            .bind(&call_id)
-            .bind(if unresolved_result(&result) {
-                "indeterminate"
-            } else {
-                "completed"
-            })
-            .bind(&value)
-            .execute(&mut **tx)
-            .await?;
+            sqlx::query("UPDATE tool_invocations SET state=$3,result=$4 WHERE run_id=$1 AND call_id=$2")
+                .bind(db::id(run_id))
+                .bind(&call_id)
+                .bind(if unresolved_result(&result) { "indeterminate" } else { "completed" })
+                .bind(&value)
+                .execute(&mut *tx)
+                .await?;
         }
         let mut message = Message::text("tool", serde_json::to_string(&result)?);
         message.tool_call_id = Some(call_id.clone());
         message.is_error = result.is_error;
         let encoded = serde_json::to_value(&message)?;
-        let inserted=sqlx::query("INSERT INTO messages(session_id,run_id,message) VALUES($1,$2,$3) ON CONFLICT DO NOTHING RETURNING id").bind(session_id).bind(run_id).bind(&encoded).fetch_optional(&mut **tx).await?;
+        let inserted = sqlx::query("INSERT INTO messages(session_id,run_id,message,created_at) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING RETURNING id")
+            .bind(db::id(session_id))
+            .bind(db::id(run_id))
+            .bind(&encoded)
+            .bind(db::ts(db::now()))
+            .fetch_optional(&mut *tx)
+            .await?;
         if inserted.is_some() {
             if !known {
-                append_event(
-                    tx,
-                    run_id,
-                    "tool_result",
-                    json!({"tool_call_id":call_id,"result":value,"recovered_terminal":true}),
-                )
-                .await?;
+                append_event(tx, run_id, "tool_result", json!({"tool_call_id":call_id,"result":value,"recovered_terminal":true})).await?;
             }
-            append_event(
-                tx,
-                run_id,
-                "message",
-                json!({"message":encoded,"recovered_terminal":true}),
-            )
-            .await?;
+            append_event(tx, run_id, "message", json!({"message":encoded,"recovered_terminal":true})).await?;
             messages.push(message);
             repaired = true;
         }
-        sqlx::query("UPDATE approvals SET status='denied' WHERE run_id=$1 AND call_id=$2 AND status IN ('pending','approved')").bind(run_id).bind(&call_id).execute(&mut **tx).await?;
+        sqlx::query("UPDATE approvals SET status='denied' WHERE run_id=$1 AND call_id=$2 AND status IN ('pending','approved')")
+            .bind(db::id(run_id))
+            .bind(&call_id)
+            .execute(&mut *tx)
+            .await?;
     }
     if repaired {
-        sqlx::query("UPDATE sessions SET context=$2 WHERE id=$1")
-            .bind(session_id)
+        sqlx::query("UPDATE sessions SET context=$2,updated_at=$3 WHERE id=$1")
+            .bind(db::id(session_id))
             .bind(serde_json::to_value(messages)?)
-            .execute(&mut **tx)
+            .bind(db::ts(db::now()))
+            .execute(&mut *tx)
             .await?;
     }
     Ok(())

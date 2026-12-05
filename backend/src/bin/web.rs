@@ -6,10 +6,14 @@ async fn main() -> anyhow::Result<()> {
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
-    let state = AppState::from_config(Config::from_env()?);
-    state.validate_runtime_database().await?;
+    let config = Config::from_env()?;
+    let missing = config.missing();
+    if !missing.is_empty() {
+        tracing::warn!(missing=?missing,"required configuration missing; /health/ready reports it");
+    }
+    let state = AppState::open(config).await?;
+    tracing::info!(data_dir=%state.config.data_dir.display(),"database ready");
     let shutdown = state.shutdown.clone();
-    let drained = state.scheduler_done.clone();
     let host = std::env::var("HOST").unwrap_or_else(|_| "0.0.0.0".into());
     let port = std::env::var("PORT")
         .unwrap_or_else(|_| "8080".into())
@@ -32,7 +36,5 @@ async fn main() -> anyhow::Result<()> {
             shutdown.cancel();
         })
         .await?;
-    // Wait for the actual scheduler drain, bounded below Render's usual shutdown grace.
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(22), drained.cancelled()).await;
     Ok(())
 }
