@@ -139,6 +139,9 @@
 .agent-composer-guidance button { font-size: inherit; padding: 0; background: transparent; border: 0; color: var(--accent); }
 .agent-model-save-hint { margin: .35rem .4rem 0; color: var(--muted); font-size: .63rem; }
 .agent-readonly { margin: .4rem 0 0; padding: .9rem; border-top: 1px solid var(--line); color: var(--muted); font-size: .8rem; text-align: center; }
+.agent-archived { margin: .4rem 0 0; padding: .9rem; border-top: 1px solid var(--line); display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: .6rem; color: var(--muted); font-size: .8rem; }
+.agent-archived p { margin: 0; }
+.agent-archived .error { flex-basis: 100%; }
 .agent-no-session { flex: 1; min-height: 0; overflow: auto; padding: 1.5rem; display: flex; flex-direction: column; }
 .agent-no-session .empty { max-width: 530px; padding: 2rem .5rem; }
 .agent-no-session .empty h1 { font-size: 1.65rem; }

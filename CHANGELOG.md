@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Unarchive sessions from the conversation
+
+- An archived session replaces the composer with "This conversation is archived." and an **Unarchive session** button (write access; `PATCH …/sessions/{id} {archived:false}`), instead of a composer whose sends failed with `409`. Viewers see the notice without the button. The Settings action is renamed from "Reopen session" to "Unarchive session", and archived sessions show an **Archived** badge in the sidebar when "Include archived" is on.
+
 ### Adopt orphaned checkouts with approval
 
 - A checkout with uncommitted changes but no lease holder (for example edits resurrected when Buildr restored a stale checkpoint on wake) no longer blocks every mutating call. The call pauses for an exact-action approval of the new `CheckoutAdoption` permission, which policy never grants: the card ("Adopt uncommitted changes in <repo>") lists the changed files, and the binding carries a fingerprint of HEAD, status, tracked diff and untracked contents from a read-only helper op.
