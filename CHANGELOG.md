@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### New session button replaces the sidebar search
+
+- The Agent sessions sidebar (the drawer on phones) starts with a full-width **New session** button for members with write access, in bot views too, where there was no way to start another conversation. It replaces the session search field; the small header button is gone. "Include archived" stays under Session filters.
+
 ### Taking over a checkout starts from the current default branch
 
 - A session taking a clean checkout's lease (free, reclaimed from an idle holder or transferred) without its own branch there now moves the tree to the freshly fetched `origin/<default>` on a detached HEAD before the call runs (local default branch, authenticated Buildr `git pull --ff-only`, new helper op `sync_base`). Its first commit then creates `starkbot/<session>` from the current base instead of from the previous holder's unmerged commits, which a live session had mistaken for "already on main". The result carries `checkout_synced {repo, dir, base, sha, previous}` and a `checkout_synced` event is recorded. If the update fails the call is refused ("could not update <repo> to origin/<default>; retry"), nothing is written and the lease is released, so nothing is built on a stale base.

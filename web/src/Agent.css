@@ -16,7 +16,7 @@
 .agent-workspace .secondary-sidebar { flex-basis: 246px; }
 .agent-workspace .sidebar .section-title { gap: .5rem; align-items: flex-start; }
 .agent-workspace .sidebar .section-title h2 { line-height: 1.7; }
-.agent-workspace .sidebar .section-title button { font-size: .72rem; white-space: nowrap; }
+.agent-new-session { width: 100%; margin-bottom: .75rem; }
 .agent-workspace .sidebar input { font-size: .8rem; }
 .agent-session-filters { margin-bottom: 1rem; }
 .agent-workspace .resource-link { padding: .8rem .85rem; gap: .35rem; }

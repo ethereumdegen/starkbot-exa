@@ -38,7 +38,7 @@ export function AgentPage(){
  const [serverLocked,setServerLocked]=useState(false);
  useEffect(()=>setServerLocked(false),[sessionId]);
  useEffect(()=>{setProvider(session.data?.provider||catalog.data?.default_provider||'');setModel(session.data?.model||catalog.data?.default_model||'');},[session.data?.id,session.data?.provider,session.data?.model,catalog.data?.default_provider,catalog.data?.default_model]);
- const [search,setSearch]=useState(''),[archived,setArchived]=useState(false),[message,setMessage]=useState(''),[mode,setMode]=useState('turn'),[selectedRun,setSelectedRun]=useState(''),[diff,setDiff]=useState<unknown>();const action=useAction();const inputId=useRef(uuid());
+ const [archived,setArchived]=useState(false),[message,setMessage]=useState(''),[mode,setMode]=useState('turn'),[selectedRun,setSelectedRun]=useState(''),[diff,setDiff]=useState<unknown>();const action=useAction();const inputId=useRef(uuid());
  const [sending,setSending]=useState(false),[atBottom,setAtBottom]=useState(true);
  const [reviewingApprovals,setReviewingApprovals]=useState(false);
  const approvalRegion=useDialogFocus(mobile&&reviewingApprovals,()=>setReviewingApprovals(false),'agent-review-approvals');
@@ -141,15 +141,14 @@ export function AgentPage(){
   if(pendingPlan?.tool_call.id===callId){setPanel('review');return;}
   const plan=planList.find(item=>item.call_id===callId);setSelectedPlan(plan?.approval_id);setPanel(planList.length?'plans':'todo');
  }};
- const searchTerm=search.trim().toLowerCase();
  if (session.data && session.data.id === sessionId && session.data.project_id && session.data.project_id !== project.id) return <Navigate replace to={{pathname:`/projects/${session.data.project_id}/agent/${sessionId}`,search:location.search,hash:location.hash}}/>;
  return <main className={`workspace split agent-workspace${settingsPage?' agent-settings-route':''}${planMode?' agent-plan-mode':''}`}>
   <SecondarySidebar label="Agent sessions">
-   <div className="section-title"><h2>{botMode?'Agent context':'Agent sessions'}</h2>{canWrite&&!botMode&&<button disabled={action.busy} onClick={create}>New session</button>}</div>
-   <label>Search<input value={search} placeholder="Sessions or task IDs…" onChange={e=>setSearch(e.target.value)}/></label>
+   <div className="section-title"><h2>{botMode?'Agent context':'Agent sessions'}</h2></div>
+   {canWrite&&<button className="primary agent-new-session" disabled={action.busy} onClick={create}>New session</button>}
    <details className="agent-session-filters"><summary>Session filters</summary><label className="check"><input type="checkbox" checked={archived} onChange={e=>setArchived(e.target.checked)}/>Include archived</label></details>
    <ErrorNotice message={sessions.error||reads.error}/>
-   {sessions.data?.filter(item=>item.project_id===project.id&&(archived||!item.archived)&&(!searchTerm||item.title.toLowerCase().includes(searchTerm)||item.task_id?.toLowerCase().includes(searchTerm))).map(item=><Link aria-current={item.id===sessionId?'page':undefined} className={`resource-link ${item.id===sessionId?'selected':''}`} key={item.id} to={`${rootPath}/${item.id}`}><strong>{item.title||'Untitled session'}</strong><small>{item.provider||catalog.data?.default_provider||'Saved draft'} · {date(item.updated_at||item.created_at)}<br/>By {members.data?.find(member=>member.user_id===item.user_id)?.display_name||item.user_id||'Teammate'}</small><span className="badge">{position(reads.data?.find(read=>read.session_id===item.id)?.unread||'0')>0n?'Unread updates':item.archived?'Archived':item.mode==='plan'?'Plan mode':item.run_status||'No runs'}</span></Link>)}
+   {sessions.data?.filter(item=>item.project_id===project.id&&(archived||!item.archived)).map(item=><Link aria-current={item.id===sessionId?'page':undefined} className={`resource-link ${item.id===sessionId?'selected':''}`} key={item.id} to={`${rootPath}/${item.id}`}><strong>{item.title||'Untitled session'}</strong><small>{item.provider||catalog.data?.default_provider||'Saved draft'} · {date(item.updated_at||item.created_at)}<br/>By {members.data?.find(member=>member.user_id===item.user_id)?.display_name||item.user_id||'Teammate'}</small><span className="badge">{position(reads.data?.find(read=>read.session_id===item.id)?.unread||'0')>0n?'Unread updates':item.archived?'Archived':item.mode==='plan'?'Plan mode':item.run_status||'No runs'}</span></Link>)}
    {sessions.hasMore&&<button disabled={action.busy} onClick={()=>void action.run(async()=>{await Promise.all([sessions.loadMore(),reads.loadMore()]);})}>Load more sessions</button>}
   </SecondarySidebar>
   <section className="main-panel agent-main">
