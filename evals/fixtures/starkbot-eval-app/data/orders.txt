@@ -1,0 +1,6 @@
+# id|customer|currency|SKU:quantity:unit_price_cents,...
+A-1|Ada|USD|PEN:2:125,PAD:1:1000
+A-2|Grace|USD|INK:1:899
+A-3|Linus|EUR|PAD:3:950,PEN:1:125
+A-4|Barbara|USD|BOOK:1:2450
+A-5|Edsger|EUR|PEN:10:110

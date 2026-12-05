@@ -42,6 +42,13 @@ pub struct SimState {
     pub pull_requests: Vec<Value>,
     /// Make pull-request creation fail with HTTP 502 and this message (GitHub refusal).
     pub pull_request_refusal: Option<String>,
+    /// GitHub pull requests readable through `GET /workspaces/{id}/pull-request`, in
+    /// Buildr's response shape plus `repo` (`owner/name`). Only repositories listed in
+    /// `github` are reachable; files' patches define the commentable lines.
+    pub github_pulls: Vec<Value>,
+    /// Reviews posted by `POST /workspaces/{id}/pull-request/review`, as received
+    /// plus their `id`.
+    pub reviews: Vec<Value>,
 }
 
 pub struct FakeBuildr {
@@ -74,6 +81,8 @@ impl FakeBuildr {
             publications: Vec::new(),
             pull_requests: Vec::new(),
             pull_request_refusal: None,
+            github_pulls: Vec::new(),
+            reviews: Vec::new(),
         }));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -296,6 +305,14 @@ async fn serve(mut socket: TcpStream, workspace: Uuid, state: Arc<Mutex<SimState
             Ok(value) => ("200 OK", value.to_string()),
             Err((status, message)) => (status, json!({"error":message}).to_string()),
         },
+        None if method == "GET" && path.starts_with(&format!("{base}/pull-request?")) => match read_pull(&state, &path) {
+            Ok(value) => ("200 OK", value.to_string()),
+            Err((status, message)) => (status, json!({"error":message}).to_string()),
+        },
+        None if method == "POST" && path == format!("{base}/pull-request/review") => match review_pull(&state, &body) {
+            Ok(value) => ("201 Created", value.to_string()),
+            Err((status, message)) => (status, json!({"error":message}).to_string()),
+        },
         None => ("404 Not Found", json!({"error":"not found"}).to_string()),
     };
     let _ = socket
@@ -337,6 +354,71 @@ fn pull_request(state: &Mutex<SimState>, body: &Value) -> Result<Value, (&'stati
         "title":title,"created":true,"head":head,"base":base,"full_name":full_name,"draft":body["draft"],"body":body["body"]});
     s.pull_requests.push(pr.clone());
     Ok(pr)
+}
+
+/// The reachable pull request `repo`#`number`: 403 for a repository outside the
+/// installations' listing, 404 for an unknown number.
+fn find_pull(s: &SimState, repo: &str, number: u64) -> Result<Value, (&'static str, String)> {
+    let reachable = s.github["repos"].as_array().into_iter().flatten()
+        .any(|r| r["full_name"].as_str().is_some_and(|name| name.eq_ignore_ascii_case(repo)));
+    if !reachable {
+        return Err(("403 Forbidden", format!("{repo} is not accessible to this workspace's GitHub installation")));
+    }
+    let mut pull = s.github_pulls.iter()
+        .find(|pr| pr["repo"].as_str().is_some_and(|r| r.eq_ignore_ascii_case(repo)) && pr["number"] == number)
+        .cloned()
+        .ok_or(("404 Not Found", format!("pull request {repo}#{number} not found")))?;
+    pull.as_object_mut().unwrap().remove("repo");
+    Ok(pull)
+}
+
+fn read_pull(state: &Mutex<SimState>, path: &str) -> Result<Value, (&'static str, String)> {
+    let url = reqwest::Url::parse(&format!("http://sim{path}")).unwrap();
+    let param = |name: &str| url.query_pairs().find(|(key, _)| key == name).map(|(_, value)| value.into_owned());
+    let repo = param("repo").ok_or(("400 Bad Request", "repo is required".to_owned()))?;
+    let number = param("number").and_then(|n| n.parse().ok()).ok_or(("400 Bad Request", "number is required".to_owned()))?;
+    find_pull(&state.lock().unwrap(), &repo, number)
+}
+
+/// Head-side line numbers a unified-diff `patch` shows (added and context lines).
+fn diff_lines(patch: &str) -> Vec<u64> {
+    let mut lines = Vec::new();
+    let mut next = 0;
+    for line in patch.lines() {
+        if let Some(header) = line.strip_prefix("@@ ") {
+            next = header.split(' ').find_map(|part| part.strip_prefix('+'))
+                .and_then(|range| range.split(',').next()?.parse().ok())
+                .unwrap_or(0);
+        } else if next > 0 && !line.starts_with('-') && !line.starts_with('\\') {
+            lines.push(next);
+            next += 1;
+        }
+    }
+    lines
+}
+
+/// Buildr's review contract: a `COMMENT` review; an inline comment off the diff is a
+/// 422 naming its path:line and posts nothing.
+fn review_pull(state: &Mutex<SimState>, body: &Value) -> Result<Value, (&'static str, String)> {
+    let mut s = state.lock().unwrap();
+    let repo = body["repo"].as_str().unwrap_or_default().to_owned();
+    let number = body["number"].as_u64().unwrap_or_default();
+    let pull = find_pull(&s, &repo, number)?;
+    for comment in body["comments"].as_array().into_iter().flatten() {
+        let (path, line) = (comment["path"].as_str().unwrap_or_default(), comment["line"].as_u64().unwrap_or_default());
+        let in_diff = pull["files"].as_array().into_iter().flatten().any(|file| {
+            file["filename"] == path && diff_lines(file["patch"].as_str().unwrap_or_default()).contains(&line)
+        });
+        if !in_diff {
+            return Err(("422 Unprocessable Entity", format!("inline comment on {path}:{line} is not on a line of the pull request diff")));
+        }
+    }
+    let id = 9000 + s.reviews.len() as u64;
+    let mut review = body.clone();
+    review["id"] = json!(id);
+    review["event"] = json!("COMMENT");
+    s.reviews.push(review);
+    Ok(json!({"id":id,"url":format!("https://github.com/{repo}/pull/{number}#pullrequestreview-{id}")}))
 }
 
 /// Helper commands run the real helper with only its cwd identity mapped; any

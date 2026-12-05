@@ -5,6 +5,8 @@
 .evals-mark,.eval-empty-mark{display:grid;place-items:center;flex-shrink:0;width:50px;height:50px;border:1px solid var(--line);border-radius:16px;background:var(--panel);color:var(--accent);font-size:1.4rem}
 .eval-status{display:inline-flex;align-items:center;gap:.35rem;padding:.2rem .55rem;border-radius:999px;font-size:.7rem;font-weight:700;letter-spacing:.04em;text-transform:uppercase;white-space:nowrap;background:var(--panel2);color:var(--muted)}
 .eval-status-passed{background:var(--eval-pass-bg);color:var(--eval-pass)}.eval-status-failed,.eval-status-error{background:var(--eval-fail-bg);color:var(--eval-fail)}.eval-status-running{background:var(--accent-bg);color:var(--accent)}.eval-status-pending{background:var(--eval-wait-bg);color:var(--eval-wait)}
+.eval-status-abandoned{background:transparent;color:var(--eval-wait);outline:1px dashed currentColor;outline-offset:-1px}
+.notice.eval-abandoned-notice{border-left-color:var(--eval-wait)}
 .eval-pulse{width:.5rem;height:.5rem;border-radius:50%;background:currentColor;animation:eval-pulse 1.2s ease-in-out infinite}
 @keyframes eval-pulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.35;transform:scale(.7)}}
 @media(prefers-reduced-motion:reduce){.eval-pulse{animation:none}}
@@ -16,6 +18,7 @@
 .eval-row-head{color:var(--muted);font-size:.68rem;text-transform:uppercase;letter-spacing:.08em}.eval-row-head:hover{background:none}
 .eval-row-suite{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.eval-row-date{color:var(--muted);font-size:.78rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .eval-row-metric{font-variant-numeric:tabular-nums}.eval-row-metric small{display:none}
+.eval-row-reason{grid-column:1/-1;margin-top:-.4rem;color:var(--muted);font-size:.75rem;overflow-wrap:anywhere}
 
 .eval-empty{display:flex;gap:1.2rem;align-items:flex-start;padding:1.4rem;border:1px dashed var(--line);border-radius:16px;background:var(--panel)}
 .eval-empty h2{margin:0 0 .4rem;font-size:1.1rem}.eval-empty p{margin:.3rem 0;font-size:.85rem;line-height:1.6}.eval-empty ol{margin:.7rem 0;padding-left:1.2rem;font-size:.85rem;line-height:1.9}

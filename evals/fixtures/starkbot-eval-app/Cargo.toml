@@ -1,0 +1,16 @@
+[package]
+name = "starkbot-eval-app"
+version = "0.1.0"
+edition = "2021"
+description = "Paginated order report; mirrors starkbot-eval-lib's order model"
+publish = false
+
+[lib]
+name = "order_report"
+
+[[bin]]
+name = "order-report"
+path = "src/main.rs"
+
+# Standalone crate: never part of an enclosing Cargo workspace.
+[workspace]

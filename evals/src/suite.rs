@@ -5,8 +5,8 @@ use crate::{
     bot_agent::BotAgent,
     jev_judge::{self, JevJudge},
     ledger::{AttemptRecord, Ledger},
-    reporter::Reporter,
-    suite_config::{Reference, ResolvedCase, SuiteConfig},
+    reporter::{Reporter, Signals},
+    suite_config::{Reference, ResolvedCase, Setup, SuiteConfig},
 };
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -165,40 +165,63 @@ fn write_json(path: PathBuf, value: &Value) -> Result<()> {
 
 const REFERENCE_TIMEOUT: Duration = Duration::from_secs(60);
 const REFERENCE_LIMIT: usize = 20_000;
+/// Upper bound for a case's setup command; the case timeout may cut it shorter.
+pub const SETUP_TIMEOUT: Duration = Duration::from_secs(300);
+const STDERR_TAIL: usize = 2_000;
+
+/// Run a suite-defined command (argv, no shell) and return its stdout. A timeout,
+/// spawn failure or non-zero exit is an error naming the command and quoting the
+/// tail of its stderr.
+async fn run_command(kind: &str, argv: &[String], timeout: Duration) -> Result<String> {
+    let (program, args) = argv
+        .split_first()
+        .with_context(|| format!("{kind} command is empty"))?;
+    let output = tokio::time::timeout(
+        timeout,
+        tokio::process::Command::new(program)
+            .args(args)
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("{kind} command {argv:?} timed out after {timeout:?}"))?
+    .with_context(|| format!("run {kind} command {program}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr = stderr.trim();
+        let skip = stderr.chars().count().saturating_sub(STDERR_TAIL);
+        bail!(
+            "{kind} command {argv:?} failed ({}): {}",
+            output.status,
+            stderr.chars().skip(skip).collect::<String>()
+        );
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
 
 /// Resolve a case's ground truth: static text plus the trimmed stdout of its
-/// command (argv, no shell). Any failure aborts before the agent is charged.
+/// command (argv, no shell). Any failure aborts before the agent is charged
+/// (or, for `after_attempt` references, fails that attempt's grading).
 pub async fn gather_reference(reference: &Reference) -> Result<String> {
     let mut parts = vec![];
     if let Some(text) = &reference.text {
         parts.push(text.trim().to_owned());
     }
-    if let Some((program, args)) = reference.command.split_first() {
-        let output = tokio::time::timeout(
-            REFERENCE_TIMEOUT,
-            tokio::process::Command::new(program)
-                .args(args)
-                .kill_on_drop(true)
-                .output(),
-        )
-        .await
-        .with_context(|| format!("reference command {program} timed out"))?
-        .with_context(|| format!("run reference command {program}"))?;
-        if !output.status.success() {
-            bail!(
-                "reference command {:?} failed ({}): {}",
-                reference.command,
-                output.status,
-                String::from_utf8_lossy(&output.stderr).trim()
-            );
-        }
-        let stdout = String::from_utf8_lossy(&output.stdout);
+    if !reference.command.is_empty() {
+        let stdout = run_command("reference", &reference.command, REFERENCE_TIMEOUT).await?;
         if stdout.trim().is_empty() {
             bail!("reference command {:?} printed nothing", reference.command);
         }
         parts.push(stdout.trim().chars().take(REFERENCE_LIMIT).collect());
     }
     Ok(parts.join("\n\n"))
+}
+
+/// Run a case's setup command before an attempt; its trimmed stdout becomes
+/// `facts.setup` and the source of `{{setup.KEY}}` values.
+pub async fn run_setup(setup: &Setup, timeout: Duration) -> Result<String> {
+    let stdout = run_command("setup", &setup.command, timeout).await?;
+    Ok(stdout.trim().chars().take(REFERENCE_LIMIT).collect())
 }
 
 pub async fn run(args: SuiteArgs) -> Result<()> {
@@ -210,7 +233,7 @@ pub async fn run(args: SuiteArgs) -> Result<()> {
     let config = SuiteConfig::load(&args.config)?;
     let mut cases = select(&config, &args.cases)?;
     for case in &mut cases {
-        if let Some(reference) = &case.reference {
+        if let Some(reference) = case.reference.as_ref().filter(|r| !r.after_attempt) {
             case.reference_facts = Some(
                 gather_reference(reference)
                     .await
@@ -329,7 +352,9 @@ pub async fn run(args: SuiteArgs) -> Result<()> {
         }
         Ok((results, report.failed > 0 || regressions))
     };
-    Reporter::track(reporter, ledger.clone(), progress, work).await?;
+    // From here on SIGINT/SIGTERM end the run as `error` with partial results.
+    let signals = Signals::install()?;
+    Reporter::track(reporter, ledger.clone(), progress, work, signals.first()).await?;
     if let Some(verdict) = verdict {
         bail!(verdict);
     }
@@ -439,6 +464,7 @@ mod tests {
         Reference {
             text: text.map(Into::into),
             command: command.iter().map(|part| (*part).to_owned()).collect(),
+            after_attempt: false,
         }
     }
 

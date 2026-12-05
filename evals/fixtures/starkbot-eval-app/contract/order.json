@@ -1,0 +1,17 @@
+{
+  "contract": "order",
+  "version": 1,
+  "description": "JSON shape of an order (Order::to_json in starkbot-eval-lib). starkbot-eval-lib owns it and starkbot-eval-app keeps an identical copy; change both together.",
+  "fields": {
+    "id": "string, unique order id",
+    "customer": "string, customer display name",
+    "currency": "string, ISO 4217 code such as USD",
+    "items": "array of line_item",
+    "subtotal_cents": "integer, sum of quantity * unit_price_cents over items"
+  },
+  "line_item": {
+    "sku": "string",
+    "quantity": "integer, at least 1",
+    "unit_price_cents": "integer"
+  }
+}

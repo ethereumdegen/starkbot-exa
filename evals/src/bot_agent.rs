@@ -4,6 +4,7 @@
 use crate::{
     http::{CancelOnDrop, HttpApi, reconstruct},
     ledger::{AttemptRecord, Ledger, RunRecord},
+    suite,
     suite_config::{ApprovalMode, ResolvedCase},
 };
 use anyhow::{Context, Result};
@@ -33,6 +34,7 @@ pub struct BotAgent {
 pub fn empty_attempt(attempt: usize) -> AttemptRecord {
     AttemptRecord {
         attempt,
+        setup: None,
         session_id: None,
         session_url: None,
         runs: vec![],
@@ -55,7 +57,13 @@ impl BotAgent {
         record: &mut AttemptRecord,
     ) -> Result<AgentOutput> {
         let started = Instant::now();
-        let deadline = started + Duration::from_secs(case.timeout_seconds);
+        let timeout = Duration::from_secs(case.timeout_seconds);
+        let deadline = started + timeout;
+        // Setup (e.g. a fixture reset) runs first and counts against the case timeout.
+        if let Some(setup) = &case.setup {
+            record.setup = Some(suite::run_setup(setup, suite::SETUP_TIMEOUT.min(timeout)).await?);
+        }
+        let messages = case.messages(record.setup.as_deref())?;
         let create = CreateSession {
             title: Some(format!(
                 "eval · {} · {} #{}",
@@ -92,14 +100,14 @@ impl BotAgent {
         let mut errors = vec![];
         let mut final_text = String::new();
         let (mut input_tokens, mut output_tokens) = (0, 0);
-        for message in std::iter::once(&case.prompt).chain(&case.follow_ups) {
+        for message in messages {
             let accepted: Accepted = self
                 .api
                 .request(
                     "POST",
                     &format!("/sessions/{}/messages", session.id),
                     Some(serde_json::to_value(Input {
-                        message: message.clone(),
+                        message,
                         command_id: Some(Uuid::new_v4()),
                     })?),
                 )
@@ -326,7 +334,7 @@ impl AgentUnderTest for BotAgent {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::suite_config::{Consensus, Expect, Permissions};
+    use crate::suite_config::{Consensus, Expect, Permissions, Setup};
     use axum::{
         Json, Router,
         extract::State,
@@ -338,6 +346,8 @@ mod tests {
     struct Stub {
         resolved: Mutex<Vec<Value>>,
         archived: Mutex<bool>,
+        sessions: Mutex<usize>,
+        messages: Mutex<Vec<String>>,
     }
     const PROJECT: Uuid = Uuid::from_u128(1);
     const SESSION: Uuid = Uuid::from_u128(2);
@@ -355,17 +365,18 @@ mod tests {
         json!({"id":id,"run_id":RUN,"kind":kind,"data":data,"created_at":"2026-12-04T00:00:00Z"})
     }
 
-    /// Deny mode resolves the pending approval with `approved: false`, the run
-    /// continues to completion, and the attempt is recorded and archived.
-    #[tokio::test]
-    async fn deny_mode_resolves_pending_approvals_and_records_the_attempt() {
-        let stub = Arc::new(Stub::default());
+    /// Serve a stub control API whose single run asks for one approval, and
+    /// return an agent for `case` (id `c`) on it.
+    async fn serve(stub: &Arc<Stub>, case: ResolvedCase) -> (BotAgent, Arc<Ledger>) {
         let base = format!("/api/v2/projects/{PROJECT}");
         let app = Router::new()
             .route("/api/v2/me", get(|| async { Json(json!({"projects":[{"id":PROJECT,"role":"admin"}]})) }))
-            .route(&format!("{base}/sessions"), post(|| async { Json(session()) }))
+            .route(&format!("{base}/sessions"), post(|State(stub): State<Arc<Stub>>| async move { *stub.sessions.lock().unwrap() += 1; Json(session()) }))
             .route(&format!("{base}/sessions/{SESSION}"), patch(|State(stub): State<Arc<Stub>>| async move { *stub.archived.lock().unwrap() = true; Json(session()) }))
-            .route(&format!("{base}/sessions/{SESSION}/messages"), post(|| async { Json(json!({"session_id":SESSION,"run_id":RUN})) }))
+            .route(&format!("{base}/sessions/{SESSION}/messages"), post(|State(stub): State<Arc<Stub>>, Json(body): Json<Value>| async move {
+                stub.messages.lock().unwrap().push(body["message"].as_str().unwrap().to_owned());
+                Json(json!({"session_id":SESSION,"run_id":RUN}))
+            }))
             .route(&format!("{base}/runs/{RUN}"), get(|State(stub): State<Arc<Stub>>| async move { Json(run(&stub)) }))
             .route(&format!("{base}/runs/{RUN}/approvals"), get(|State(stub): State<Arc<Stub>>| async move {
                 let status = if stub.resolved.lock().unwrap().is_empty() { "pending" } else { "denied" };
@@ -394,9 +405,21 @@ mod tests {
         let api = HttpApi::new(format!("http://{address}"), "sbe_test".into(), PROJECT)
             .await
             .unwrap();
-        let case = ResolvedCase {
-            id: "denied".into(),
-            prompt: "Run ls".into(),
+        let ledger = Arc::new(Ledger::default());
+        let agent = BotAgent {
+            api,
+            bot_id: Uuid::from_u128(9),
+            suite: "s".into(),
+            cases: [("c".to_owned(), case)].into(),
+            ledger: ledger.clone(),
+        };
+        (agent, ledger)
+    }
+
+    fn case(prompt: &str, setup: Option<&[&str]>) -> ResolvedCase {
+        ResolvedCase {
+            id: "c".into(),
+            prompt: prompt.into(),
             follow_ups: vec![],
             tags: vec![],
             provider: None,
@@ -414,19 +437,23 @@ mod tests {
             questions: vec![],
             reference: None,
             reference_facts: None,
-        };
-        let ledger = Arc::new(Ledger::default());
-        let agent = BotAgent {
-            api,
-            bot_id: Uuid::from_u128(9),
-            suite: "s".into(),
-            cases: [("denied".to_owned(), case)].into(),
-            ledger: ledger.clone(),
-        };
-        let output = agent
-            .run("Run ls", &AgentConfig::new(json!({"case":"denied"})))
-            .await
-            .unwrap();
+            setup: setup.map(|argv| Setup {
+                command: argv.iter().map(|part| (*part).to_owned()).collect(),
+            }),
+        }
+    }
+
+    fn config() -> AgentConfig {
+        AgentConfig::new(json!({"case":"c"}))
+    }
+
+    /// Deny mode resolves the pending approval with `approved: false`, the run
+    /// continues to completion, and the attempt is recorded and archived.
+    #[tokio::test]
+    async fn deny_mode_resolves_pending_approvals_and_records_the_attempt() {
+        let stub = Arc::new(Stub::default());
+        let (agent, ledger) = serve(&stub, case("Run ls", None)).await;
+        let output = agent.run("Run ls", &config()).await.unwrap();
 
         assert_eq!(
             *stub.resolved.lock().unwrap(),
@@ -435,7 +462,7 @@ mod tests {
         assert!(*stub.archived.lock().unwrap());
         assert_eq!(output.error, None);
         assert_eq!(output.tool_names(), ["workspace_create"]);
-        let attempt = &ledger.snapshot("denied")[0];
+        let attempt = &ledger.snapshot("c")[0];
         assert_eq!(attempt.approvals[0]["decision"], "denied");
         assert_eq!(attempt.runs[0].status, "succeeded");
         assert!(
@@ -445,5 +472,46 @@ mod tests {
                 .unwrap()
                 .ends_with(&format!("/bots/{}/agent/{SESSION}", Uuid::from_u128(9)))
         );
+    }
+
+    /// The setup command runs before the session; its `KEY=VALUE` output fills
+    /// the prompt the bot receives and is kept on the attempt.
+    #[tokio::test]
+    async fn setup_output_fills_the_prompt_the_bot_receives() {
+        let stub = Arc::new(Stub::default());
+        let setup: &[&str] = &["printf", "app_main=abc\\nreview_pr=7\\n"];
+        let (agent, ledger) = serve(&stub, case("review PR #{{setup.review_pr}}", Some(setup))).await;
+        agent.run("unused", &config()).await.unwrap();
+
+        assert_eq!(*stub.messages.lock().unwrap(), ["review PR #7"]);
+        assert_eq!(
+            ledger.snapshot("c")[0].setup.as_deref(),
+            Some("app_main=abc\nreview_pr=7")
+        );
+    }
+
+    /// A failing setup fails the attempt with the command and its stderr, and no
+    /// session or turn is started against a fixture in an unknown state.
+    #[tokio::test]
+    async fn failing_setup_fails_the_attempt_before_any_session() {
+        let stub = Arc::new(Stub::default());
+        let setup: &[&str] = &["sh", "-c", "echo 'reset: gh is not authenticated' >&2; exit 3"];
+        let (agent, ledger) = serve(&stub, case("review PR #{{setup.review_pr}}", Some(setup))).await;
+        let error = agent.run("unused", &config()).await.unwrap_err().to_string();
+
+        assert!(error.contains("setup command"), "{error}");
+        assert!(error.contains("reset: gh is not authenticated"), "{error}");
+        assert_eq!(*stub.sessions.lock().unwrap(), 0);
+        assert!(stub.messages.lock().unwrap().is_empty());
+        let attempt = &ledger.snapshot("c")[0];
+        assert!(attempt.error.as_deref().unwrap().contains("exit"), "{attempt:?}");
+
+        // Setup that succeeds without the value the prompt needs fails the same way.
+        let stub = Arc::new(Stub::default());
+        let setup: &[&str] = &["printf", "review_pr_url=https://example.test/pull/7\\n"];
+        let (agent, _) = serve(&stub, case("review PR #{{setup.review_pr}}", Some(setup))).await;
+        let error = agent.run("unused", &config()).await.unwrap_err().to_string();
+        assert!(error.contains("no `review_pr=` line"), "{error}");
+        assert_eq!(*stub.sessions.lock().unwrap(), 0);
     }
 }

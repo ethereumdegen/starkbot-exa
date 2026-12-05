@@ -1,5 +1,5 @@
 //! Eval-run uploads: control keys write their own runs, members read them, finished
-//! runs are immutable, and nothing crosses projects.
+//! runs are immutable, silent runs end as abandoned, and nothing crosses projects.
 use super::test_support::Fixture;
 use axum::http::StatusCode;
 use serde_json::{Value, json};
@@ -69,12 +69,87 @@ async fn eval_runs_are_written_by_their_credential_and_read_by_members() {
         json!({"suite":"x","status":"running","results":{"cases":[]}}),
         json!({"suite":"x","status":"running","results":{"totals":{},"cases":{}}}),
         json!({"suite":"x","status":"done","results":results("x",1)}),
+        json!({"suite":"x","status":"abandoned","results":results("x",1)}),
         json!({"suite":"","status":"running","results":results("x",1)}),
         json!({"suite":"x".repeat(201),"status":"running","results":results("x",1)}),
     ] {
         assert_eq!(f.request("POST", "/eval-runs", Some(&member.key), Some(body)).await.0, StatusCode::BAD_REQUEST);
     }
     assert_eq!(f.request("GET", "/eval-runs/00000000-0000-0000-0000-000000000000", Some(&member.key), None).await.0, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL TEST_DATABASE_URL with CREATEDB/CREATEROLE"]
+async fn silent_running_runs_are_abandoned_and_refuse_late_updates() {
+    let f = Fixture::new().await;
+    let member = f.actor(f.project_id, "member", "control").await;
+    let viewer = f.actor(f.project_id, "viewer", "read").await;
+    let mut ids = std::collections::HashMap::new();
+    for suite in ["silent", "quiet", "beating", "unread", "finished"] {
+        let (status, created) = f.request("POST", "/eval-runs", Some(&member.key), Some(json!({"suite":suite,"status":"running","results":results(suite,1)}))).await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        ids.insert(suite, created["id"].as_str().unwrap().to_owned());
+    }
+    let mut errored = results("finished", 1);
+    errored["error"] = json!("harness interrupted by SIGTERM");
+    let (status, body) = f.request("PUT", &format!("/eval-runs/{}", ids["finished"]), Some(&member.key), Some(json!({"status":"error","results":errored}))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["reason"], "harness interrupted by SIGTERM", "error runs carry the harness's reason");
+    // Moves a run's last contact `minutes` into the past.
+    let age = |suite: &str, minutes: i32| {
+        let id = Uuid::parse_str(&ids[suite]).unwrap();
+        let pool = f.pool.clone();
+        async move {
+            sqlx::query("UPDATE eval_runs SET updated_at=updated_at-make_interval(mins=>$2) WHERE id=$1")
+                .bind(id).bind(minutes).execute(&pool).await.unwrap();
+        }
+    };
+    // Last heard from 11 minutes ago: abandoned. 9 minutes: still running.
+    for suite in ["silent", "unread", "finished"] {
+        age(suite, 11).await;
+    }
+    age("quiet", 9).await;
+    // A heartbeat (re-upload of the same results) restarts the clock: 18 minutes
+    // after creation but 9 after its heartbeat, the run is still alive.
+    age("beating", 9).await;
+    let (status, body) = f.request("PUT", &format!("/eval-runs/{}", ids["beating"]), Some(&member.key), Some(json!({"status":"running","results":results("beating",1)}))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    age("beating", 9).await;
+
+    let silent_updated_at: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("SELECT updated_at FROM eval_runs WHERE id=$1")
+        .bind(Uuid::parse_str(&ids["silent"]).unwrap()).fetch_one(&f.pool).await.unwrap();
+    // Any reader, even a viewer, sees the derived final status.
+    let (status, list) = f.request("GET", "/eval-runs", Some(&viewer.key), None).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let listed = |suite: &str| list.as_array().unwrap().iter().find(|run| run["id"] == ids[suite].as_str()).cloned().unwrap();
+    assert_eq!(listed("silent")["status"], "abandoned");
+    assert!(listed("silent")["reason"].as_str().unwrap().contains("no upload or heartbeat for 10 minutes"), "{}", listed("silent"));
+    for suite in ["quiet", "beating"] {
+        assert_eq!(listed(suite)["status"], "running", "{suite}");
+        assert_eq!(listed(suite)["reason"], Value::Null, "{suite}");
+    }
+    assert_eq!(listed("finished")["status"], "error", "finished runs never become abandoned");
+    let (status, run) = f.request("GET", &format!("/eval-runs/{}", ids["silent"]), Some(&viewer.key), None).await;
+    assert_eq!(status, StatusCode::OK, "{run}");
+    assert_eq!((run["status"].as_str(), run["reason"].as_str()), (Some("abandoned"), listed("silent")["reason"].as_str()));
+    assert_eq!(run["results"]["cases"][0]["id"], "case-0", "the last upload stays readable");
+    let updated_at: chrono::DateTime<chrono::Utc> = serde_json::from_value(run["updated_at"].clone()).unwrap();
+    assert_eq!(updated_at, silent_updated_at, "updated_at stays the harness's last contact");
+    let stored: String = sqlx::query_scalar("SELECT status FROM eval_runs WHERE id=$1")
+        .bind(Uuid::parse_str(&ids["silent"]).unwrap()).fetch_one(&f.pool).await.unwrap();
+    assert_eq!(stored, "abandoned", "the mark is persisted");
+
+    // A harness that comes back late is refused, whether or not anyone looked first.
+    for suite in ["silent", "unread"] {
+        let path = format!("/eval-runs/{}", ids[suite]);
+        for status in ["running", "passed"] {
+            let (code, body) = f.request("PUT", &path, Some(&member.key), Some(json!({"status":status,"results":results(suite,1)}))).await;
+            assert_eq!(code, StatusCode::CONFLICT, "{suite} {status}: {body}");
+            assert!(body.to_string().contains("abandoned"), "{body}");
+        }
+        let (_, run) = f.request("GET", &path, Some(&member.key), None).await;
+        assert_eq!(run["status"], "abandoned", "{suite}");
+    }
 }
 
 #[tokio::test]

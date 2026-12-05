@@ -388,6 +388,28 @@ impl BuildrClient {
         }
         Ok(data)
     }
+    /// Pull request `number` of `repo` (`owner/name`, reachable through the workspace's
+    /// GitHub installation; it need not be cloned): metadata, `files` with patches
+    /// (Buildr caps 100 files and 20000 characters per patch, setting `truncated`) and
+    /// the newest 50 issue and review `comments`. Read-only; HTTP 404 when it does not exist.
+    pub async fn pull_request(&self, id: Uuid, repo: &str, number: u64) -> Result<Value> {
+        let mut query = Url::parse("https://unused.invalid/")?;
+        query
+            .query_pairs_mut()
+            .append_pair("repo", repo)
+            .append_pair("number", &number.to_string());
+        let path = format!("/api/v1/workspaces/{id}/pull-request?{}", query.query().unwrap_or_default());
+        self.request("GET", &path, None).await
+    }
+    /// Post a `COMMENT` review (never an approval or change request) of `review`
+    /// (`repo`, `number`, `body`, optional inline `comments` of `path`, head-side
+    /// `line`, `body`) and return its `id` and `url`. Not idempotent. Buildr's
+    /// validation (400/422, e.g. a line outside the diff) and GitHub's refusal (502)
+    /// are definite [`RemoteError`]s; transport failures stay indeterminate.
+    pub async fn review_pull_request(&self, id: Uuid, review: &Value) -> Result<Value> {
+        self.request_refusable("POST", &format!("/api/v1/workspaces/{id}/pull-request/review"), review)
+            .await
+    }
     async fn checkout_present(&self, id: Uuid, checkout: &starkbot_core::Checkout) -> Result<()> {
         self.owned_workspace(id).await?;
         let entries = self.workspace_repos(id).await?;

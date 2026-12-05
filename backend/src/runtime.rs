@@ -570,6 +570,7 @@ impl Runtime for RunRuntime {
             )));
         }
         let backend_tool = matches!(call.name.as_str(), "skill" | "propose_plan");
+        let mut context = self.binding().await?;
         let permission = match call.name.as_str() {
             "skill" => Permission::Read,
             "propose_plan" if call.id.contains(":child:") => {
@@ -581,7 +582,9 @@ impl Runtime for RunRuntime {
                 Ok(_) => Permission::PlanApproval,
                 Err(e) => return Ok(ToolAction::Completed(ToolResult::error(e))),
             },
-            _ => match ToolExecutor::permission(call) {
+            // Resolved from the binding, never from arguments: attaching to the bot's
+            // existing workspace needs no provisioning approval; creating one does.
+            _ => match ToolExecutor::permission_in(call, &context) {
                 Ok(p) => p,
                 Err(e) => return Ok(ToolAction::Completed(ToolResult::error(e.to_string()))),
             },
@@ -593,7 +596,6 @@ impl Runtime for RunRuntime {
                 "Plan mode is read-only: this action is unavailable until the user approves a plan. Continue exploring and submit the plan with propose_plan.",
             )));
         }
-        let mut context = self.binding().await?;
         let digest = store::digest(&serde_json::to_value(call)?)?;
         let adopted = if backend_tool {
             None
@@ -937,7 +939,15 @@ impl RemoteEvents for ToolSink<'_> {
             .fetch_one(&mut *tx)
             .await?;
             let call: ToolCall = serde_json::from_value(call)?;
-            let permission = ToolExecutor::permission(&call)?;
+            // The executor names the bot workspace it attaches to (re-verified as this
+            // run's reusable one when it binds), which needs no approval. A create names
+            // none and stays held to its provisioning approval, whose binding (no bot
+            // workspace) fails if one appeared since.
+            let permission = if call.name == "workspace_create" && state["workspace_id"].is_string() {
+                Permission::Read
+            } else {
+                ToolExecutor::permission(&call)?
+            };
             let allowed =
                 crate::integrations::policy_in_tx(&mut tx, self.runtime.session.project_id)
                     .await

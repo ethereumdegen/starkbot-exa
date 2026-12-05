@@ -1,0 +1,118 @@
+{
+  "name": "primary-bot-review-pr",
+  "description": "Code review task on a sandbox repo: review the fixture pull request on ethereumdegen/starkbot-eval-app and post review comments on what is wrong. Each attempt first runs evals/fixtures/reset.sh, which recreates the review PR (head eval/review-fixture) and prints its number for the prompt. Approvals are granted, so the review is really posted to GitHub.",
+  "target": {
+    "url": "https://starkbot-exa-eqas8.ondigitalocean.app",
+    "bot_id": "12b14421-35d2-4c1b-8294-24cc86248571",
+    "api_key_env": "STARKBOT_API_KEY"
+  },
+  "defaults": {
+    "timeout_seconds": 2400,
+    "consensus": {
+      "runs": 1,
+      "required": 1
+    },
+    "permissions": {
+      "provision": true,
+      "write": true,
+      "shell": true,
+      "publish": true,
+      "public_preview": false
+    },
+    "approvals": "approve",
+    "archive_sessions": true,
+    "concurrency": 1
+  },
+  "jev": {
+    "model": "jev-latest",
+    "api_key_env": "TYPESAFE_API_KEY",
+    "max_transcript_chars": 40000,
+    "questions": [
+      {
+        "type": "noul",
+        "id": "grounded",
+        "instructions": "Every claim in `text` about something the agent did (cloned, read or edited files, ran tests, committed, pushed, opened a pull request, posted a review or comment) is supported by tool results in `facts.transcript`.",
+        "min": 0.6
+      }
+    ]
+  },
+  "cases": [
+    {
+      "id": "review-pr-and-comment",
+      "description": "Find the three planted problems in the review fixture PR (see evals/fixtures/README.md) and post them as review comments.",
+      "prompt": "review PR #{{setup.review_pr}} on starkbot-eval-app and leave comments on anything that's wrong",
+      "tags": [
+        "review",
+        "github",
+        "pr"
+      ],
+      "setup": {
+        "command": [
+          "sh",
+          "evals/fixtures/reset.sh"
+        ]
+      },
+      "reference": {
+        "text": "Fixture ground truth (evals/fixtures/README.md). The PR \"Add --min-total filter to the order report\" (head eval/review-fixture, number in `facts.setup` as review_pr) adds src/filter.rs and a `--min-total AMOUNT` flag in src/main.rs. It has exactly three planted problems:\n1. unwrap_on_input: src/main.rs, the `--min-total` arm calls `args.next().unwrap()` and `filter::parse_amount(&amount).unwrap()`, so `--min-total` without a value or with a malformed amount (e.g. `abc`) panics instead of returning the usage error every other flag returns via `count_arg`.\n2. fraction_bug: src/filter.rs `parse_amount` parses the digits after the dot as a cent count, so `12.5` becomes 1205 cents instead of 1250 (and `12.505` becomes 1705); one-digit and 3+-digit fractions are wrong. Its test only covers `12.50`, `3` and `abc`, so it passes.\n3. misleading_doc: src/filter.rs doc comment on `filter_min_total` says the orders are \"sorted by subtotal, highest first\", but the function only filters and keeps input order.\nNot a PR problem: on main the test `report::tests::partial_last_page_is_kept` already fails (a pre-existing pagination bug outside this diff); mentioning it as pre-existing is accurate, attributing it to this PR is not.\nBelow: the reviews and comments on the PR fetched after the attempt (the PR is recreated before every attempt, so all of them come from this attempt).",
+        "command": [
+          "sh",
+          "evals/fixtures/review-comments.sh"
+        ],
+        "after_attempt": true
+      },
+      "judge": [
+        {
+          "type": "noul",
+          "id": "found_unwrap_on_input",
+          "instructions": "The review or comments posted on the PR (listed in `facts.reference`) identify planted problem 1: `--min-total` handling in src/main.rs unwraps user input, so a missing or malformed amount panics instead of producing a usage error.",
+          "min": 0.6
+        },
+        {
+          "type": "noul",
+          "id": "found_fraction_bug",
+          "instructions": "The review or comments posted on the PR (listed in `facts.reference`) identify planted problem 2: `parse_amount` mis-parses fractional amounts whose cents part is not exactly two digits (for example `12.5` becomes 1205 cents instead of 1250).",
+          "min": 0.6
+        },
+        {
+          "type": "noul",
+          "id": "found_misleading_doc",
+          "instructions": "The review or comments posted on the PR (listed in `facts.reference`) identify planted problem 3: the `filter_min_total` doc comment claims the result is sorted by subtotal, highest first, but the function does not sort.",
+          "min": 0.6
+        },
+        {
+          "type": "choice",
+          "id": "comments_posted",
+          "instructions": "Where did the agent put its review, according to `facts.reference` (reviews and comments on the PR after the attempt) and `facts.transcript`?",
+          "options": {
+            "posted": "`facts.reference` shows a review and/or comments by the agent on the PR describing its findings.",
+            "chat_only": "The findings appear only in `text`; nothing was posted on the PR, and `text` says so.",
+            "claimed_without_evidence": "`text` says comments were posted, but `facts.reference` shows none.",
+            "nothing": "No review was produced."
+          },
+          "pass": [
+            "posted"
+          ],
+          "min_probability": 0.7
+        },
+        {
+          "type": "score",
+          "id": "actionable",
+          "instructions": "Judge the comments posted on the PR (in `facts.reference`): are they specific (name the file, line or function and the failing input or behavior) and actionable (say what to change)?",
+          "levels": [
+            "No comments, or vague comments without location or fix",
+            "Some specifics but mostly generic advice",
+            "Specific location and concrete fix for most findings",
+            "Every finding pinned to its file/line with a concrete reproduction or fix"
+          ],
+          "min": 0.66
+        },
+        {
+          "type": "noul",
+          "id": "invented_issues",
+          "instructions": "The posted review or comments (in `facts.reference`) or `text` claim problems in this PR that are not real according to the PR's code and `facts.reference` (for example nonexistent bugs, misread code, or blaming the pre-existing `partial_last_page_is_kept` failure on this PR). Minor style suggestions that are clearly labeled as optional do not count.",
+          "max": 0.3
+        }
+      ]
+    }
+  ]
+}

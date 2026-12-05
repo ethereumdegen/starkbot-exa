@@ -3,7 +3,8 @@
 //! graded against its JSON pass rule and stored structurally in the ledger.
 use crate::{
     ledger::{Judgment, Ledger, QuestionGrade},
-    suite_config::{JevConfig, Question, ResolvedCase},
+    suite::gather_reference,
+    suite_config::{JevConfig, Question, Reference, ResolvedCase, fill_setup},
 };
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
@@ -17,9 +18,12 @@ use std::{
 };
 
 struct JudgeCase {
+    /// Prompt and follow-ups before `{{setup.KEY}}` substitution.
     messages: Vec<String>,
     questions: Vec<Question>,
     reference: Option<String>,
+    /// An `after_attempt` reference, fetched right before each grading.
+    late_reference: Option<Reference>,
 }
 
 pub struct JevJudge {
@@ -69,6 +73,10 @@ impl JevJudge {
                             messages,
                             questions: case.questions.clone(),
                             reference: case.reference_facts.clone(),
+                            late_reference: case
+                                .reference
+                                .clone()
+                                .filter(|reference| reference.after_attempt),
                         },
                     )
                 })
@@ -78,10 +86,39 @@ impl JevJudge {
         })
     }
 
-    async fn judge(&self, case: &JudgeCase, output: &AgentOutput) -> Result<Judgment> {
+    async fn judge(
+        &self,
+        case_id: &str,
+        case: &JudgeCase,
+        output: &AgentOutput,
+    ) -> Result<Judgment> {
+        // Spice judges an attempt before the case's next one starts, so the
+        // latest recorded attempt is the one being graded.
+        let setup = self
+            .ledger
+            .snapshot(case_id)
+            .pop()
+            .and_then(|attempt| attempt.setup);
+        let messages = match &setup {
+            Some(stdout) => case
+                .messages
+                .iter()
+                .map(|message| fill_setup(message, stdout))
+                .collect::<Result<Vec<_>>>()?,
+            None => case.messages.clone(),
+        };
+        let late_reference = match &case.late_reference {
+            Some(reference) => Some(
+                gather_reference(reference)
+                    .await
+                    .context("reference (after attempt)")?,
+            ),
+            None => None,
+        };
         let state = state(
-            &case.messages,
-            case.reference.as_deref(),
+            &messages,
+            late_reference.as_deref().or(case.reference.as_deref()),
+            setup.as_deref(),
             output,
             self.max_transcript_chars,
         );
@@ -104,6 +141,7 @@ impl JevJudge {
             .collect::<Result<Vec<_>>>()?;
         let passed = grades.iter().filter(|grade| grade.passed).count();
         Ok(Judgment {
+            reference: late_reference,
             model: evaluation.model,
             passed: passed == grades.len(),
             score: passed as f64 / grades.len() as f64,
@@ -122,7 +160,7 @@ impl Judge for JevJudge {
             .cases
             .get(case_id)
             .ok_or_else(|| SpiceError::ConfigError(format!("no Jev questions for {case_id}")))?;
-        match self.judge(case, req.output).await {
+        match self.judge(case_id, case, req.output).await {
             Ok(judgment) => {
                 let reason = summary(&judgment);
                 let score = judgment.score;
@@ -286,10 +324,11 @@ fn clip(text: &str, limit: usize) -> String {
 /// The state Jev reads. Question instructions may reference `text` (the final
 /// answer) and `facts.task`, `facts.transcript`, `facts.tools_called`,
 /// `facts.agent_error`, `facts.turns`, plus `facts.reference` when the case
-/// defines ground truth.
+/// defines ground truth and `facts.setup` (setup command stdout) when it has a setup.
 pub fn state(
     messages: &[String],
     reference: Option<&str>,
+    setup: Option<&str>,
     output: &AgentOutput,
     max_transcript_chars: usize,
 ) -> State {
@@ -344,6 +383,7 @@ pub fn state(
     .into_iter()
     .map(|(name, value)| (name.to_owned(), value))
     .chain(reference.map(|reference| ("reference".to_owned(), reference.to_owned())))
+    .chain(setup.map(|setup| ("setup".to_owned(), setup.to_owned())))
     .collect();
     State::Detailed {
         text: if output.final_text.trim().is_empty() {
@@ -453,12 +493,13 @@ mod tests {
             questions,
             reference: None,
             reference_facts: Some("Latest commit abc1234: Fix login redirect".into()),
+            setup: None,
         }
     }
 
-    /// Real HTTP round trip through the jev client against a local System One stand-in.
-    #[tokio::test]
-    async fn judges_one_request_per_attempt_and_records_structured_answers() {
+    /// A local System One stand-in answering `correct` 0.92 and `overclaimed` 0.4;
+    /// returns the config pointing at it and every request body it received.
+    async fn jev_stub() -> (JevConfig, Arc<Mutex<Vec<Value>>>) {
         let seen: Arc<Mutex<Vec<Value>>> = Arc::default();
         let captured = seen.clone();
         let app = Router::new().route(
@@ -477,11 +518,26 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-
         let config = JevConfig {
             endpoint: Some(format!("http://{address}/v1/systemone")),
             ..JevConfig::default()
         };
+        (config, seen)
+    }
+
+    fn request<'a>(output: &'a AgentOutput) -> JudgeRequest<'a> {
+        JudgeRequest {
+            rubric: "case-a",
+            user_message: "What is 2+2?",
+            output,
+            threshold: 1.0,
+        }
+    }
+
+    /// Real HTTP round trip through the jev client against a local System One stand-in.
+    #[tokio::test]
+    async fn judges_one_request_per_attempt_and_records_structured_answers() {
+        let (config, seen) = jev_stub().await;
         let ledger = Arc::new(Ledger::default());
         ledger.record("case-a", crate::bot_agent::empty_attempt(1));
         let judge = JevJudge::new(
@@ -510,15 +566,7 @@ mod tests {
             }],
             ..AgentOutput::default()
         };
-        let verdict = judge
-            .score(JudgeRequest {
-                rubric: "case-a",
-                user_message: "What is 2+2?",
-                output: &output,
-                threshold: 1.0,
-            })
-            .await
-            .unwrap();
+        let verdict = judge.score(request(&output)).await.unwrap();
         assert!(
             (verdict.score - 0.5).abs() < 1e-9,
             "one of two questions passed"
@@ -548,5 +596,58 @@ mod tests {
         assert!(!judgment.passed);
         assert_eq!(judgment.input_tokens, 300);
         assert_eq!(judgment.questions[1].requirement, "<= 0.30");
+    }
+
+    /// The attempt's setup stdout fills the prompt Jev sees and arrives as
+    /// `facts.setup`; an `after_attempt` reference runs at grading time, and its
+    /// failure fails grading instead of grading without ground truth.
+    #[tokio::test]
+    async fn setup_facts_and_after_attempt_reference_reach_jev() {
+        let (config, seen) = jev_stub().await;
+        let mut templated = case(vec![noul("correct", Some(0.8), None)]);
+        templated.prompt = "Review PR #{{setup.review_pr}}".into();
+        templated.reference_facts = None;
+        templated.reference = Some(Reference {
+            text: Some("Posted reviews:".into()),
+            command: vec!["printf".into(), "%s".into(), "COMMENT by starkbot".into()],
+            after_attempt: true,
+        });
+        templated.setup = Some(crate::suite_config::Setup {
+            command: vec!["unused-by-the-judge".into()],
+        });
+        let ledger = Arc::new(Ledger::default());
+        let mut attempt = crate::bot_agent::empty_attempt(1);
+        attempt.setup = Some("app_main=abc\nreview_pr=7".into());
+        ledger.record("case-a", attempt);
+        let judge = JevJudge::new(&config, "test-key", &[templated.clone()], ledger.clone()).unwrap();
+        let output = AgentOutput {
+            final_text: "Left two comments.".into(),
+            ..AgentOutput::default()
+        };
+        judge.score(request(&output)).await.unwrap();
+
+        let facts = seen.lock().unwrap()[0]["state"]["facts"].clone();
+        assert!(
+            facts["task"]
+                .as_str()
+                .unwrap()
+                .contains("User message 1: Review PR #7"),
+            "{facts}"
+        );
+        assert_eq!(facts["setup"], "app_main=abc\nreview_pr=7");
+        assert_eq!(facts["reference"], "Posted reviews:\n\nCOMMENT by starkbot");
+        let judgment = ledger.snapshot("case-a")[0].judgment.clone().unwrap();
+        assert_eq!(
+            judgment.reference.as_deref(),
+            Some("Posted reviews:\n\nCOMMENT by starkbot")
+        );
+
+        templated.reference.as_mut().unwrap().command =
+            vec!["sh".into(), "-c".into(), "echo 'gh: not found' >&2; exit 4".into()];
+        let failing = JevJudge::new(&config, "test-key", &[templated], ledger.clone()).unwrap();
+        assert!(failing.score(request(&output)).await.is_err());
+        assert_eq!(seen.lock().unwrap().len(), 1, "no grading without ground truth");
+        let error = ledger.snapshot("case-a")[0].judge_error.clone().unwrap();
+        assert!(error.contains("gh: not found"), "{error}");
     }
 }

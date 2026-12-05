@@ -176,6 +176,29 @@ struct PullRequest {
     #[serde(default)]
     draft: bool,
 }
+/// A pull request of a repository reachable through the user's GitHub installations.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PullRequestRead {
+    repo: String,
+    number: u64,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PullRequestReview {
+    repo: String,
+    number: u64,
+    body: String,
+    comments: Option<Vec<ReviewComment>>,
+}
+/// An inline review comment on head-side `line` of `path`.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewComment {
+    path: String,
+    line: u64,
+    body: String,
+}
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Serve {
@@ -317,6 +340,16 @@ fn repo_selector(value: Option<&str>) -> Result<()> {
     }
     Ok(())
 }
+/// `owner/name` and number of a pull request (the repository need not be cloned).
+fn pull_request_ref(repo: &str, number: u64) -> Result<()> {
+    if !valid_repo(repo) {
+        bail!("repo must be a GitHub owner/name as listed by github_repos, e.g. octocat/hello-world");
+    }
+    if number == 0 || number > u64::from(u32::MAX) {
+        bail!("number must be a pull request number");
+    }
+    Ok(())
+}
 /// Tools that act inside one checkout and accept the `repo` selector (optional except
 /// for publication and pull requests, which always name their checkout).
 const REPO_SCOPED: [&str; 13] = [
@@ -380,8 +413,21 @@ pub fn approval_target(call: &ToolCall, context: &ToolContext) -> Value {
     if call.name == "repo_clone" {
         return json!({"repo":call.arguments["repo"]});
     }
+    if call.name == "pull_request_review" {
+        // The exact review: repository, pull request, body and where each inline
+        // comment lands (the call digest also covers the comment texts).
+        let comments = call.arguments["comments"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let locations: Vec<String> = comments
+            .iter()
+            .map(|comment| format!("{}:{}", comment["path"].as_str().unwrap_or_default(), comment["line"]))
+            .collect();
+        return json!({"repo":call.arguments["repo"],"number":call.arguments["number"],"body":call.arguments["body"],
+            "comment_count":comments.len(),"comment_locations":locations});
+    }
     if call.name == "workspace_create" {
-        // Attaching to the bot's existing workspace (named) versus creating one (null).
+        // Only provisioning a new workspace is approved (see `permission_in`): `null`
+        // binds the approval to "the bot had no workspace", so one appearing before
+        // dispatch invalidates it instead of provisioning a second one.
         return json!({"bot_workspace":context.bot_workspace});
     }
     if !REPO_SCOPED.contains(&call.name.as_str()) {
@@ -751,6 +797,20 @@ impl ToolExecutor {
         }
         Ok((checkout.dir.clone(), checkout))
     }
+    /// The permission `call` needs in its resolved `context`, used for the policy and
+    /// exact-action approval decision. `workspace_create` attaching to the bot's existing
+    /// workspace (decided by `context.bot_workspace`, never by arguments) provisions and
+    /// wakes nothing, so it needs no more than a read; only creating one is Provision.
+    /// A bot workspace Buildr reports deleted is only retired by the attach; the next
+    /// `workspace_create` then sees none and needs Provision.
+    pub fn permission_in(call: &ToolCall, context: &ToolContext) -> Result<Permission> {
+        let permission = Self::permission(call)?;
+        Ok(if call.name == "workspace_create" && context.bot_workspace.is_some() {
+            Permission::Read
+        } else {
+            permission
+        })
+    }
     /// Validate the complete arguments *before* obtaining a policy decision.
     /// Shell is intentionally broad: code can use the workspace's network and secrets.
     pub fn permission(call: &ToolCall) -> Result<Permission> {
@@ -937,6 +997,36 @@ impl ToolExecutor {
                     bail!("base must be a branch name");
                 }
                 // Creates a public artifact on GitHub, like push.
+                Permission::Publish
+            }
+            "pull_request_read" => {
+                let a: PullRequestRead = parse(call)?;
+                pull_request_ref(&a.repo, a.number)?;
+                // Reads GitHub through Buildr; never touches a checkout or its lease.
+                Permission::Read
+            }
+            "pull_request_review" => {
+                let a: PullRequestReview = parse(call)?;
+                pull_request_ref(&a.repo, a.number)?;
+                bounded(&a.body, 65_536, "body")?;
+                if a.body.trim().is_empty() {
+                    bail!("pull_request_review needs a body summarizing the review and what was verified");
+                }
+                let comments = a.comments.as_deref().unwrap_or_default();
+                if comments.len() > 30 {
+                    bail!("at most 30 inline review comments");
+                }
+                for comment in comments {
+                    path(&comment.path, false)?;
+                    if comment.line == 0 || comment.line > 10_000_000 {
+                        bail!("inline comment line must be a line number of the file's new version");
+                    }
+                    bounded(&comment.body, 65_536, "comment body")?;
+                    if comment.body.trim().is_empty() {
+                        bail!("inline comment on {}:{} needs a body", comment.path, comment.line);
+                    }
+                }
+                // Posts a public review on GitHub, like pull_request.
                 Permission::Publish
             }
             "serve" => {
@@ -1151,8 +1241,9 @@ impl ToolExecutor {
                     return self.attach(call, id, workspace, context, cancel, sink).await;
                 }
                 sink.retire_bot_workspace(id).await?;
-                // The approval named that workspace; a new one needs its own approval.
-                bail!("the bot's workspace {id} was deleted in Buildr and is now retired; call workspace_create again to provision a new one (it needs a new approval)");
+                // Retiring forgets a workspace Buildr already deleted; it provisions nothing.
+                // The next workspace_create sees no bot workspace and needs Provision.
+                bail!("the bot's workspace {id} was deleted in Buildr and is now retired; call workspace_create again to provision a new one (provisioning needs its own authorization or approval)");
             }
             // No reusable bot workspace (or only a stale one): create one; the binding
             // records it as the bot's workspace with its own `app` checkout.
@@ -1517,6 +1608,42 @@ impl ToolExecutor {
                     "message":if pr["created"] == false { "An open pull request for this branch already existed; it was returned, not duplicated." } else { "Pull request opened." },
                 })
             }
+            "pull_request_read" => {
+                let a: PullRequestRead = parse(call)?;
+                let pr = self.client.pull_request(id, &a.repo, a.number).await.map_err(|error| {
+                    let message = format!("could not read pull request {}#{}: {error}", a.repo, a.number);
+                    error.context(message)
+                })?;
+                pull_request_view(&a.repo, &pr)
+            }
+            "pull_request_review" => {
+                let a: PullRequestReview = parse(call)?;
+                let comments = a.comments.unwrap_or_default();
+                // Journaled as dispatching above. A review is not idempotent upstream, so
+                // an indeterminate outcome pauses the run instead of posting it twice.
+                let request = json!({"repo":a.repo,"number":a.number,"body":a.body,"comments":comments});
+                let review = match self.client.review_pull_request(id, &request).await {
+                    Ok(review) => review,
+                    Err(error) => match error.downcast_ref::<crate::RemoteError>() {
+                        // Buildr's validation (e.g. a line outside the diff, named as
+                        // path:line) or GitHub's refusal: nothing was posted.
+                        Some(refused) => {
+                            let result = ToolResult {
+                                content: json!({"error":format!("Buildr/GitHub refused the review of {}#{} (HTTP {}): {}; nothing was posted", a.repo, a.number, refused.status, refused.message),"status":refused.status}),
+                                is_error: true,
+                                remote_job_id: None,
+                                disposition: None,
+                            };
+                            return self.finish(call, Some(id), result, sink).await;
+                        }
+                        None => return Err(error),
+                    },
+                };
+                json!({
+                    "id":review["id"],"url":review["url"],"repo":a.repo,"number":a.number,"inline_comments":comments.len(),
+                    "message":"Review posted as a comment (it neither approves nor requests changes).",
+                })
+            }
             "serve" => {
                 let a: Serve = parse(call)?;
                 let (dir, _) = self.leased_dir(id, context, a.repo.as_deref(), call, cancel, sink).await?;
@@ -1625,8 +1752,9 @@ impl ToolExecutor {
         .await
     }
 
-    /// Attach an Agent Chat session to its bot's existing workspace: no new compute;
-    /// a hibernated workspace is woken under the same Provision authority.
+    /// Attach an Agent Chat session to its bot's existing workspace: no new compute and
+    /// no wake, so it needs no provisioning authority. A hibernated workspace is reported
+    /// as such; waking it stays `workspace_wake`'s own Provision decision.
     async fn attach(
         &self,
         call: &ToolCall,
@@ -1637,12 +1765,10 @@ impl ToolExecutor {
         sink: &dyn RemoteEvents,
     ) -> Result<ToolResult> {
         self.dispatching(call, Some(id), cancel, sink).await?;
-        let workspace = if workspace["status"] == "hibernated" {
-            self.client
-                .request("POST", &format!("/api/v1/workspaces/{id}/wake"), None)
-                .await?
+        let next = if workspace["status"] == "hibernated" {
+            "It is hibernated: call workspace_wake (provisioning authority) before using it, then poll workspace_status until ready"
         } else {
-            workspace
+            "Poll workspace_status until ready"
         };
         let checkouts = if context.workspace_id == Some(id) {
             context.checkouts.clone()
@@ -1652,7 +1778,7 @@ impl ToolExecutor {
         let result = json!({
             "attached":true,"workspace_id":id,"status":workspace["status"],
             "workspace":bounded_value(workspace),"checkouts":checkouts,
-            "message":"Attached to this bot's persistent workspace; no new compute was provisioned. Its checkouts are shared with the bot's other sessions: read them freely (pass repo); mutating a checkout takes its working-tree lease, refused while another session has uncommitted changes there. The app checkout is the workspace's own directory (no remote until publish_repository). Poll workspace_status until ready; repo_clone only repositories not listed here."
+            "message":format!("Attached to this bot's persistent workspace; no new compute was provisioned. Its checkouts are shared with the bot's other sessions: read them freely (pass repo); mutating a checkout takes its working-tree lease, refused while another session has uncommitted changes there. The app checkout is the workspace's own directory (no remote until publish_repository). {next}; repo_clone only repositories not listed here.")
         });
         self.finish(call, Some(id), ToolResult::success(result), sink).await
     }
@@ -1910,7 +2036,7 @@ impl ToolExecutor {
             ),
             definition(
                 "workspace_create",
-                "Attach this session to its bot's persistent workspace, shared by the bot's Agent Chat sessions (no new compute; a hibernated one is woken), returning its status and checkouts; only when the bot has none for this Buildr connection is one provisioned (costs compute), with its own app directory as an unpublished checkout. Binds durably. Poll workspace_status until ready, then repo_clone an existing repository or work in app.",
+                "Attach this session to its bot's persistent workspace, shared by the bot's Agent Chat sessions (no new compute and no approval; a hibernated one stays hibernated until workspace_wake), returning its status and checkouts; only when the bot has none for this Buildr connection is one provisioned (costs compute, needs provisioning authority), with its own app directory as an unpublished checkout. Binds durably. Poll workspace_status until ready, then repo_clone an existing repository or work in app.",
                 json!({"name":string}),
                 &[],
             ),
@@ -1993,6 +2119,24 @@ impl ToolExecutor {
                 json!({"repo":repo,"title":{"type":"string","description":"One-line title."},"body":{"type":"string","description":"Markdown description: what changed and why."},
                     "base":{"type":"string","description":"Branch to merge into; defaults to the repository's default branch."},"draft":{"type":"boolean"}}),
                 &["repo", "title"],
+            ),
+            definition(
+                "pull_request_read",
+                "Read a GitHub pull request of any repository the user's installations reach (owner/name as listed by github_repos; it need not be cloned) through the bound workspace: title, body, state, draft/merged, author, head/base ref and SHA, changed files with unified-diff patches, and the newest 50 conversation and inline review comments (path/line null for conversation comments). Read-only: no approval, never takes a working-tree lease. When truncated is true, some patches or text were capped (see note); read the rest from a checkout (repo_clone, then git show/diff or read).",
+                json!({"repo":{"type":"string","description":"GitHub owner/name, e.g. from github_repos."},"number":{"type":"integer","minimum":1}}),
+                &["repo", "number"],
+            ),
+            definition(
+                "pull_request_review",
+                "Post one review on a GitHub pull request as a plain comment (never approves or requests changes): a Markdown body (summary, and what you verified) plus optional inline comments, each on a line of the head version that is part of the diff (line = new-file line number of a '+' or context line in the patch from pull_request_read). Requires Publish (exact-action approval unless granted): the review is public. At most 30 inline comments. A comment outside the diff is refused naming its path:line and nothing is posted; fix or drop it and call again. Not idempotent: never repeat after an unclear outcome. Report the returned url.",
+                json!({"repo":{"type":"string","description":"GitHub owner/name of the pull request's repository."},"number":{"type":"integer","minimum":1},
+                    "body":{"type":"string","description":"Review summary in Markdown, including what was verified."},
+                    "comments":{"type":"array","maxItems":30,"items":{"type":"object","properties":{
+                        "path":{"type":"string","description":"Repository-relative file path as listed in the pull request's files."},
+                        "line":{"type":"integer","minimum":1,"description":"Line number in the head (new) version of the file, inside the diff."},
+                        "body":{"type":"string","description":"Specific, actionable comment on that line."}},
+                        "required":["path","line","body"],"additionalProperties":false}}}),
+                &["repo", "number", "body"],
             ),
             definition(
                 "serve",
@@ -2125,4 +2269,73 @@ fn github_repos(listing: &Value, query: Option<&str>) -> Result<Value> {
         "repos":matching.into_iter().take(200).collect::<Vec<_>>(),"total_matches":total,
         "truncated":total > 200,"errors":errors
     }))
+}
+
+/// Size bound of a `pull_request_read` result, under the 128 KiB tool-result bound.
+const PULL_REQUEST_VIEW_BYTES: usize = 112 * 1024;
+/// `value` clipped to `max` bytes (on a char boundary); sets `clipped` when it was.
+fn clip(value: &Value, max: usize, clipped: &mut bool) -> Value {
+    match value.as_str() {
+        Some(text) if text.len() > max => {
+            *clipped = true;
+            let mut end = max;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            json!(format!("{}…[clipped]", &text[..end]))
+        }
+        _ => value.clone(),
+    }
+}
+/// Model view of Buildr's pull request: metadata, every listed file, and the newest
+/// comments. Long bodies are clipped, then patches are included in file order while the
+/// view fits [`PULL_REQUEST_VIEW_BYTES`]; a file whose patch does not fit keeps its entry
+/// with `patch_omitted`. Any cap (Buildr's 100 files / 20000 characters per patch, or
+/// these) sets `truncated` and says what was capped in `note`.
+fn pull_request_view(repo: &str, pr: &Value) -> Value {
+    let mut clipped = false;
+    let comments: Vec<Value> = pr["comments"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(50)
+        .map(|c| json!({"author":c["author"],"path":c["path"],"line":c["line"],"created_at":c["created_at"],"body":clip(&c["body"], 600, &mut clipped)}))
+        .collect();
+    let files = pr["files"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let mut view = json!({
+        "repo":repo,"number":pr["number"],"title":clip(&pr["title"], 512, &mut clipped),"state":pr["state"],"draft":pr["draft"],
+        "merged":pr["merged"],"author":pr["author"],"url":pr["url"],"head":pr["head"],"base":pr["base"],
+        "body":clip(&pr["body"], 6000, &mut clipped),
+        "files":files.iter().map(|f| json!({"filename":f["filename"],"status":f["status"],"additions":f["additions"],"deletions":f["deletions"],"patch":null})).collect::<Vec<_>>(),
+        "comments":comments,
+    });
+    let mut size = serde_json::to_vec(&view).map_or(usize::MAX, |bytes| bytes.len());
+    let mut omitted = 0;
+    for (index, file) in files.iter().enumerate() {
+        let Some(patch) = file["patch"].as_str() else { continue };
+        // The encoded patch replaces `null` (4 bytes).
+        let cost = serde_json::to_string(patch).map_or(usize::MAX, |encoded| encoded.len().saturating_sub(4));
+        if size.saturating_add(cost) <= PULL_REQUEST_VIEW_BYTES {
+            view["files"][index]["patch"] = json!(patch);
+            size += cost;
+        } else {
+            view["files"][index]["patch_omitted"] = json!(true);
+            omitted += 1;
+        }
+    }
+    let mut capped = Vec::new();
+    if pr["truncated"] == true {
+        capped.push("Buildr capped the pull request at 100 files and 20000 characters per patch".to_owned());
+    }
+    if omitted > 0 {
+        capped.push(format!("{omitted} patch(es) did not fit this result (patch_omitted)"));
+    }
+    if clipped {
+        capped.push("long title/body/comment text was clipped".to_owned());
+    }
+    view["truncated"] = json!(!capped.is_empty());
+    if !capped.is_empty() {
+        view["note"] = json!(format!("{}; read the full change from a checkout (repo_clone, then git show/diff or read).", capped.join("; ")));
+    }
+    view
 }

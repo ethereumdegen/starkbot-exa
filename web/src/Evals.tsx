@@ -30,9 +30,9 @@ function caseState(item: EvalCase, running: boolean): 'passed' | 'failed' | 'pen
   return running ? 'pending' : 'failed';
 }
 
-function StatusBadge({ status }: { status: EvalStatus | 'pending' }) {
-  const label = { running: 'Running', passed: 'Passed', failed: 'Failed', error: 'Error', pending: 'Pending' }[status];
-  return <span className={`eval-status eval-status-${status}`}>{status === 'running' && <span className="eval-pulse" aria-hidden="true" />}{label}</span>;
+function StatusBadge({ status, title }: { status: EvalStatus | 'pending'; title?: string | null }) {
+  const label = { running: 'Running', passed: 'Passed', failed: 'Failed', error: 'Error', abandoned: 'Abandoned', pending: 'Pending' }[status];
+  return <span className={`eval-status eval-status-${status}`} title={title ?? undefined}>{status === 'running' && <span className="eval-pulse" aria-hidden="true" />}{label}</span>;
 }
 
 function FlaskMark({ className }: { className: string }) {
@@ -56,15 +56,17 @@ function EvalList() {
       <div className="eval-row eval-row-head" aria-hidden="true"><span>Suite</span><span>Started</span><span>Status</span><span>Passed</span><span>Score</span><span>Jev tokens</span></div>
       {runs.data.map(run => {
         const totals = run.totals;
-        const running = run.status === 'running';
+        // Running and abandoned runs only have progress totals, never a verdict.
+        const partial = run.status === 'running' || run.status === 'abandoned';
         const jev = (run.jev_usage?.input_tokens ?? 0) + (run.jev_usage?.output_tokens ?? 0);
         return <Link key={run.id} className="eval-row" to={`${root}/evals/${run.id}`}>
           <strong className="eval-row-suite">{run.suite}</strong>
           <span className="eval-row-date" title={date(run.created_at)}>{date(run.created_at)}</span>
-          <span><StatusBadge status={run.status} /></span>
-          <span className="eval-row-metric"><small>{running ? 'Progress' : 'Passed'}</small>{running ? `${totals?.attempts ?? 0}/${totals?.planned_attempts ?? '?'} attempts` : `${totals?.passed ?? 0}/${totals?.cases ?? 0}`}</span>
+          <span><StatusBadge status={run.status} title={run.reason} /></span>
+          <span className="eval-row-metric"><small>{partial ? 'Progress' : 'Passed'}</small>{partial ? `${totals?.attempts ?? 0}/${totals?.planned_attempts ?? '?'} attempts` : `${totals?.passed ?? 0}/${totals?.cases ?? 0}`}</span>
           <span className="eval-row-metric"><small>Score</small>{fixed(totals?.score)}</span>
           <span className="eval-row-metric"><small>Jev tokens</small>{tokens(jev)}</span>
+          {run.status === 'abandoned' && <small className="eval-row-reason">Last heard from {date(run.updated_at)}: {run.reason}</small>}
         </Link>;
       })}
     </section>}
@@ -100,22 +102,22 @@ function EvalDetail({ id }: { id: string }) {
 function RunReport({ run, root }: { run: EvalRun; root: string }) {
   const { results } = run;
   const running = run.status === 'running';
+  const abandoned = run.status === 'abandoned';
+  const partial = running || abandoned;
   const totals = results.totals;
   const agent = results.agent_usage;
   const jev = results.jev_usage;
   return <>
     <header className="eval-detail-header">
       <div><div className="eyebrow">Eval run</div><h1>{run.suite}</h1>
-        <p className="muted">Started {date(run.created_at)}{run.updated_at !== run.created_at && <> · updated {date(run.updated_at)}</>}{running && <> · refreshes every {POLL_MS / 1000} s</>}</p></div>
+        <p className="muted">Started {date(run.created_at)}{run.updated_at !== run.created_at && <> · {abandoned ? 'last heard from' : 'updated'} {date(run.updated_at)}</>}{running && <> · refreshes every {POLL_MS / 1000} s</>}</p></div>
       <StatusBadge status={run.status} />
     </header>
+    {abandoned && <div className="notice eval-abandoned-notice" role="status"><strong>Abandoned:</strong> {run.reason ?? 'the harness stopped reporting.'}</div>}
     <ErrorNotice message={results.error ? `Harness error: ${results.error}` : undefined} />
     <dl className="eval-stats">
-      <div><dt>Cases passed</dt><dd>{running ? '—' : `${totals.passed ?? 0}/${totals.cases ?? 0}`}{!running && totals.pass_rate != null && <small>{Math.round(totals.pass_rate * 100)}% pass rate</small>}</dd></div>
-      {running && <div><dt>Attempts</dt><dd>{totals.attempts ?? 0}/{totals.planned_attempts ?? '?'}</dd></div>}
-      <div><dt>Score</dt><dd>{fixed(totals.score)}</dd></div>
-      <div><dt>Agent tokens</dt><dd>{tokens(agent?.total_tokens ?? (agent?.input_tokens ?? 0) + (agent?.output_tokens ?? 0))}<small>{tokens(agent?.input_tokens)} in · {tokens(agent?.output_tokens)} out</small></dd></div>
-      <div><dt>Jev tokens</dt><dd>{tokens((jev?.input_tokens ?? 0) + (jev?.output_tokens ?? 0))}<small>{tokens(jev?.input_tokens)} in · {tokens(jev?.output_tokens)} out</small></dd></div>
+      <div><dt>Cases passed</dt><dd>{partial ? '—' : `${totals.passed ?? 0}/${totals.cases ?? 0}`}{!partial && totals.pass_rate != null && <small>{Math.round(totals.pass_rate * 100)}% pass rate</small>}</dd></div>
+      {partial && <div><dt>Attempts</dt><dd>{totals.attempts ?? 0}/{totals.planned_attempts ?? '?'}</dd></div>}
     </dl>
     {results.baseline && <section className="eval-baseline" aria-label="Baseline comparison">
       <h2>Against baseline</h2>

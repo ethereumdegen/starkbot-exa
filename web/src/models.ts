@@ -54,12 +54,13 @@ export const secretSchema=z.object({id:z.string().uuid(),name:z.string(),metadat
 export const secretListSchema=z.array(secretSchema);
 export const secretGrantSchema=z.object({id:z.string().uuid(),scope:z.enum(['metadata','use']),expires_at:z.string().nullish(),created_at:z.string()});
 export const integrationSchema = z.object({id:z.string(),kind:z.string(),name:z.string(),version:z.number(),created_at:z.string()});
-/** Eval-suite runs uploaded by `starkbot-evals suite`; `results` is its results.json (partial while running). */
-export const evalStatusSchema = z.enum(['running','passed','failed','error']);
+/** Eval-suite runs uploaded by `starkbot-evals suite`; `results` is its results.json (partial while running).
+ * The server marks a `running` run `abandoned` once its harness stops reporting; `reason` explains `abandoned`/`error`. */
+export const evalStatusSchema = z.enum(['running','passed','failed','error','abandoned']);
 export type EvalStatus = z.infer<typeof evalStatusSchema>;
 const evalTokensSchema = z.object({input_tokens:z.number().nullish(),output_tokens:z.number().nullish(),total_tokens:z.number().nullish()}).passthrough();
 export const evalTotalsSchema = z.object({cases:z.number().nullish(),passed:z.number().nullish(),failed:z.number().nullish(),pass_rate:z.number().nullish(),score:z.number().nullish(),attempts:z.number().nullish(),planned_attempts:z.number().nullish()}).passthrough();
-export const evalRunSummarySchema = z.object({id:z.string().uuid(),suite:z.string(),status:evalStatusSchema,totals:evalTotalsSchema.nullish(),jev_usage:evalTokensSchema.nullish(),created_at:z.string(),updated_at:z.string()});
+export const evalRunSummarySchema = z.object({id:z.string().uuid(),suite:z.string(),status:evalStatusSchema,reason:z.string().nullish(),totals:evalTotalsSchema.nullish(),jev_usage:evalTokensSchema.nullish(),created_at:z.string(),updated_at:z.string()});
 export type EvalRunSummary = z.infer<typeof evalRunSummarySchema>;
 export const evalRunListSchema = z.array(evalRunSummarySchema);
 export const evalQuestionSchema = z.object({id:z.string(),kind:z.string(),value:z.number(),requirement:z.string(),passed:z.boolean(),answer:z.unknown()});
@@ -69,7 +70,7 @@ export type EvalAttempt = z.infer<typeof evalAttemptSchema>;
 export const evalCaseSchema = z.object({id:z.string(),prompt:z.string().nullish(),passed:z.boolean().nullish(),score:z.number().nullish(),consensus:z.object({runs:z.number(),required:z.number(),passed:z.number().nullish()}).nullish(),error:z.string().nullish(),failed_assertions:z.array(z.object({description:z.string(),message:z.string().nullish()})).default([]),reference:z.string().nullish(),attempts:z.array(evalAttemptSchema).default([])});
 export type EvalCase = z.infer<typeof evalCaseSchema>;
 export const evalBaselineSchema = z.object({regressions:z.array(z.string()).default([]),newly_passing:z.array(z.string()).default([]),added:z.array(z.string()).default([]),removed:z.array(z.string()).default([]),score_delta:z.number().nullish(),pass_rate_delta:z.number().nullish()});
-export const evalRunSchema = z.object({id:z.string().uuid(),project_id:z.string().uuid(),suite:z.string(),status:evalStatusSchema,created_by:z.string().uuid().nullish(),created_at:z.string(),updated_at:z.string(),
+export const evalRunSchema = z.object({id:z.string().uuid(),project_id:z.string().uuid(),suite:z.string(),status:evalStatusSchema,reason:z.string().nullish(),created_by:z.string().uuid().nullish(),created_at:z.string(),updated_at:z.string(),
  results:z.object({suite:z.string().nullish(),timestamp:z.string().nullish(),target:z.object({url:z.string().nullish(),bot_id:z.string().nullish(),agent_project_id:z.string().nullish()}).passthrough().nullish(),totals:evalTotalsSchema,agent_usage:evalTokensSchema.nullish(),jev_usage:evalTokensSchema.nullish(),baseline:evalBaselineSchema.nullish(),error:z.string().nullish(),cases:z.array(evalCaseSchema)}).passthrough()});
 export type EvalRun = z.infer<typeof evalRunSchema>;
 export const toolSchema = z.object({id:z.string(),name:z.string(),arguments:z.unknown()});

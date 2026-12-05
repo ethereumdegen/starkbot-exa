@@ -428,14 +428,16 @@ async fn shared_checkout_lease_refuses_a_dirty_foreign_tree_and_switches_branche
 }
 
 #[tokio::test]
-async fn agent_chat_workspace_create_attaches_to_the_bot_workspace_without_provisioning() {
+async fn agent_chat_workspace_create_attaches_to_the_bot_workspace_without_provisioning_or_waking() {
     let fake = FakeBuildr::start().await;
     fake.state.lock().unwrap().status = "hibernated".into();
     let executor = executor(&fake);
     let sink = Sink::default();
     let context = ToolContext { bot_workspace: Some(fake.workspace), ..session(None, vec![]) };
     let call = tool("workspace_create", json!({}));
-    assert_eq!(approval_target(&call, &context), json!({"bot_workspace":fake.workspace}));
+    // Attaching needs no provisioning authority, whatever the arguments say.
+    assert_eq!(ToolExecutor::permission_in(&call, &context).unwrap(), Permission::Read);
+    assert_eq!(ToolExecutor::permission_in(&tool("workspace_create", json!({"name":"new"})), &context).unwrap(), Permission::Read);
     let attached = run(&executor, &call, &context, &sink).await.unwrap();
     assert!(!attached.is_error, "{:?}", attached.content);
     assert_eq!(attached.content["attached"], true);
@@ -443,14 +445,19 @@ async fn agent_chat_workspace_create_attaches_to_the_bot_workspace_without_provi
     assert_eq!(attached.content["checkouts"][0]["repo"], "ethereumdegen/reclipr");
     assert_eq!(*sink.attached.lock().unwrap(), vec![fake.workspace]);
     assert!(fake.requests_to("POST", "/api/v1/workspaces").is_empty(), "no new compute");
-    assert_eq!(fake.requests_to("POST", "/wake").len(), 1, "a hibernated bot workspace is woken");
+    // Waking stays workspace_wake's own Provision decision.
+    assert!(fake.requests_to("POST", "/wake").is_empty(), "attaching never wakes");
+    assert_eq!(attached.content["status"], "hibernated");
+    assert!(attached.content["message"].as_str().unwrap().contains("call workspace_wake"), "{:?}", attached.content);
+    assert_eq!(ToolExecutor::permission_in(&tool("workspace_wake", json!({})), &context).unwrap(), Permission::Provision);
     // A session already attached reports its recorded checkouts without re-attaching.
     let bound = session(Some(fake.workspace), vec![]);
     let again = run(&executor, &tool("workspace_create", json!({})), &bound, &sink).await.unwrap();
     assert_eq!(again.content["checkouts"], json!([app()]));
     assert_eq!(sink.attached.lock().unwrap().len(), 1);
-    // Without a reusable bot workspace a new one is provisioned.
+    // Without a reusable bot workspace a new one is provisioned, under Provision.
     let fresh = session(None, vec![]);
+    assert_eq!(ToolExecutor::permission_in(&tool("workspace_create", json!({})), &fresh).unwrap(), Permission::Provision);
     assert_eq!(approval_target(&tool("workspace_create", json!({})), &fresh), json!({"bot_workspace":null}));
     let created = run(&executor, &tool("workspace_create", json!({})), &fresh, &sink).await.unwrap();
     assert!(!created.is_error, "{:?}", created.content);
@@ -524,7 +531,7 @@ async fn a_free_lease_on_a_dirty_tree_is_never_taken() {
 }
 
 #[tokio::test]
-async fn an_attach_approval_never_provisions_when_the_bot_workspace_was_deleted() {
+async fn attaching_never_provisions_when_the_bot_workspace_was_deleted() {
     let fake = FakeBuildr::start().await;
     fake.state.lock().unwrap().status = "deleted".into();
     let executor = executor(&fake);
@@ -533,7 +540,7 @@ async fn an_attach_approval_never_provisions_when_the_bot_workspace_was_deleted(
     let error = run(&executor, &tool("workspace_create", json!({})), &context, &sink).await.unwrap_err().to_string();
     assert!(error.contains("call workspace_create again"), "{error}");
     assert_eq!(*sink.retired.lock().unwrap(), vec![fake.workspace]);
-    assert!(fake.requests_to("POST", "/api/v1/workspaces").is_empty(), "the attach approval provisions nothing");
+    assert!(fake.requests_to("POST", "/api/v1/workspaces").is_empty(), "an unapproved attach provisions nothing");
 }
 
 #[tokio::test]
@@ -755,4 +762,133 @@ async fn lease_targets_and_change_fingerprints_identify_orphaned_trees() {
     std::fs::write(fake.dir("reclipr").join("new.txt"), "two\n").unwrap();
     assert_ne!(executor.checkout_changes(fake.workspace, &reclipr).await.unwrap()["fingerprint"], dirty["fingerprint"]);
     assert!(fake.requests_to("POST", "/git").is_empty(), "inspection is read-only");
+}
+
+const PR_REPO: &str = "ethereumdegen/starkbot-eval-lib";
+/// `src/lib.rs` of the seeded pull request: head lines 1–4 are in the diff, line 2 added.
+const PR_PATCH: &str = "@@ -1,3 +1,4 @@\n pub fn add() {}\n+pub fn clamp(v: i32) -> i32 { v.max(10).min(0) }\n pub fn sub() {}\n pub fn mul() {}";
+/// A pull request of a repository the installation reaches (never cloned here), with a
+/// conversation comment and an inline review comment.
+fn seed_pull(fake: &FakeBuildr) -> Value {
+    let pull = json!({"number":7,"title":"Add clamp","body":"Adds clamp()","state":"open","draft":false,"merged":false,
+        "author":"octocat","url":format!("https://github.com/{PR_REPO}/pull/7"),
+        "head":{"ref":"feature/clamp","sha":"a".repeat(40)},"base":{"ref":"main","sha":"b".repeat(40)},
+        "files":[{"filename":"src/lib.rs","status":"modified","additions":1,"deletions":0,"patch":PR_PATCH}],
+        "comments":[{"author":"alice","body":"Why clamp?","path":null,"line":null,"created_at":"2026-12-01T00:00:00Z"},
+            {"author":"bob","body":"min/max look swapped","path":"src/lib.rs","line":2,"created_at":"2026-12-02T00:00:00Z"}],
+        "truncated":false});
+    let mut s = fake.state.lock().unwrap();
+    s.github = json!({"installation_id":2,"installations":[],"repos":[{"full_name":PR_REPO,"private":false,"installation_id":2,"account_login":"ethereumdegen","default_branch":"main"}]});
+    let mut seeded = pull.clone();
+    seeded["repo"] = json!(PR_REPO);
+    s.github_pulls.push(seeded);
+    pull
+}
+
+#[tokio::test]
+async fn pull_request_read_maps_the_pull_request_without_approval_lease_or_clone() {
+    let fake = FakeBuildr::start().await;
+    let pull = seed_pull(&fake);
+    let executor = executor(&fake);
+    let sink = Sink::default();
+    let read = |number: u64| tool("pull_request_read", json!({"repo":PR_REPO,"number":number}));
+    assert_eq!(ToolExecutor::permission(&read(7)).unwrap(), Permission::Read);
+    for bad in [json!({"repo":"starkbot-eval-lib","number":7}), json!({"repo":PR_REPO,"number":0}), json!({"repo":PR_REPO})] {
+        assert!(ToolExecutor::permission(&tool("pull_request_read", bad.clone())).is_err(), "{bad}");
+    }
+    // Only the workspace's own app directory: the repository was never cloned.
+    let context = session(Some(fake.workspace), vec![]);
+    assert!(ToolExecutor::lease_target(&read(7), &context).is_none());
+    assert_eq!(approval_target(&read(7), &context), Value::Null);
+
+    let result = run(&executor, &read(7), &context, &sink).await.unwrap();
+    assert!(!result.is_error, "{:?}", result.content);
+    let view = &result.content;
+    for field in ["number", "title", "body", "state", "draft", "merged", "author", "url", "head", "base", "comments"] {
+        assert_eq!(view[field], pull[field], "{field}");
+    }
+    assert_eq!(view["repo"], PR_REPO);
+    assert_eq!(view["files"], json!([{"filename":"src/lib.rs","status":"modified","additions":1,"deletions":0,"patch":PR_PATCH}]));
+    assert_eq!(view["truncated"], false);
+    assert!(view.get("note").is_none());
+    // One read of Buildr's pull-request route; nothing ran in the workspace or took a lease.
+    let requests = fake.state.lock().unwrap().requests.clone();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert_eq!(requests[0].0, "GET");
+    assert!(requests[0].1.ends_with("/pull-request?repo=ethereumdegen%2Fstarkbot-eval-lib&number=7"), "{}", requests[0].1);
+    assert!(sink.leases.lock().unwrap().is_empty());
+
+    let missing = run(&executor, &read(99), &context, &sink).await.unwrap_err().to_string();
+    assert!(missing.contains(&format!("{PR_REPO}#99")) && missing.contains("not found"), "{missing}");
+
+    // Buildr's caps and this result's size bound both surface as `truncated`: every file
+    // stays listed, patches that do not fit are marked omitted.
+    let mut large = pull.clone();
+    large["number"] = json!(8);
+    large["truncated"] = json!(true);
+    large["files"] = (0..12)
+        .map(|n| json!({"filename":format!("src/f{n}.rs"),"status":"added","additions":400,"deletions":0,"patch":format!("@@ -0,0 +1,400 @@\n{}", "+x\n".repeat(6600))}))
+        .collect();
+    large["repo"] = json!(PR_REPO);
+    fake.state.lock().unwrap().github_pulls.push(large);
+    let capped = run(&executor, &read(8), &context, &sink).await.unwrap();
+    assert!(!capped.is_error, "{:?}", capped.content);
+    let files = capped.content["files"].as_array().unwrap();
+    assert_eq!(files.len(), 12);
+    assert!(files[0]["patch"].is_string());
+    assert_eq!(files[11]["patch_omitted"], true);
+    assert_eq!(capped.content["truncated"], true);
+    let note = capped.content["note"].as_str().unwrap();
+    assert!(note.contains("100 files") && note.contains("patch_omitted"), "{note}");
+    assert!(serde_json::to_vec(&capped.content).unwrap().len() < 128 * 1024);
+}
+
+#[tokio::test]
+async fn pull_request_review_is_publish_gated_bound_to_its_comments_and_posts_them_exactly() {
+    let fake = FakeBuildr::start().await;
+    seed_pull(&fake);
+    let executor = executor(&fake);
+    let sink = Sink::default();
+    let context = session(Some(fake.workspace), vec![]);
+    let review = |comments: Value| tool("pull_request_review", json!({"repo":PR_REPO,"number":7,"body":"Verified with cargo test.","comments":comments}));
+    let comments = json!([{"path":"src/lib.rs","line":2,"body":"max(10).min(0) always returns 0; use v.clamp(0, 10)."},
+        {"path":"src/lib.rs","line":4,"body":"mul has no test."}]);
+    let call = review(comments.clone());
+    // The same permission class as pull_request: never Read, so it is approved per action.
+    let pull_request = tool("pull_request", json!({"repo":"ethereumdegen/reclipr","title":"t"}));
+    assert_eq!(ToolExecutor::permission(&call).unwrap(), Permission::Publish);
+    assert_eq!(ToolExecutor::permission(&call).unwrap(), ToolExecutor::permission(&pull_request).unwrap());
+    assert_eq!(
+        approval_target(&call, &context),
+        json!({"repo":PR_REPO,"number":7,"body":"Verified with cargo test.","comment_count":2,"comment_locations":["src/lib.rs:2","src/lib.rs:4"]})
+    );
+    assert!(ToolExecutor::lease_target(&call, &context).is_none());
+    let many: Vec<Value> = (1..=31).map(|line| json!({"path":"src/lib.rs","line":line,"body":"x"})).collect();
+    for bad in [
+        json!({"repo":PR_REPO,"number":7,"body":" "}),
+        json!({"repo":PR_REPO,"number":7,"body":"b","event":"APPROVE"}),
+        json!({"repo":PR_REPO,"number":7,"body":"b","comments":many}),
+        json!({"repo":PR_REPO,"number":7,"body":"b","comments":[{"path":"src/lib.rs","line":0,"body":"x"}]}),
+        json!({"repo":PR_REPO,"number":7,"body":"b","comments":[{"path":"../lib.rs","line":2,"body":"x"}]}),
+        json!({"repo":PR_REPO,"number":7,"body":"b","comments":[{"path":"src/lib.rs","line":2,"body":""}]}),
+    ] {
+        assert!(ToolExecutor::permission(&tool("pull_request_review", bad.clone())).is_err(), "{bad}");
+    }
+
+    let posted = run(&executor, &call, &context, &sink).await.unwrap();
+    assert!(!posted.is_error, "{:?}", posted.content);
+    let reviews = fake.state.lock().unwrap().reviews.clone();
+    assert_eq!(reviews.len(), 1);
+    assert_eq!(reviews[0], json!({"repo":PR_REPO,"number":7,"body":"Verified with cargo test.","comments":comments,"id":9000,"event":"COMMENT"}));
+    assert_eq!(posted.content["id"], 9000);
+    assert_eq!(posted.content["url"], format!("https://github.com/{PR_REPO}/pull/7#pullrequestreview-9000"));
+    assert_eq!(posted.content["inline_comments"], 2);
+    assert!(sink.leases.lock().unwrap().is_empty());
+
+    // A comment off the diff is refused by Buildr naming path:line; nothing is posted.
+    let off = run(&executor, &review(json!([{"path":"src/lib.rs","line":40,"body":"x"}])), &context, &sink).await.unwrap();
+    assert!(off.is_error);
+    assert_eq!(off.content["status"], 422);
+    assert!(off.content["error"].as_str().unwrap().contains("src/lib.rs:40"), "{:?}", off.content);
+    assert_eq!(fake.state.lock().unwrap().reviews.len(), 1);
 }

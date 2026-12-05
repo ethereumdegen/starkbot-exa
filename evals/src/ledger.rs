@@ -37,11 +37,17 @@ pub struct Judgment {
     pub questions: Vec<QuestionGrade>,
     pub input_tokens: u64,
     pub output_tokens: u64,
+    /// Ground truth fetched for this attempt by an `after_attempt` reference.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reference: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AttemptRecord {
     pub attempt: usize,
+    /// Stdout of the case's setup command for this attempt (`facts.setup`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub setup: Option<String>,
     pub session_id: Option<Uuid>,
     pub session_url: Option<String>,
     pub runs: Vec<RunRecord>,

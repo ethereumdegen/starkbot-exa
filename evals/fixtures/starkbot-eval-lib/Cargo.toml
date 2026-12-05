@@ -1,0 +1,12 @@
+[package]
+name = "starkbot-eval-lib"
+version = "0.1.0"
+edition = "2021"
+description = "Order model shared with starkbot-eval-app through contract/order.json"
+publish = false
+
+[lib]
+name = "order_model"
+
+# Standalone crate: never part of an enclosing Cargo workspace.
+[workspace]

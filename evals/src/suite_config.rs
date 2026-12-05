@@ -195,9 +195,12 @@ impl Default for Expect {
     }
 }
 
-/// Ground truth handed to Jev as `facts.reference`. `command` runs locally once
-/// per suite run, before any agent turn (argv, no shell); a failing command
-/// aborts the run instead of grading against missing truth.
+/// Ground truth handed to Jev as `facts.reference`. By default `command` runs
+/// locally once per suite run, before any agent turn (argv, no shell); a failing
+/// command aborts the run instead of grading against missing truth. With
+/// `after_attempt` it runs after each attempt, right before Jev grades it, so it
+/// can fetch what the agent produced (a pull request, a posted review); then a
+/// failure or empty output fails that attempt's grading.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Reference {
@@ -205,6 +208,55 @@ pub struct Reference {
     pub text: Option<String>,
     #[serde(default)]
     pub command: Vec<String>,
+    #[serde(default)]
+    pub after_attempt: bool,
+}
+
+/// Command run before each attempt, e.g. a fixture reset (argv, no shell, from
+/// the current directory; its time counts against the case timeout). A non-zero
+/// exit fails the attempt before a session is created. Stdout reaches Jev as
+/// `facts.setup`, and its `KEY=VALUE` lines fill `{{setup.KEY}}` placeholders in
+/// the prompt and follow-ups.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Setup {
+    pub command: Vec<String>,
+}
+
+const SETUP_PLACEHOLDER: &str = "{{setup.";
+
+/// Replace every `{{setup.KEY}}` in `message` with `value(KEY)`.
+fn substitute(message: &str, mut value: impl FnMut(&str) -> Result<String>) -> Result<String> {
+    let mut out = String::with_capacity(message.len());
+    let mut rest = message;
+    while let Some(start) = rest.find(SETUP_PLACEHOLDER) {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + SETUP_PLACEHOLDER.len()..];
+        let end = after
+            .find("}}")
+            .context("unclosed {{setup.…}} placeholder")?;
+        let key = &after[..end];
+        if !slug(key, b"_") {
+            bail!("placeholder {{{{setup.{key}}}}} needs a key of a-z, 0-9 or _");
+        }
+        out.push_str(&value(key)?);
+        rest = &after[end + 2..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+/// Fill `{{setup.KEY}}` placeholders from the `KEY=VALUE` lines of a case's setup stdout.
+pub fn fill_setup(message: &str, setup_stdout: &str) -> Result<String> {
+    substitute(message, |key| {
+        setup_stdout
+            .lines()
+            .find_map(|line| line.trim().strip_prefix(key)?.strip_prefix('='))
+            .map(|value| value.trim().to_owned())
+            .with_context(|| {
+                format!("setup printed no `{key}=` line for {{{{setup.{key}}}}}")
+            })
+    })
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -243,6 +295,8 @@ pub struct CaseConfig {
     pub suite_questions: bool,
     #[serde(default)]
     pub reference: Option<Reference>,
+    #[serde(default)]
+    pub setup: Option<Setup>,
 }
 
 /// Case settings after applying suite defaults.
@@ -263,8 +317,23 @@ pub struct ResolvedCase {
     pub expect: Expect,
     pub questions: Vec<Question>,
     pub reference: Option<Reference>,
-    /// `reference` text plus command output, filled in when the run starts.
+    /// `reference` text plus command output, filled in when the run starts
+    /// (`None` for `after_attempt` references, which are fetched per attempt).
     pub reference_facts: Option<String>,
+    pub setup: Option<Setup>,
+}
+
+impl ResolvedCase {
+    /// The prompt and follow-ups as sent: setup placeholders filled from `setup_stdout`.
+    pub fn messages(&self, setup_stdout: Option<&str>) -> Result<Vec<String>> {
+        std::iter::once(&self.prompt)
+            .chain(&self.follow_ups)
+            .map(|message| match setup_stdout {
+                Some(stdout) => fill_setup(message, stdout),
+                None => Ok(message.clone()),
+            })
+            .collect()
+    }
 }
 
 fn default_api_key_env() -> String {
@@ -455,6 +524,21 @@ impl SuiteConfig {
                 {
                     bail!("{at}: reference needs non-empty text and/or a command argv");
                 }
+                if reference.after_attempt && reference.command.is_empty() {
+                    bail!("{at}: reference.after_attempt needs a command");
+                }
+            }
+            if let Some(setup) = &case.setup
+                && setup.command.first().is_none_or(|c| c.trim().is_empty())
+            {
+                bail!("{at}: setup needs a command argv");
+            }
+            for message in std::iter::once(&case.prompt).chain(&case.follow_ups) {
+                substitute(message, |key| match case.setup {
+                    Some(_) => Ok(String::new()),
+                    None => bail!("{{{{setup.{key}}}}} needs a case `setup` command"),
+                })
+                .with_context(|| format!("{at}: prompt or follow-up"))?;
             }
             let mut question_ids = HashSet::new();
             for question in self.case_questions(case) {
@@ -497,6 +581,7 @@ impl SuiteConfig {
                 questions: self.case_questions(case).cloned().collect(),
                 reference: case.reference.clone(),
                 reference_facts: None,
+                setup: case.setup.clone(),
             })
             .collect()
     }
@@ -586,6 +671,56 @@ mod tests {
         let mut duplicate_case = base();
         duplicate_case["cases"] = json!([{"id":"a","prompt":"x"},{"id":"a","prompt":"y"}]);
         assert!(parse(duplicate_case).is_err(), "duplicate case id");
+    }
+
+    #[test]
+    fn setup_placeholders_and_late_references_are_checked_offline() {
+        let mut value = base();
+        value["cases"][0] = json!({
+            "id": "review",
+            "prompt": "review PR #{{setup.review_pr}}",
+            "follow_ups": ["and on {{setup.app_main}}?"],
+            "setup": {"command": ["sh", "evals/fixtures/reset.sh"]},
+            "reference": {"text": "Posted reviews:", "command": ["gh", "api", "x"], "after_attempt": true}
+        });
+        let case = &parse(value.clone()).unwrap().resolve()[0];
+        assert_eq!(case.setup.as_ref().unwrap().command, ["sh", "evals/fixtures/reset.sh"]);
+        assert!(case.reference.as_ref().unwrap().after_attempt);
+        assert_eq!(
+            case.messages(Some("noise\napp_main=abc123\nreview_pr_url=u\nreview_pr=7\n"))
+                .unwrap(),
+            ["review PR #7", "and on abc123?"]
+        );
+        let missing = case.messages(Some("review_pr_url=u")).unwrap_err();
+        assert!(format!("{missing:#}").contains("no `review_pr=` line"), "{missing:#}");
+
+        let mut no_setup = value.clone();
+        no_setup["cases"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("setup");
+        let error = format!("{:#}", parse(no_setup).unwrap_err());
+        assert!(error.contains("needs a case `setup` command"), "{error}");
+
+        let mut bad_key = value.clone();
+        bad_key["cases"][0]["prompt"] = json!("PR {{setup.Review-PR}}");
+        assert!(parse(bad_key).is_err(), "placeholder key must be a slug");
+
+        let mut unclosed = value.clone();
+        unclosed["cases"][0]["prompt"] = json!("PR {{setup.review_pr");
+        assert!(parse(unclosed).is_err(), "unclosed placeholder");
+
+        let mut empty = value.clone();
+        empty["cases"][0]["setup"] = json!({"command": []});
+        assert!(parse(empty).is_err(), "setup without argv");
+
+        let mut typo = value.clone();
+        typo["cases"][0]["setup"] = json!({"cmd": ["true"]});
+        assert!(parse(typo).is_err(), "unknown setup field");
+
+        let mut late_text_only = value;
+        late_text_only["cases"][0]["reference"] = json!({"text": "x", "after_attempt": true});
+        assert!(parse(late_text_only).is_err(), "after_attempt without a command");
     }
 
     #[test]

@@ -227,14 +227,14 @@ async fn plan_mode_offers_only_read_tools_and_refuses_mutations_without_approval
     let plan = names(SessionMode::Plan);
     for kept in [
         "read", "glob", "grep", "git", "workspace_status", "workspace_create", "workspace_wake",
-        "repo_clone", "todo", "task", "skill", "propose_plan",
+        "repo_clone", "todo", "task", "skill", "propose_plan", "pull_request_read",
     ] {
         assert!(plan.iter().any(|name| name == kept), "plan mode keeps {kept}");
     }
     for dropped in [
         "write", "edit", "bash", "build", "test", "serve", "serve_stop", "preview", "expose",
         "fetch", "render", "publish_repository", "publication_snapshot", "workspace_hibernate",
-        "pull_request",
+        "pull_request", "pull_request_review",
     ] {
         assert!(!plan.iter().any(|name| name == dropped), "plan mode drops {dropped}");
     }
@@ -252,6 +252,7 @@ async fn plan_mode_offers_only_read_tools_and_refuses_mutations_without_approval
         call("g1", "git", json!({"op":"commit","message":"x"})),
         call("b1", "bash", json!({"cmd":"ls"})),
         call("p1", "pull_request", json!({"repo":"owner/repo","title":"x"})),
+        call("v1", "pull_request_review", json!({"repo":"owner/repo","number":1,"body":"x"})),
     ] {
         let ToolAction::Completed(result) = runtime
             .tool(&forced, &CancellationToken::new())

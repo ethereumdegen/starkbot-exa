@@ -53,6 +53,84 @@ async fn lease(f:&Fixture,workspace:Uuid)->Option<Uuid> {
 async fn binding(f:&Fixture,session:Uuid)->Option<Uuid> {
     sqlx::query_scalar("SELECT workspace_id FROM sessions WHERE id=$1").bind(session).fetch_one(&f.pool).await.unwrap()
 }
+/// The project withholds provisioning: it needs an exact-action approval.
+async fn withhold_provisioning(f:&Fixture) {
+    let project=Policy{allow_write:true,allow_shell:true,..Policy::default()};
+    sqlx::query("UPDATE project_settings SET policy=$2 WHERE project_id=$1")
+        .bind(f.project_id).bind(serde_json::to_value(project).unwrap()).execute(&f.pool).await.unwrap();
+}
+/// Approval rows and `approval_requested` events of `run`, as (call name, permission).
+async fn approvals(f:&Fixture,run:Uuid)->(Vec<String>,Vec<Value>) {
+    let rows=sqlx::query_scalar("SELECT tool_call->>'name' FROM approvals WHERE run_id=$1 ORDER BY created_at")
+        .bind(run).fetch_all(&f.pool).await.unwrap();
+    let events=sqlx::query_scalar("SELECT data->'permission' FROM events WHERE run_id=$1 AND kind='approval_requested' ORDER BY id")
+        .bind(run).fetch_all(&f.pool).await.unwrap();
+    (rows,events)
+}
+async fn awaiting(runtime:&RunRuntime,id:&str,name:&str) {
+    let call=ToolCall{id:id.into(),name:name.into(),arguments:json!({})};
+    let action=runtime.tool(&call,&CancellationToken::new()).await.unwrap();
+    assert!(matches!(action,ToolAction::AwaitingInput(_)),"{name} must await approval");
+}
+
+#[tokio::test]
+#[ignore="requires isolated PostgreSQL TEST_DATABASE_URL with CREATEDB/CREATEROLE"]
+async fn attaching_to_the_bot_workspace_needs_no_approval_but_waking_it_does() {
+    let mut f=Fixture::new().await;let fake=FakeBuildr::start().await;
+    let (a,b)=bot_sessions(&mut f,&fake).await;
+    withhold_provisioning(&f).await;
+    f.bind_workspace(a,fake.workspace).await;
+    fake.state.lock().unwrap().status="hibernated".into();
+    let (runtime,run)=start(&f,b).await;
+    let attached=completed(&runtime,"attach","workspace_create",json!({"name":"anything"})).await;
+    assert!(!attached.is_error,"{:?}",attached.content);
+    assert_eq!((attached.content["attached"].clone(),attached.content["status"].clone()),(json!(true),json!("hibernated")));
+    assert_eq!(approvals(&f,run).await,(vec![],vec![]),"attaching requests no approval");
+    assert_eq!(binding(&f,b).await,Some(fake.workspace));
+    assert!(fake.requests_to("POST","/api/v1/workspaces").is_empty()&&fake.requests_to("POST","/wake").is_empty(),
+        "attaching neither provisions nor wakes");
+    // Waking stays workspace_wake's own provisioning decision.
+    awaiting(&runtime,"wake","workspace_wake").await;
+    assert_eq!(approvals(&f,run).await,(vec!["workspace_wake".into()],vec![json!("provision")]));
+    assert!(fake.requests_to("POST","/wake").is_empty());
+    drop(fake);f.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore="requires isolated PostgreSQL TEST_DATABASE_URL with CREATEDB/CREATEROLE"]
+async fn provisioning_the_bot_workspace_needs_approval() {
+    let mut f=Fixture::new().await;let fake=FakeBuildr::start().await;
+    let (a,_)=bot_sessions(&mut f,&fake).await;
+    withhold_provisioning(&f).await;
+    let (runtime,run)=start(&f,a).await;
+    awaiting(&runtime,"create","workspace_create").await;
+    assert_eq!(approvals(&f,run).await,(vec!["workspace_create".into()],vec![json!("provision")]));
+    let target:Value=sqlx::query_scalar("SELECT binding->'target' FROM approvals WHERE run_id=$1").bind(run).fetch_one(&f.pool).await.unwrap();
+    assert_eq!(target,json!({"bot_workspace":null}));
+    assert!(fake.requests_to("POST","/api/v1/workspaces").is_empty());
+    assert_eq!(binding(&f,a).await,None);
+    drop(fake);f.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore="requires isolated PostgreSQL TEST_DATABASE_URL with CREATEDB/CREATEROLE"]
+async fn a_deleted_bot_workspace_is_retired_and_its_replacement_needs_approval() {
+    let mut f=Fixture::new().await;let fake=FakeBuildr::start().await;
+    let (a,b)=bot_sessions(&mut f,&fake).await;
+    withhold_provisioning(&f).await;
+    f.bind_workspace(a,fake.workspace).await;
+    fake.state.lock().unwrap().status="deleted".into();
+    let (runtime,run)=start(&f,b).await;
+    let retired=completed(&runtime,"attach","workspace_create",json!({})).await;
+    assert!(retired.is_error&&retired.content["error"].as_str().unwrap().contains("call workspace_create again"),"{:?}",retired.content);
+    let left:i64=sqlx::query_scalar("SELECT count(*) FROM bot_workspaces WHERE project_id=$1").bind(f.project_id).fetch_one(&f.pool).await.unwrap();
+    assert_eq!(left,0,"the deleted workspace is retired");
+    assert_eq!(approvals(&f,run).await,(vec![],vec![]));
+    awaiting(&runtime,"create","workspace_create").await;
+    assert_eq!(approvals(&f,run).await,(vec!["workspace_create".into()],vec![json!("provision")]));
+    assert!(fake.requests_to("POST","/api/v1/workspaces").is_empty(),"nothing is provisioned before approval");
+    drop(fake);f.cleanup().await;
+}
 
 #[tokio::test]
 #[ignore="requires isolated PostgreSQL TEST_DATABASE_URL with CREATEDB/CREATEROLE"]
@@ -83,14 +161,11 @@ async fn bot_sessions_share_one_workspace_with_working_tree_leases_and_per_sessi
     assert_eq!(lease(&f,workspace).await,Some(a));
     finish(&f,run).await;
 
-    // B attaches with no Buildr create call; the exact-action binding names the workspace.
+    // B attaches with no Buildr create call.
     let (runtime,run)=start(&f,b).await;
     let mut tx=store::tenant_tx(&f.runtime,f.project_id).await.unwrap();
     let context=store::tool_context(&mut tx,b,run).await.unwrap();
     assert_eq!((context.workspace_id,context.bot_workspace),(None,Some(workspace)));
-    let call=ToolCall{id:"attach".into(),name:"workspace_create".into(),arguments:json!({})};
-    let approval=store::approval_binding(&mut tx,run,&context,&call).await.unwrap();
-    assert_eq!(approval["target"],json!({"bot_workspace":workspace}));
     tx.commit().await.unwrap();
     let attached=completed(&runtime,"attach","workspace_create",json!({})).await;
     assert!(!attached.is_error,"{:?}",attached.content);

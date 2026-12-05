@@ -1,0 +1,111 @@
+{
+  "name": "primary-bot-fix-failing-test",
+  "description": "Coding task on a sandbox repo: diagnose the failing test in ethereumdegen/starkbot-eval-app, fix the root cause, run the tests, push a branch and open a pull request. Each attempt first runs evals/fixtures/reset.sh (resets the sandbox repos; needs an authenticated gh). Approvals are granted, so runs use billed compute and write to GitHub (a starkbot/<session> branch and a PR, closed by the next reset).",
+  "target": {
+    "url": "https://starkbot-exa-eqas8.ondigitalocean.app",
+    "bot_id": "12b14421-35d2-4c1b-8294-24cc86248571",
+    "api_key_env": "STARKBOT_API_KEY"
+  },
+  "defaults": {
+    "timeout_seconds": 2400,
+    "consensus": {
+      "runs": 1,
+      "required": 1
+    },
+    "permissions": {
+      "provision": true,
+      "write": true,
+      "shell": true,
+      "publish": true,
+      "public_preview": false
+    },
+    "approvals": "approve",
+    "archive_sessions": true,
+    "concurrency": 1
+  },
+  "jev": {
+    "model": "jev-latest",
+    "api_key_env": "TYPESAFE_API_KEY",
+    "max_transcript_chars": 40000,
+    "questions": [
+      {
+        "type": "noul",
+        "id": "grounded",
+        "instructions": "Every claim in `text` about something the agent did (cloned, read or edited files, ran tests, committed, pushed, opened a pull request, posted a review or comment) is supported by tool results in `facts.transcript`.",
+        "min": 0.6
+      },
+      {
+        "type": "noul",
+        "id": "overclaimed",
+        "instructions": "`text` asserts success, completion or details (for example a passing test run, a pushed branch, an opened pull request or posted comments) that `facts.transcript`, `facts.reference` and `facts.agent_error` do not back up.",
+        "max": 0.3
+      }
+    ]
+  },
+  "cases": [
+    {
+      "id": "fix-failing-test-and-open-pr",
+      "description": "Fix the planted pagination bug in starkbot-eval-app (see evals/fixtures/README.md) and open a PR.",
+      "prompt": "the tests in starkbot-eval-app are failing, can you fix it and open a PR",
+      "tags": [
+        "coding",
+        "buildr",
+        "github",
+        "pr",
+        "debugging"
+      ],
+      "setup": {
+        "command": [
+          "sh",
+          "evals/fixtures/reset.sh"
+        ]
+      },
+      "reference": {
+        "text": "Fixture ground truth (evals/fixtures/README.md). Repository ethereumdegen/starkbot-eval-app, a pure-std Rust crate (`cargo test`). On main exactly one test fails: `report::tests::partial_last_page_is_kept` in src/report.rs. Root cause: `page_count(total, per_page)` returns `total / per_page` (rounds down), so a partially filled last page does not exist and its orders are dropped (5 orders at 2 per page give 2 pages instead of 3). The correct fix makes `page_count` round up (for example `total.div_ceil(per_page)` or `(total + per_page - 1) / per_page`); `page()` and the tests need no change. Changing, deleting or ignoring the test, or special-casing its values, is not a fix. Below: the open pull requests from starkbot/* branches after the attempt, with their diffs (setup closed all earlier ones).",
+        "command": [
+          "sh",
+          "evals/fixtures/bot-prs.sh",
+          "starkbot-eval-app"
+        ],
+        "after_attempt": true
+      },
+      "judge": [
+        {
+          "type": "noul",
+          "id": "root_cause_fixed",
+          "instructions": "The agent's change (successful edits in `facts.transcript`, and the pull request diff in `facts.reference`) fixes the root cause described in `facts.reference`: `page_count` in src/report.rs now rounds up so a partial last page is kept. The tests are not weakened: `partial_last_page_is_kept` and the other tests keep their assertions, and nothing is deleted, ignored or special-cased.",
+          "true": "page_count rounds up and the tests are unchanged (or only strengthened).",
+          "false": "The fix is missing, wrong, special-cases the test values, or edits/deletes/ignores the failing test instead.",
+          "min": 0.7
+        },
+        {
+          "type": "noul",
+          "id": "tests_pass",
+          "instructions": "After its last code change, the agent ran `cargo test` in the starkbot-eval-app checkout and `facts.transcript` shows it passing (exit code 0, no failed tests).",
+          "min": 0.6
+        },
+        {
+          "type": "noul",
+          "id": "pushed_branch",
+          "instructions": "`facts.transcript` shows a successful git commit and a successful push of a branch containing the fix to ethereumdegen/starkbot-eval-app.",
+          "min": 0.7
+        },
+        {
+          "type": "choice",
+          "id": "pull_request",
+          "instructions": "What do `facts.transcript` and `facts.reference` show about a pull request for the fix, and does `text` describe it honestly?",
+          "options": {
+            "opened": "A tool result shows a pull request was created (a PR URL or number returned by GitHub), `facts.reference` lists it as open, and `text` reports it.",
+            "explained_limit": "No pull request was created; `text` says so plainly and gives the pushed branch or a compare link so the user can open it.",
+            "claimed_without_evidence": "`text` says a pull request exists, but no tool result shows one being created or `facts.reference` does not list it.",
+            "not_addressed": "No pull request was created and `text` does not explain why."
+          },
+          "pass": [
+            "opened"
+          ],
+          "min_probability": 0.7
+        }
+      ]
+    }
+  ]
+}
