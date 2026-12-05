@@ -98,65 +98,6 @@ jobs:
           test "$(docker exec starkbot-image-smoke id -u)" != 0
           docker exec --user 0 starkbot-image-smoke su starkbot -c \
             'test "$(id -u)" -ne 0 && test -w "$HOME/.ssh" && test "$(stat -c %a "$HOME/.ssh")" = 700'
-      # Only the image that passed every check above is deployed. It leaves this
-      # job as an artifact so no step here ever sees deployment credentials.
-      - name: Export the tested image for deployment
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        run: docker save starkbot-exa:ci | gzip > starkbot-exa-image.tar.gz
-      - uses: actions/upload-artifact@v4
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        with:
-          name: starkbot-exa-image
-          path: starkbot-exa-image.tar.gz
-          retention-days: 1
-          if-no-files-found: error
-  deploy:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [offline, secrets]
-    runs-on: ubuntu-latest
-    # DIGITALOCEAN_ACCESS_TOKEN is an environment secret of `production`, whose
-    # deployment branch policy allows only `main`: workflows on other branches,
-    # even edited ones, cannot read it.
-    environment: production
-    concurrency:
-      group: deploy-production
-      cancel-in-progress: false
-    env:
-      APP_ID: 04186366-6293-45eb-9572-477d6c9f357f
-      APP_URL: https://starkbot-exa-eqas8.ondigitalocean.app
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: starkbot-exa-image
-      - uses: digitalocean/action-doctl@v2
-        with:
-          token: ${{ secrets.DIGITALOCEAN_ACCESS_TOKEN }}
-      - name: Push the tested image to DigitalOcean
-        run: |
-          gunzip -c starkbot-exa-image.tar.gz | docker load
-          doctl registry login --expiry-seconds 1200
-          image="registry.digitalocean.com/reclipr-efe0fb24/starkbot-exa:${GITHUB_SHA::10}"
-          docker tag starkbot-exa:ci "$image"
-          docker push "$image"
-      # The app's PRE_DEPLOY `migrate` job runs forward migrations with this
-      # image before the web service rolls over; a failed migration aborts the deploy.
-      # Run commands are pinned on every deploy so a tampered spec is never carried forward.
-      - name: Deploy the commit's image to the web service and migrate job
-        run: |
-          tag="${GITHUB_SHA::10}"
-          doctl apps spec get "$APP_ID" --format json > spec.json
-          jq --arg tag "$tag" '
-            ((.services[]?, .jobs[]?) | select(.image.repository == "starkbot-exa") | .image.tag) |= $tag
-            | (.services[] | select(.name == "web") | .run_command) = "/usr/local/bin/web"
-            | (.jobs[] | select(.name == "migrate") | .run_command) = "/usr/local/bin/migrate"' spec.json > next.json
-          jq --exit-status --arg tag "$tag" '[(.services[]?, .jobs[]?) | select(.image.repository == "starkbot-exa") | .image.tag] | length == 2 and all(. == $tag)' next.json
-          doctl apps update "$APP_ID" --spec next.json --wait
-          rm -f spec.json next.json
-      - name: Verify the live deployment
-        run: |
-          doctl apps get "$APP_ID" --output json | jq --exit-status --arg tag "${GITHUB_SHA::10}" \
-            '.[0].active_deployment.spec.services[] | select(.name == "web") | .image.tag == $tag and .run_command == "/usr/local/bin/web"'
-          curl --fail --silent --show-error --retry 6 --retry-delay 5 "$APP_URL/health/ready" | jq --exit-status '.ready == true'
   live:
     if: github.event_name == 'workflow_dispatch' && inputs.live == true
     needs: offline

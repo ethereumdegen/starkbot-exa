@@ -220,34 +220,23 @@ Connect to the exact server origin with a project key. Credentials stay in Rust,
 
 ## Hosting
 
-Production runs on DigitalOcean App Platform. **Every push to `main` deploys** once CI passes: the `offline` job builds and smoke-tests the image and hands it over as an artifact; the `deploy` job pushes that exact image, points the app at it with the run commands pinned (`/usr/local/bin/web`, `/usr/local/bin/migrate`), waits for the rollout and checks `/health/ready`. Deploys never overlap. Pushes to other branches and pull requests only test.
+Production runs on DigitalOcean App Platform. **Every push to `main` deploys**: App Platform pulls GitHub `ethereumdegen/starkbot-exa` `main`, builds `/Dockerfile`, runs the `migrate` pre-deploy job, then rolls the `web` service over. GitHub Actions CI tests the same commit in parallel but neither gates nor performs the deploy. Pushes to other branches and pull requests only test.
 
 | Resource | Value |
 | --- | --- |
 | App | `starkbot-exa` (`04186366-6293-45eb-9572-477d6c9f357f`), region `nyc`, <https://starkbot-exa-eqas8.ondigitalocean.app>, no custom domain |
 | Service | `web`: one `apps-s-1vcpu-1gb` instance, port 8080, runs `/usr/local/bin/web`, health check `/health/live` |
-| Image | `registry.digitalocean.com/reclipr-efe0fb24/starkbot-exa:<10-character commit SHA>`, pushed by CI |
+| Source | GitHub `ethereumdegen/starkbot-exa`, branch `main`, deploy on push; App Platform builds `/Dockerfile` for both components |
 | Migrations | `PRE_DEPLOY` job `migrate` runs `/usr/local/bin/migrate` from the same image with `MIGRATION_DATABASE_URL` (schema owner `doadmin`, scoped to the job) before the web service rolls over; a failed migration aborts the deploy |
 | Database | Managed Postgres 17 `starkbot-exa-db` (`66c4da3c-ea79-4d17-8f3d-3d5004c113de`, `db-s-1vcpu-1gb`, `nyc3`), database `starkbot_exa`. `DATABASE_URL` uses the restricted `starkbot_runtime` login; `doadmin` is the schema owner for migrations |
 | Redis | None. `REDIS_URL` is unset, so realtime uses Postgres catch-up only and presence/typing is unavailable |
 | Alerts | `DEPLOYMENT_FAILED`, `DOMAIN_FAILED` |
 
-DigitalOcean allows one container registry per account. Its name, `reclipr-efe0fb24`, comes from the first project that used it and cannot be renamed; only the `starkbot-exa` repository inside it belongs to this project. App environment variables (Google client, encryption keys, `DATABASE_URL`, provider/Buildr base URLs) live in the app spec; secrets are stored encrypted there. `PUBLIC_URL` is `${APP_URL}`, so the Google redirect URI is `https://starkbot-exa-eqas8.ondigitalocean.app/auth/google/callback`.
+App environment variables (Google client, encryption keys, `DATABASE_URL`, provider/Buildr base URLs) live in the app spec; secrets are stored encrypted there. `PUBLIC_URL` is `${APP_URL}`, so the Google redirect URI is `https://starkbot-exa-eqas8.ondigitalocean.app/auth/google/callback`.
 
-The `deploy` job runs in the GitHub environment `production`, whose deployment branch policy allows only `main`. `DIGITALOCEAN_ACCESS_TOKEN` (registry push plus app read/update) must be an **environment** secret there (`gh secret set DIGITALOCEAN_ACCESS_TOKEN --env production -R ethereumdegen/starkbot-exa`), never a repository secret: repository secrets are readable by any branch's workflow.
+Watch a rollout with `doctl apps list-deployments 04186366-6293-45eb-9572-477d6c9f357f`, then `curl -fsS https://starkbot-exa-eqas8.ondigitalocean.app/health/ready`. Roll back from the app's **Deployments** tab in the DigitalOcean console.
 
-Roll back or deploy a specific commit by hand with an image CI already pushed (`doctl registry repository list-tags starkbot-exa`):
-
-```sh
-APP=04186366-6293-45eb-9572-477d6c9f357f
-TAG=<10-character commit SHA>
-doctl apps spec get "$APP" --format json \
-  | jq --arg tag "$TAG" '((.services[]?, .jobs[]?) | select(.image.repository == "starkbot-exa") | .image.tag) |= $tag' > /tmp/starkbot-exa-spec.json
-doctl apps update "$APP" --spec /tmp/starkbot-exa-spec.json --wait
-curl -fsS https://starkbot-exa-eqas8.ondigitalocean.app/health/ready
-```
-
-Migrations are forward-only, so roll back only to an image whose schema expectations match the database.
+Migrations are forward-only, so roll back only to a deployment whose schema expectations match the database.
 
 The 1 vCPU / 1 GiB instance is not a demonstrated authenticated production-capacity guarantee. Image builds run off the live control plane. Representative authenticated builds, sustained multiplayer load and peak memory still need measurement.
 

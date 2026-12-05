@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### App Platform deploys from GitHub on push
+
+- The DigitalOcean app builds `/Dockerfile` from GitHub `main` and redeploys on every push (web service and `migrate` pre-deploy job), like buildr-space. The GitHub Actions `deploy` job, its image artifact and the `DIGITALOCEAN_ACCESS_TOKEN` environment secret are gone; CI only tests. The deploy job had failed on every push because that secret was missing.
+
 ### Auto mode: fewer approvals
 
 - Sessions get an **Auto** toggle in the header next to **Plan** (`PATCH …/sessions/{id} {auto_approve}`, `auto_approve` on `Session`). While on, the session's requested permissions run without exact-action approval, as a standing approval by the member who enabled it (recorded with their membership version and credential, re-checked at the tool gate and again before dispatch); turning it off, or that member losing control authority, brings approvals back. Unlike plan mode it can change during a run and applies from the next tool call; approval requests already pending are unaffected. `publish_repository`, plan review and checkout adoption always ask; unchecking a requested permission (e.g. publish for `git push`/`pull_request`/`pull_request_review`) keeps asking for it. Each auto-approved call emits `tool_auto_approved {tool_call_id, permission, approved_by}`.
