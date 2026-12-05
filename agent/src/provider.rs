@@ -89,7 +89,19 @@ fn index(value: &Value, field: &str) -> Result<u64> {
         .get(field)
         .and_then(Value::as_u64)
         .filter(|n| *n < MAX_ITEMS as u64)
-        .ok_or_else(|| anyhow!("Provider response contains an invalid content index"))
+        .ok_or_else(|| {
+            // Name the event and the offending value: provider stream drift is
+            // otherwise impossible to diagnose from a failed run.
+            let found = value.get(field).map_or("missing".to_owned(), |v| {
+                let text = v.to_string();
+                text.chars().take(40).collect()
+            });
+            anyhow!(
+                "Provider response contains an invalid content index ({} in {} event: {found})",
+                field,
+                value["type"].as_str().unwrap_or("unknown")
+            )
+        })
 }
 fn validate_identifier(id: &str, max: usize) -> Result<()> {
     if id.is_empty()
