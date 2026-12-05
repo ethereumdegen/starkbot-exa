@@ -1,13 +1,14 @@
 //! A write/edit whose outcome Buildr did not confirm is reconciled by reading the file
-//! back through the runtime's journal, and the run continues: real PostgreSQL and the
-//! loopback Buildr simulator with injected transient exec failures.
+//! back through the runtime's journal, and the run continues; one left unresolved by a
+//! run that ended is settled by the same read-back. Real PostgreSQL and the loopback
+//! Buildr simulator with injected transient exec failures.
 use super::test_support::Fixture;
 use crate::{runtime::RunRuntime, store::{self,Fence}};
 use serde_json::{Value,json};
 use sha2::{Digest,Sha256};
 use starkbot_agent::{Runtime,ToolAction};
 use starkbot_buildr::testing::{ExecFault,FakeBuildr};
-use starkbot_core::{Policy,ToolCall,ToolResult};
+use starkbot_core::{Message,Policy,ToolCall,ToolResult};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -130,5 +131,161 @@ async fn a_reconciliation_interrupted_by_a_restart_resumes_its_read_back() {
     assert_eq!(journal_state(&f,run,"interrupted").await,"completed");
     let saved:Value=sqlx::query_scalar("SELECT checkpoint FROM tool_invocations WHERE run_id=$1 AND call_id='interrupted'").bind(run).fetch_one(&f.pool).await.unwrap();
     assert_eq!(saved["phase"],"completed");
+    drop(fake);f.cleanup().await;
+}
+
+/// Another session attached to the workspace, holding `dir`'s lease, whose cancelled run
+/// left `call` unresolved with `checkpoint` (as a Buildr 502 left a write before writes
+/// were reconciled: `indeterminate`, a `dispatching` checkpoint naming no dir).
+async fn stale_holder(f:&Fixture,fake:&FakeBuildr,dir:&str,call:&ToolCall,permission:&str,checkpoint:Value)->(Uuid,Uuid) {
+    let holder=f.session().await;
+    f.bind_workspace(holder,fake.workspace).await;
+    let run=Uuid::new_v4();
+    f.running_run(holder,run,1).await;
+    sqlx::query("UPDATE runs SET status='cancelled' WHERE id=$1").bind(run).execute(&f.pool).await.unwrap();
+    let value=serde_json::to_value(call).unwrap();
+    sqlx::query("INSERT INTO tool_invocations(project_id,run_id,call_id,call,digest,permission,state,checkpoint,fence) VALUES($1,$2,$3,$4,$5,$6,'indeterminate',$7,1)")
+        .bind(f.project_id).bind(run).bind(&call.id).bind(&value).bind(store::digest(&value).unwrap()).bind(permission).bind(&checkpoint)
+        .execute(&f.pool).await.unwrap();
+    sqlx::query("UPDATE workspace_checkouts SET lease_session_id=$3 WHERE workspace_id=$1 AND dir=$2")
+        .bind(fake.workspace).bind(dir).bind(holder).execute(&f.pool).await.unwrap();
+    (holder,run)
+}
+fn dispatching(fake:&FakeBuildr,call:&str,kind:&str)->Value {
+    json!({"tool_call_id":call,"workspace_id":fake.workspace,"kind":kind,"phase":"dispatching"})
+}
+async fn invocation(f:&Fixture,run:Uuid,call:&str)->(String,Value) {
+    sqlx::query_as("SELECT state,COALESCE(result,'null'::jsonb) FROM tool_invocations WHERE run_id=$1 AND call_id=$2").bind(run).bind(call).fetch_one(&f.pool).await.unwrap()
+}
+async fn settled_events(f:&Fixture,run:Uuid)->Vec<Value> {
+    sqlx::query_scalar("SELECT data FROM events WHERE run_id=$1 AND kind='file_mutation_settled' ORDER BY id").bind(run).fetch_all(&f.pool).await.unwrap()
+}
+fn listed<'a>(checkouts:&'a Value,dir:&str)->&'a Value {
+    checkouts.as_array().unwrap().iter().find(|c| c["dir"]==dir).unwrap()
+}
+/// A session attached to the simulated workspace with `ethereumdegen/reclipr` cloned.
+async fn cloned(f:&mut Fixture,fake:&FakeBuildr)->(Uuid,RunRuntime) {
+    let session=bound_session(f,fake).await;
+    let(runtime,_)=runtime(f,session).await;
+    let clone=completed(&runtime,"clone","repo_clone",json!({"repo":"ethereumdegen/reclipr"})).await;
+    assert!(!clone.is_error,"{}",clone.content);
+    (session,runtime)
+}
+
+#[tokio::test]
+#[ignore="requires isolated PostgreSQL TEST_DATABASE_URL with CREATEDB/CREATEROLE"]
+async fn a_cancelled_runs_applied_write_is_settled_and_its_changes_are_adopted_as_usual() {
+    let mut f=Fixture::new().await;let fake=FakeBuildr::start().await;
+    let (session,runtime)=cloned(&mut f,&fake).await;
+    // The holder's write got Buildr's 502 but had applied; its run was then cancelled.
+    std::fs::write(fake.dir("reclipr").join("NOTES.md"),"holder notes\n").unwrap();
+    let stale=ToolCall{id:"stale-write".into(),name:"write".into(),arguments:json!({"repo":"reclipr","path":"NOTES.md","content":"holder notes\n"})};
+    let (holder,stale_run)=stale_holder(&f,&fake,"reclipr",&stale,"write",dispatching(&fake,"stale-write","write")).await;
+    // Listings name the run to reconcile instead of calling the holder active.
+    let (status,checkouts)=f.request("GET",&format!("/sessions/{session}/checkouts"),Some(&f.key),None).await;
+    assert_eq!(status,axum::http::StatusCode::OK,"{checkouts}");
+    assert_eq!(listed(&checkouts,"reclipr")["lease"],json!({"session_id":holder,"holder":"unreconciled","run_id":stale_run}));
+    // A write there reads the holder's file back first: applied, so the holder is idle
+    // and its uncommitted change is offered for takeover as usual.
+    let action=tool(&runtime,"mine","write",json!({"repo":"reclipr","path":"MINE.md","content":"mine\n"})).await;
+    match action {
+        ToolAction::AwaitingInput(_) => {}
+        ToolAction::Completed(result) => panic!("the takeover should await approval: {}", result.content),
+    }
+    let adoption:Value=sqlx::query_scalar("SELECT tool_call FROM approvals WHERE call_id='mine:adopt' AND status='pending'").fetch_one(&f.pool).await.unwrap();
+    assert_eq!(adoption["arguments"]["previous"],json!(holder));
+    let (state,result)=invocation(&f,stale_run,"stale-write").await;
+    assert_eq!((state.as_str(),&result["disposition"],&result["content"]["state"],&result["is_error"]),("completed",&json!("remote_finished"),&json!("applied"),&json!(false)));
+    let events=settled_events(&f,stale_run).await;
+    assert_eq!(events.len(),1);
+    assert_eq!((&events[0]["by"]["by"],&events[0]["dir"],&events[0]["sha256"]),(&json!("lease_check"),&json!("reclipr"),&json!(sha("holder notes\n"))));
+    assert_eq!((execs(&fake,"write"),execs(&fake,"mutation_state")),(0,1),"read back once, never re-dispatched");
+    let mut tx=f.pool.begin().await.unwrap();
+    assert!(!store::has_unresolved(&mut tx,holder,None,None).await.unwrap());
+    drop(tx);
+    drop(fake);f.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore="requires isolated PostgreSQL TEST_DATABASE_URL with CREATEDB/CREATEROLE"]
+async fn a_cancelled_runs_unapplied_write_is_settled_and_the_clean_lease_is_taken() {
+    let mut f=Fixture::new().await;let fake=FakeBuildr::start().await;
+    let (session,runtime)=cloned(&mut f,&fake).await;
+    // The holder's write got Buildr's 502 and never ran; its tree stayed clean. Its
+    // checkpoint names the checkout (as dispatches do now), so no resolution is needed.
+    let stale=ToolCall{id:"stale-write".into(),name:"write".into(),arguments:json!({"path":"NOTES.md","content":"holder notes\n"})};
+    let mut checkpoint=dispatching(&fake,"stale-write","write");
+    checkpoint["dir"]=json!("reclipr");
+    let (holder,stale_run)=stale_holder(&f,&fake,"reclipr",&stale,"write",checkpoint).await;
+    let mine=completed(&runtime,"mine","write",json!({"repo":"reclipr","path":"MINE.md","content":"mine\n"})).await;
+    assert!(!mine.is_error,"{}",mine.content);
+    let lease:Option<Uuid>=sqlx::query_scalar("SELECT lease_session_id FROM workspace_checkouts WHERE workspace_id=$1 AND dir='reclipr'").bind(fake.workspace).fetch_one(&f.pool).await.unwrap();
+    assert_eq!(lease,Some(session),"the idle holder's clean lease moved to the writer");
+    let (state,result)=invocation(&f,stale_run,"stale-write").await;
+    assert_eq!((state.as_str(),&result["disposition"],&result["content"]["state"]),("completed",&json!("remote_not_started"),&json!("unapplied")));
+    assert!(!fake.dir("reclipr").join("NOTES.md").exists(),"the stale write is never re-dispatched");
+    assert_eq!(execs(&fake,"write"),1);
+    assert_eq!(settled_events(&f,stale_run).await.len(),1);
+    let mut tx=f.pool.begin().await.unwrap();
+    assert!(!store::has_unresolved(&mut tx,holder,None,None).await.unwrap());
+    drop(tx);
+    drop(fake);f.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore="requires isolated PostgreSQL TEST_DATABASE_URL with CREATEDB/CREATEROLE"]
+async fn reconcile_settles_a_cancelled_runs_unresolved_edit_and_its_context() {
+    let mut f=Fixture::new().await;let fake=FakeBuildr::start().await;
+    let (_,_runtime)=cloned(&mut f,&fake).await;
+    // The file holds neither the edit's result nor the original it expected.
+    let stale=ToolCall{id:"stale-edit".into(),name:"edit".into(),arguments:json!({"repo":"reclipr","path":"README.md","expected_sha256":sha("original\n"),"old":"original","new":"edited"})};
+    let (holder,stale_run)=stale_holder(&f,&fake,"reclipr",&stale,"write",dispatching(&fake,"stale-edit","edit")).await;
+    // The holder's context carries the unknown result recorded when its run ended.
+    let mut assistant=Message::text("assistant","");
+    assistant.tool_calls=vec![stale.clone()];
+    let unknown=ToolResult{content:json!({"error":"The originating run ended (cancelled) before this tool result was recorded."}),is_error:true,remote_job_id:None,disposition:Some("interrupted_remote_unknown".into())};
+    let mut tool_message=Message::text("tool",serde_json::to_string(&unknown).unwrap());
+    tool_message.tool_call_id=Some(stale.id.clone());tool_message.is_error=true;
+    sqlx::query("UPDATE sessions SET context=$2 WHERE id=$1").bind(holder).bind(serde_json::to_value(vec![assistant,tool_message]).unwrap()).execute(&f.pool).await.unwrap();
+
+    let (status,run)=f.request("POST",&format!("/runs/{stale_run}/reconcile"),Some(&f.key),None).await;
+    assert_eq!(status,axum::http::StatusCode::OK,"{run}");
+    assert_eq!(run["status"],"cancelled","reconciliation never restarts the run");
+    let (state,result)=invocation(&f,stale_run,"stale-edit").await;
+    assert_eq!((state.as_str(),&result["disposition"],&result["content"]["state"]),("completed",&json!("remote_unknown_settled"),&json!("unknown")));
+    assert_eq!(result["content"]["sha256"],json!(sha("# ethereumdegen/reclipr\n")));
+    assert!(result["content"]["error"].as_str().unwrap().contains("read the file before relying on it"),"{result}");
+    let context:Value=sqlx::query_scalar("SELECT context FROM sessions WHERE id=$1").bind(holder).fetch_one(&f.pool).await.unwrap();
+    let replaced:ToolResult=serde_json::from_str(context[1]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(replaced.disposition.as_deref(),Some("remote_unknown_settled"),"the holder's next run is not parked on it");
+    let events=settled_events(&f,stale_run).await;
+    assert_eq!((events.len(),&events[0]["by"]["by"]),(1,&json!("reconcile")));
+    let audit:Value=sqlx::query_scalar("SELECT data FROM audit_log WHERE action='remote_jobs_reconciled' AND resource_id=$1").bind(stale_run).fetch_one(&f.pool).await.unwrap();
+    assert_eq!((&audit["settled_call_ids"],&audit["remaining_uncertainty"]),(&json!(["stale-edit"]),&json!(false)));
+    assert_eq!(execs(&fake,"edit"),0);
+    let (_,checkouts)=f.request("GET",&format!("/sessions/{holder}/checkouts"),Some(&f.key),None).await;
+    assert_eq!(listed(&checkouts,"reclipr")["lease_session_id"],json!(holder));
+    drop(fake);f.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore="requires isolated PostgreSQL TEST_DATABASE_URL with CREATEDB/CREATEROLE"]
+async fn an_unresolved_remote_build_job_stays_unreconciled_and_blocking() {
+    let mut f=Fixture::new().await;let fake=FakeBuildr::start().await;
+    let (_,runtime)=cloned(&mut f,&fake).await;
+    let build=ToolCall{id:"stale-build".into(),name:"build".into(),arguments:json!({"repo":"reclipr","cmd":"cargo build"})};
+    let checkpoint=json!({"tool_call_id":"stale-build","workspace_id":fake.workspace,"job_id":Uuid::new_v4(),"kind":"build","phase":"polling"});
+    let (holder,stale_run)=stale_holder(&f,&fake,"reclipr",&build,"shell",checkpoint).await;
+    let listing=completed(&runtime,"list","repo_list",json!({})).await;
+    assert_eq!(listed(&listing.content["checkouts"],"reclipr")["lease"],json!({"session_id":holder,"holder":"unreconciled","run_id":stale_run}));
+    let message=listing.content["message"].as_str().unwrap();
+    assert!(message.contains(&format!("ethereumdegen/reclipr (run {stale_run})"))&&message.contains("reconcile the named run"),"{message}");
+    let shell=completed(&runtime,"shell","bash",json!({"repo":"app","cmd":"true"})).await;
+    let refusal=shell.content["error"].as_str().unwrap();
+    assert!(shell.is_error&&refusal.contains(&format!("unreconciled remote effects in run {stale_run}"))&&refusal.contains("reconcile that run"),"{refusal}");
+    let (state,_)=invocation(&f,stale_run,"stale-build").await;
+    assert_eq!(state,"indeterminate","a remote job is never settled by a file read-back");
+    assert!(settled_events(&f,stale_run).await.is_empty());
+    assert_eq!(execs(&fake,"mutation_state"),0);
     drop(fake);f.cleanup().await;
 }

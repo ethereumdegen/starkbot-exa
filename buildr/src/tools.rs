@@ -491,8 +491,8 @@ pub fn targeted_checkout<'a>(call: &ToolCall, context: &'a ToolContext) -> Optio
 /// One line about other sessions' leases in a checkout listing, only when relevant:
 /// idle holders of git checkouts never block (clean trees are reclaimed on use,
 /// uncommitted changes can be taken over with the user's approval, and they never
-/// block shell elsewhere); an idle holder of the unpublished `app` checkout and active
-/// holders block.
+/// block shell elsewhere); an idle holder of the unpublished `app` checkout, active
+/// holders and unreconciled holders (until the user reconciles the named run) block.
 fn lease_guidance(checkouts: &[Checkout]) -> Option<String> {
     let held = |state: &str, git: Option<bool>| {
         checkouts
@@ -506,6 +506,17 @@ fn lease_guidance(checkouts: &[Checkout]) -> Option<String> {
             .join(", ")
     };
     let (idle, idle_app, active) = (held("idle", Some(true)), held("idle", Some(false)), held("active", None));
+    let unreconciled = checkouts
+        .iter()
+        .filter_map(|c| {
+            let lease = c.lease.as_ref().filter(|lease| lease.holder == "unreconciled")?;
+            Some(match lease.run_id {
+                Some(run) => format!("{} (run {run})", c.label()),
+                None => c.label().to_owned(),
+            })
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
     let mut lines = Vec::new();
     if !idle.is_empty() {
         lines.push(format!("Checkouts held by idle sessions ({idle}) do not block you: a clean tree's lease is reclaimed automatically on use; for uncommitted changes there, make the mutating call (write, edit or git commit), which asks the user's approval to take them over, then review them and commit them, or discard them if they are unrelated to your task. Their uncommitted changes do not block shell (bash, build, test, serve) in your own checkout either, so never take them over just to run commands elsewhere; but never modify those checkouts from shell: shell reaches every directory, so such a change is not prevented, only detected and flagged to the user."));
@@ -514,9 +525,23 @@ fn lease_guidance(checkouts: &[Checkout]) -> Option<String> {
         lines.push(format!("The unpublished app checkout is held by an idle session ({idle_app}): it has no git history, so its changes can neither be taken over nor detected, and mutation there and shell anywhere stay refused until that session releases the workspace (release-workspace)."));
     }
     if !active.is_empty() {
-        lines.push(format!("Only active holders block: checkouts held by active sessions ({active}) refuse mutation there, and shell anywhere, until those sessions finish."));
+        lines.push(format!("Active holders block: checkouts held by active sessions ({active}) refuse mutation there, and shell anywhere, until those sessions finish."));
+    }
+    if !unreconciled.is_empty() {
+        lines.push(format!("Checkouts held by sessions with unreconciled remote effects ({unreconciled}) refuse mutation there, and shell anywhere: those sessions are not working and will not finish on their own, so do not wait; tell the user to reconcile the named run (Reconcile on the run, or `starkbot reconcile <run>`), then retry."));
     }
     (!lines.is_empty()).then(|| lines.join(" "))
+}
+/// How a refusal names the non-idle session holding `leased`: an active session, or
+/// one whose unreconciled run the user must reconcile (as the listing reports it).
+fn busy_holder(leased: &Checkout, holder: Uuid) -> String {
+    match leased.lease.as_ref().filter(|lease| lease.holder == "unreconciled") {
+        Some(lease) => format!(
+            "session {holder}, which is not working but has unreconciled remote effects{}; ask the user to reconcile that run, then retry (waiting will not help)",
+            lease.run_id.map(|run| format!(" in run {run}")).unwrap_or_default()
+        ),
+        None => format!("active session {holder}; it is refused until that session finishes or releases the workspace (release-workspace)"),
+    }
 }
 /// The workspace this run uses. When none is bound the error says what to do: attaching
 /// to the bot's existing workspace needs no approval; provisioning a new one does.
@@ -778,10 +803,11 @@ impl ToolExecutor {
             let holder = leased.lease_session_id.unwrap_or_default();
             if !sink.lease_holder_idle(holder).await? {
                 bail!(
-                    "{} can reach every checkout of this shared workspace, and checkout {} (dir {}) is leased by active session {holder}; it is refused until that session finishes or releases the workspace (release-workspace)",
+                    "{} can reach every checkout of this shared workspace, and checkout {} (dir {}) is leased by {}",
                     call.name,
                     leased.label(),
-                    leased.dir
+                    leased.dir,
+                    busy_holder(leased, holder)
                 );
             }
             let Some(repo) = leased.repo.clone() else {
@@ -901,6 +927,11 @@ impl ToolExecutor {
         let current = tree["branch"].as_str();
         if !holding && !clean {
             match checkout.lease_session_id {
+                Some(holder) if checkout.lease.as_ref().is_some_and(|lease| lease.holder == "unreconciled") => bail!(
+                    "checkout {label} (dir {}) has uncommitted changes and is leased by {}",
+                    checkout.dir,
+                    busy_holder(checkout, holder)
+                ),
                 Some(holder) => bail!(
                     "checkout {label} (dir {}) has uncommitted changes from session {holder}, which holds its working-tree lease; mutating tools are refused while that session is active (once it is idle, repeating the call asks the user to take the changes over) or until it commits or discards them (read tools still see the current tree)",
                     checkout.dir
@@ -1609,14 +1640,14 @@ impl ToolExecutor {
                 }
                 let cmd = helper_command(&dir, &call.name, &Self::file_arguments(call))?;
                 if mutating {
-                    self.dispatching(call, Some(id), cancel, sink).await?;
+                    self.dispatching_in(call, Some(id), Some(&dir), cancel, sink).await?;
                 }
                 let result = match self.file_helper(id, &dir, &cmd, mutating).await {
                     // A write/edit whose outcome Buildr did not confirm is verified by
                     // reading the file back instead of staying indeterminate.
                     Err(error) if matches!(call.name.as_str(), "write" | "edit") => {
                         let unknown = error.downcast::<IndeterminateError>()?;
-                        let state = json!({"tool_call_id":call.id,"workspace_id":id,"kind":call.name,"phase":"reconciling","may_retry":true,"cause":unknown.0});
+                        let state = json!({"tool_call_id":call.id,"workspace_id":id,"dir":dir,"kind":call.name,"phase":"reconciling","may_retry":true,"cause":unknown.0});
                         return self.reconcile_file(call, id, &dir, state, cancel, sink).await;
                     }
                     result => result?,
@@ -1963,14 +1994,42 @@ impl ToolExecutor {
         cancel: &CancellationToken,
         sink: &dyn RemoteEvents,
     ) -> Result<()> {
+        self.dispatching_in(call, id, None, cancel, sink).await
+    }
+    /// The `dispatching` checkpoint, naming the checkout `dir` a file tool acts in so an
+    /// unresolved `write`/`edit` can later be read back in exactly that checkout.
+    async fn dispatching_in(
+        &self,
+        call: &ToolCall,
+        id: Option<Uuid>,
+        dir: Option<&str>,
+        cancel: &CancellationToken,
+        sink: &dyn RemoteEvents,
+    ) -> Result<()> {
         if cancel.is_cancelled() {
             bail!("cancelled before remote dispatch; no remote operation started");
         }
-        sink.checkpoint(json!({"tool_call_id":call.id,"workspace_id":id,"kind":call.name,"phase":"dispatching"})).await?;
+        let mut state = json!({"tool_call_id":call.id,"workspace_id":id,"kind":call.name,"phase":"dispatching"});
+        if let Some(dir) = dir {
+            state["dir"] = json!(dir);
+        }
+        sink.checkpoint(state).await?;
         if cancel.is_cancelled() {
             bail!("cancelled before remote dispatch; no remote operation started");
         }
         Ok(())
+    }
+    /// Read-only state of the file a `write`/`edit` `call` targets in `checkout` of
+    /// workspace `id` (origin verified first): `state` is `applied`, `unapplied` (the
+    /// original it expected) or `unknown`, with the file's `sha256`. Settles a mutation
+    /// left unresolved by a run that has ended; nothing is dispatched.
+    pub async fn file_state(&self, id: Uuid, checkout: &Checkout, call: &ToolCall) -> Result<Value> {
+        if !matches!(call.name.as_str(), "write" | "edit") {
+            bail!("only write and edit can be settled by reading the file back");
+        }
+        Self::permission(call)?;
+        self.client.checkout_binding(id, checkout, None).await?;
+        self.mutation_state(id, &checkout.dir, call).await
     }
     async fn finish(
         &self,

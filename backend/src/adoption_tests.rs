@@ -363,7 +363,7 @@ async fn checkout_listings_show_whether_another_sessions_lease_holder_is_idle_or
     sqlx::query("UPDATE runs SET status='running' WHERE id=$1").bind(holder_run).execute(&f.pool).await.unwrap();
     let listed=result(act(&own,&call("list2","repo_list",json!({}))).await);
     assert_eq!(reclipr(&listed.content)["lease"],json!({"session_id":holder,"holder":"active"}));
-    assert!(listed.content["message"].as_str().unwrap().contains("Only active holders block"));
+    assert!(listed.content["message"].as_str().unwrap().contains("Active holders block"));
     // The current session's own lease, and free leases, carry no holder state or message.
     sqlx::query("UPDATE workspace_checkouts SET lease_session_id=$2 WHERE workspace_id=$1 AND dir='reclipr'")
         .bind(fake.workspace).bind(session).execute(&f.pool).await.unwrap();

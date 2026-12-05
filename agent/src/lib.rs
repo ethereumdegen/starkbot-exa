@@ -694,6 +694,7 @@ fn tool_requires_input(result: &ToolResult) -> bool {
         | Some(
             "remote_finished"
             | "remote_not_started"
+            | "remote_unknown_settled"
             | "cancelled_before_dispatch"
             | "cancelled_not_dispatched",
         ) => false,

@@ -100,6 +100,9 @@ async fn a_write_applied_before_a_502_is_read_back_as_success_and_not_repeated()
     let reconciling = journal.reconciling();
     assert_eq!(reconciling.len(), 1);
     assert_eq!((&reconciling[0]["may_retry"], &reconciling[0]["kind"]), (&json!(true), &json!("write")));
+    // Both name the checkout, so a run that ends unresolved can be read back exactly there.
+    assert_eq!(reconciling[0]["dir"], "app");
+    assert!(journal.checkpoints.lock().unwrap().iter().any(|c| c["phase"] == "dispatching" && c["dir"] == "app"));
     assert_eq!(journal.last_phase(), "completed");
 }
 

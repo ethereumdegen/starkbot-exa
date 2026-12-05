@@ -1141,8 +1141,29 @@ pub async fn reconcile(
     let session = owned_session(&state, &principal, run.session_id).await?;
     let state = crate::integrations::state_for_remote_run(&state, &session, id).await?;
     let mut read_tx = principal.transaction(&state).await?;
-    let rows=sqlx::query("SELECT call_id,checkpoint,result FROM tool_invocations WHERE run_id=$1 AND (state IN ('started','indeterminate') OR COALESCE(result->>'disposition','') NOT IN ('','remote_finished','remote_not_started','cancelled_before_dispatch','blocked_dependency')) AND (checkpoint->>'job_id' IS NOT NULL OR checkpoint#>>'{result,remote_job_id}' IS NOT NULL OR result->>'remote_job_id' IS NOT NULL) ORDER BY call_id LIMIT 1024").bind(id).fetch_all(&mut *read_tx).await?;
+    let rows=sqlx::query("SELECT call_id,checkpoint,result FROM tool_invocations WHERE run_id=$1 AND (state IN ('started','indeterminate') OR COALESCE(result->>'disposition','') NOT IN ('','remote_finished','remote_not_started','cancelled_before_dispatch','blocked_dependency','remote_unknown_settled')) AND (checkpoint->>'job_id' IS NOT NULL OR checkpoint#>>'{result,remote_job_id}' IS NOT NULL OR result->>'remote_job_id' IS NOT NULL) ORDER BY call_id LIMIT 1024").bind(id).fetch_all(&mut *read_tx).await?;
+    // Unresolved write/edit calls of an ended run have no job; they settle by reading
+    // their files back (never re-dispatched), in the session's bound workspace only.
+    let stale = crate::settle::stale(&mut read_tx, &crate::settle::Scope::Run(id))
+        .await
+        .map_err(|_| ApiError::unavailable("could not inspect unresolved file mutations"))?;
     read_tx.commit().await?;
+    let mut observed = Vec::with_capacity(stale.len());
+    for item in stale.into_iter().filter(|item| Some(item.workspace_id) == session.workspace_id && item.checkout.is_some()) {
+        let client = state.buildr.as_ref().ok_or_else(|| {
+            ApiError::unavailable("Buildr is required to read unresolved file mutations back")
+        })?;
+        let file = crate::settle::observe(&starkbot_buildr::ToolExecutor::new(client.clone()), &item)
+            .await
+            .map_err(|e| {
+                ApiError::new(
+                    StatusCode::BAD_GATEWAY,
+                    "file_reconciliation_failed",
+                    store::redact_text(&format!("could not read back {} of call {}: {e}", item.call.name, item.call.id), &state.config),
+                )
+            })?;
+        observed.push((item, file));
+    }
     let mut evidence = Vec::with_capacity(rows.len());
     // All remote checks happen before a transaction is opened. The final commit rechecks binding/state.
     if !rows.is_empty() {
@@ -1336,10 +1357,22 @@ pub async fn reconcile(
             .execute(&mut *tx)
             .await?;
     }
+    // After the context write above: each settlement re-reads and updates the context.
+    let mut settled = Vec::with_capacity(observed.len());
+    for (item, file) in &observed {
+        let by = json!({"by":"reconcile","user_id":principal.user_id});
+        if crate::settle::record(&mut tx, item, file, by)
+            .await
+            .map_err(|_| ApiError::unavailable("could not persist settled file mutations"))?
+            .is_some()
+        {
+            settled.push(item.call.id.clone());
+        }
+    }
     let remaining = store::has_unresolved(&mut *tx, session.id, None, None)
         .await
         .map_err(|_| ApiError::unavailable("could not inspect remaining process uncertainty"))?;
-    let audit = json!({"resolved_call_ids":resolved,"remaining_uncertainty":remaining,"automatically_resumed":false});
+    let audit = json!({"resolved_call_ids":resolved,"settled_call_ids":settled,"remaining_uncertainty":remaining,"automatically_resumed":false});
     sqlx::query("INSERT INTO audit_log(project_id,user_id,action,resource_id,data) VALUES($1,$2,'remote_jobs_reconciled',$3,$4)").bind(principal.project_id).bind(principal.user_id).bind(id).bind(&audit).execute(&mut *tx).await?;
     store::append_event(&mut tx, id, "reconciliation", audit)
         .await

@@ -13,6 +13,7 @@ pub mod projects;
 mod realtime;
 mod runtime;
 mod scheduler;
+mod settle;
 mod skills;
 mod store;
 use axum::{

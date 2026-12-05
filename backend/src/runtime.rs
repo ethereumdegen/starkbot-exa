@@ -135,6 +135,43 @@ impl RunRuntime {
         let mut tx = self.fence.transaction().await?;
         store::tool_context(&mut tx, self.session.id, self.fence.run_id).await
     }
+    /// Settle `write`/`edit` calls left unresolved by ended runs of other sessions holding
+    /// checkout leases in this workspace, by reading their files back (never
+    /// re-dispatching), so such a holder becomes idle instead of blocking forever. Runs
+    /// before a call that meets leases (shell, lease-taking calls, listings, attach) when
+    /// a holder is unreconciled; remote reads hold no transaction. Whatever cannot be
+    /// settled stays unreconciled. Returns whether anything was settled.
+    async fn settle_lease_holders(&self, call: &ToolCall, context: &ToolContext) -> Result<bool> {
+        let Some(executor) = self.state.executor.as_ref() else { return Ok(false) };
+        let unreconciled = context.checkouts.iter().any(|c| c.lease.as_ref().is_some_and(|lease| lease.holder == "unreconciled"));
+        let attach = call.name == "workspace_create" && context.workspace_id.is_none();
+        let meets_leases = matches!(call.name.as_str(), "bash" | "build" | "test" | "serve" | "repo_list")
+            || ToolExecutor::lease_target(call, context).is_some();
+        let Some(workspace) = context.workspace_id.or(context.bot_workspace).filter(|_| attach || (unreconciled && meets_leases)) else {
+            return Ok(false);
+        };
+        let stale = {
+            let mut tx = self.fence.transaction().await?;
+            let stale = crate::settle::stale(&mut tx, &crate::settle::Scope::Holders { workspace, except: self.session.id }).await?;
+            tx.commit().await?;
+            stale
+        };
+        let mut settled = false;
+        for item in &stale {
+            let observed = match crate::settle::observe(executor, item).await {
+                Ok(observed) => observed,
+                Err(error) => {
+                    tracing::warn!(run_id = %item.run_id, call_id = %item.call.id, "could not settle an unresolved file mutation: {error}");
+                    continue;
+                }
+            };
+            let mut tx = self.fence.transaction().await?;
+            let by = json!({"by":"lease_check","session_id":self.session.id,"run_id":self.fence.run_id,"tool_call_id":call.id});
+            settled |= crate::settle::record(&mut tx, item, &observed, by).await?.is_some();
+            tx.commit().await?;
+        }
+        Ok(settled)
+    }
     /// Orphaned-checkout adoption: a lease-taking call whose target checkout has a dirty
     /// tree whose lease is free (changes nobody owns, e.g. restored by a stale workspace
     /// checkpoint) or held by an idle session (no active run, no unresolved effects)
@@ -595,6 +632,14 @@ impl Runtime for RunRuntime {
         }
         let backend_tool = matches!(call.name.as_str(), "skill" | "propose_plan");
         let mut context = self.binding().await?;
+        if !backend_tool {
+            // Best effort: what is not settled stays unreconciled and the call proceeds.
+            match self.settle_lease_holders(call, &context).await {
+                Ok(true) => context = self.binding().await?,
+                Ok(false) => {}
+                Err(error) => tracing::warn!(run_id = %self.fence.run_id, "settling lease holders' unresolved writes failed: {error}"),
+            }
+        }
         let permission = match call.name.as_str() {
             "skill" => Permission::Read,
             "propose_plan" if call.id.contains(":child:") => {
@@ -1245,7 +1290,10 @@ impl RemoteEvents for ToolSink<'_> {
             // A clean tree alone is not enough while the holder is active: its run may
             // still write, or its remote job may.
             if !store::session_idle(&mut tx, holder).await? {
-                bail!("session {holder}, which holds the lease of checkout {}, is active (a run queued, running or awaiting input, or unresolved remote effects); retry after it finishes", checkout.dir);
+                match store::unreconciled_run(&mut tx, holder).await? {
+                    Some(run) => bail!("session {holder}, which holds the lease of checkout {}, is not working but has unreconciled remote effects in run {run}; ask the user to reconcile that run, then retry (waiting will not help)", checkout.dir),
+                    None => bail!("session {holder}, which holds the lease of checkout {}, is active (a run queued, running or awaiting input); retry after it finishes", checkout.dir),
+                }
             }
             // A checkout without git history (the unpublished app, including during its
             // publication) cannot be proven clean: its lease never transfers.
