@@ -27,6 +27,8 @@ mod adoption_tests;
 mod auto_mode_tests;
 #[path = "pr_review_tests.rs"]
 mod pr_review_tests;
+#[path = "bot_settings_tests.rs"]
+mod bot_settings_tests;
 #[path = "bot_workspace_tests.rs"]
 mod bot_workspace_tests;
 #[path = "eval_run_tests.rs"]

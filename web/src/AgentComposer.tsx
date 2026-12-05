@@ -21,12 +21,14 @@ export interface AgentComposerProps {
  /** Name of the selected provider when it lacks an API key and a new turn is selected. */
  unconfiguredProvider?: string;
  settingsPath: string;
+ /** Selected model ID, shown under the input. */
+ model: string;
  modelSaveHint: boolean;
  /** `GET …/sessions/{id}/skills`, fetched once the user starts typing `/skill:`. */
  skillsPath: string;
 }
 
-export function AgentComposer({message, change, mode, setMode, runActive, planMode, sending, busy, sendDisabled, submit, textarea, compositionActive, mobile, error, unconfiguredProvider, settingsPath, modelSaveHint, skillsPath}: AgentComposerProps) {
+export function AgentComposer({message, change, mode, setMode, runActive, planMode, sending, busy, sendDisabled, submit, textarea, compositionActive, mobile, error, unconfiguredProvider, settingsPath, model, modelSaveHint, skillsPath}: AgentComposerProps) {
  const [caret, setCaret] = useState<number | null>(null);
  const [focused, setFocused] = useState(false), [composing, setComposing] = useState(false);
  const [dismissed, setDismissed] = useState<string | null>(null), [activeIndex, setActiveIndex] = useState(0);
@@ -96,7 +98,7 @@ export function AgentComposer({message, change, mode, setMode, runActive, planMo
    </div>
    <div className="agent-composer-controls"><label className="agent-mode-control"><span className="sr-only">Input mode</span><select aria-label="Input mode" value={mode} disabled={busy || sending} onChange={event => setMode(event.target.value)}>{!runActive && <option value="turn">New turn</option>}<option value="queue">Queue for next turn</option>{runActive && <option value="steer">Steer current run</option>}</select></label><button className="primary agent-send" type="submit" disabled={sendDisabled}>{sending ? 'Sending…' : mode === 'steer' ? 'Send steering' : mode === 'queue' ? 'Queue message' : 'Send message'}<span aria-hidden="true">↑</span></button></div>
   </div>
-  <div className="agent-composer-footer"><p id="agent-composer-hint"><span className="agent-desktop-input-hint">Enter to send · Shift+Enter for a new line</span><span className="agent-touch-input-hint">Enter for a new line · Use the send button to send</span><span> · /skill: to invoke a skill</span></p><Link className="agent-composer-link" to={settingsPath}>Costs &amp; remote execution</Link></div>
+  <div className="agent-composer-footer"><p id="agent-composer-hint"><span className="agent-desktop-input-hint">Enter to send · Shift+Enter for a new line</span><span className="agent-touch-input-hint">Enter for a new line · Use the send button to send</span><span> · /skill: to invoke a skill</span></p><span className="agent-composer-links"><Link className="agent-composer-link agent-composer-model" to={settingsPath} title="Model · change it in session settings">{model||'Loading model…'}</Link><Link className="agent-composer-link" to={settingsPath}>Costs &amp; remote execution</Link></span></div>
   {modelSaveHint && <p className="agent-model-save-hint">Your selected model will be saved when you send.</p>}
  </form>;
 }

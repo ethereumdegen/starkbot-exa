@@ -9,7 +9,7 @@ import { AgentPage } from './Agent';
 import { BoardsPage } from './Boards';
 import { AdminDashboard, BotApiKeys, SettingsPage } from './Settings';
 import { ProjectWorkspace } from './Projects';
-import { BotOverview, BotPicker, BotUnavailable } from './Bots';
+import { BotOverview, BotPicker, BotSettings, BotUnavailable } from './Bots';
 import { SecretsPage } from './Secrets';
 import { SkillsPage } from './Skills';
 import { BotSkillsPage } from './BotSkills';
@@ -92,6 +92,7 @@ function BotRoute({me,logout,refresh}:{me:Me;logout:()=>Promise<void>;refresh:()
     <Route path="skills" element={<BotSkillsPage bot={valid} me={me}/>}/>
     <Route path="evals" element={<EvalsPage/>}/>
     <Route path="evals/:evalId" element={<EvalsPage/>}/>
+    <Route path="settings" element={<BotSettings key={valid.id} bot={valid} refresh={async()=>{await Promise.all([refresh(),bot.refresh()]);}}/>}/>
     <Route path="*" element={<main className="workspace project-picker"><h1>Page not found</h1><Link to={`${root}/agent`}>Open Agent Chat</Link></main>}/>
   </Routes></Shell></ProjectWorkspace></ProjectProvider>;
 }
@@ -104,7 +105,7 @@ function Shell({me,project,bot,rootPath,logout,children}:{me:Me;project?:z.infer
   useEffect(()=>{try{localStorage.setItem('starkbot-sidebar-collapsed',String(collapsed));}catch{}},[collapsed]);
   useEffect(()=>{document.documentElement.dataset.theme=theme;try{localStorage.setItem('starkbot-theme',theme);}catch{}},[theme]);
   const root=project?(rootPath||`/projects/${project.id}`):null;const home=bot?`/bots/${bot.id}`:'/bots';const title=bot?.name||project?.name||'Your bots';
-  const areas=bot?([['','Overview','project'],['agent','Agent Chat','agent'],['skills','Skills','skills'],['evals','Evals','evals'],['connections','Connections','settings'],['keys','API keys','settings']] as const):([['agent','Agent Chat','agent'],['tasks','Tasks','tasks'],['chat','Chat','chat']] as const);
+  const areas=bot?([['','Overview','project'],['agent','Agent Chat','agent'],['skills','Skills','skills'],['evals','Evals','evals'],['connections','Connections','settings'],['keys','API keys','settings'],['settings','Settings','settings']] as const):([['agent','Agent Chat','agent'],['tasks','Tasks','tasks'],['chat','Chat','chat']] as const);
   return <div className={`app-shell${collapsed?' primary-collapsed':''}${navigationOpen?' mobile-navigation-open':''}`}>
     <header className="mobile-shell-header" inert={mobile&&navigationOpen}>
       <button id="mobile-navigation-toggle" aria-label="Open navigation" aria-controls="primary-navigation" aria-expanded={navigationOpen} aria-haspopup="dialog" onClick={()=>setNavigationOpen(true)}><NavIcon name="menu"/><span>Menu</span></button>

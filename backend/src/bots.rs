@@ -15,7 +15,7 @@ use uuid::Uuid;
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/api/v2/bots", get(list).post(create))
-        .route("/api/v2/bots/{bot_id}", get(detail))
+        .route("/api/v2/bots/{bot_id}", get(detail).patch(update))
         .route("/api/v2/bots/{bot_id}/secrets/grant", get(secret_grant).put(set_secret_grant).delete(revoke_secret_grant))
         .route("/api/v2/secrets", get(secrets).post(create_secret))
         .route("/api/v2/secrets/{id}", put(update_secret).delete(revoke_secret))
@@ -95,6 +95,40 @@ async fn create(State(state): State<AppState>, identity: Identity, Json(input): 
     let result = bot_view(&row)?;
     tx.commit().await?;
     Ok((StatusCode::CREATED, Json(result)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BotUpdate { name: Option<String>, color: Option<String> }
+
+/// The bot's admins, and its owner (creator) while still a member, rename or recolor it; the
+/// agent project keeps the `"{name} Agent"` name.
+async fn update(State(state): State<AppState>, identity: Identity, Path(bot_id): Path<Uuid>, Json(input): Json<BotUpdate>) -> ApiResult<Json<Value>> {
+    identity.browser()?;
+    let name = input.name.as_deref().map(str::trim);
+    if name.is_some_and(|name| name.is_empty() || name.len() > 100) { return Err(ApiError::bad("name must contain 1..100 bytes")); }
+    let color = input.color.as_deref().map(str::trim);
+    if let Some(color) = color { validate_color(color)?; }
+    let mut tx = identity.transaction(&state).await?;
+    let role: Option<String> = sqlx::query_scalar("SELECT starkbot_bot_caller_role($1)").bind(bot_id).fetch_one(&mut *tx).await?;
+    let Some(role) = role else { return Err(ApiError::not_found()) };
+    let owner: Option<Uuid> = sqlx::query_scalar("SELECT created_by FROM bots WHERE id=$1").bind(bot_id).fetch_one(&mut *tx).await?;
+    if role != "admin" && owner != Some(identity.user_id) {
+        return Err(ApiError::forbidden());
+    }
+    sqlx::query("UPDATE bots SET name=COALESCE($2,name),color=COALESCE($3,color),updated_at=now() WHERE id=$1")
+        .bind(bot_id).bind(name).bind(color).execute(&mut *tx).await?;
+    if let Some(name) = name {
+        let project: Uuid = sqlx::query_scalar("SELECT agent_project_id FROM starkbot_bots($1,$2) WHERE id=$3")
+            .bind(identity.credential_id).bind(&identity.credential_kind).bind(bot_id).fetch_one(&mut *tx).await?;
+        sqlx::query("SELECT set_config('app.project_id',$1,true)").bind(project.to_string()).execute(&mut *tx).await?;
+        sqlx::query("UPDATE projects SET name=$2 WHERE id=$1").bind(project).bind(format!("{name} Agent")).execute(&mut *tx).await?;
+    }
+    let row = sqlx::query("SELECT * FROM starkbot_bots($1,$2) WHERE id=$3")
+        .bind(identity.credential_id).bind(&identity.credential_kind).bind(bot_id).fetch_one(&mut *tx).await?;
+    let result = bot_view(&row)?;
+    tx.commit().await?;
+    Ok(Json(result))
 }
 
 fn secret_view(row: &PgRow) -> ApiResult<Value> {

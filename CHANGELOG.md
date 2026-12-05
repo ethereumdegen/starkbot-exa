@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Bot settings: name and color; model under the composer; settings gear
+
+- Bots get a **Settings** page (navigation entry, `/bots/{id}/settings`) to rename and recolor the bot. `PATCH /api/v2/bots/{id}` `{name?, color?}` (browser sessions) is allowed for the bot's admins and its owner (creator) while still a member, refused (`403`) for other members and viewers and `404` for non-members; renaming also renames the agent project to "<name> Agent". Migration `0015` splits the `bots` row policy per command: members read, the creator inserts, owner or admin updates (the old all-command policy let only the creator update, regardless of current membership, and any member delete).
+- The session's model (e.g. `gpt-6-luna`) is shown under the chat input and links to session settings; the header's "model · Settings" link is now a gear icon.
+- Tests: real-Postgres coverage for owner and non-owner admin edits, a downgraded owner, members, viewers, non-members, a removed owner, invalid input and the row policy refusing a member's direct update.
+
 ### New session button replaces the sidebar search
 
 - The Agent sessions sidebar (the drawer on phones) starts with a full-width **New session** button for members with write access, in bot views too, where there was no way to start another conversation. It replaces the session search field; the small header button is gone. "Include archived" stays under Session filters.

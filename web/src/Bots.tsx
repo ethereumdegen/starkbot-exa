@@ -38,6 +38,32 @@ export function BotPicker({ me, refresh }: { me: Me; refresh: () => Promise<void
   </main>;
 }
 
+/** Bot name and color; the bot's owner and its admins may change them (the server decides). */
+export function BotSettings({ bot, refresh }: { bot: z.infer<typeof botSchema>; refresh: () => Promise<void> }) {
+  const [name, setName] = useState(bot.name);
+  const [color, setColor] = useState(bot.color);
+  const [saved, setSaved] = useState(false);
+  const action = useAction();
+  const viewer = bot.role === 'viewer';
+  const changed = name.trim() !== bot.name || color.toLowerCase() !== bot.color.toLowerCase();
+  const save = async () => {
+    setSaved(false);
+    await api(`/api/v2/bots/${bot.id}`, 'PATCH', { name: name.trim(), color }, undefined, botSchema);
+    await refresh();
+    setSaved(true);
+  };
+  return <main className="workspace project-picker bot-settings">
+    <header className="bot-page-header"><div className="bot-identity"><span className="bot-swatch" style={{ backgroundColor: color }} aria-hidden="true" /><div><div className="eyebrow">Bot settings</div><h1>{bot.name}</h1></div></div></header>
+    <ErrorNotice message={action.error} />
+    <form className="bot-create-card" onSubmit={event => { event.preventDefault(); void action.run(save); }}>
+      <div><h2>Name and color</h2><p className="muted">Shown in the bot list, the navigation and this bot's pages. The bot's owner and its admins can change them.</p></div>
+      <div className="form-row bot-create-fields"><label>Name<input required maxLength={100} value={name} disabled={viewer} onChange={event => { setName(event.target.value); setSaved(false); }} /></label><label className="color-field">Color<input aria-label="Bot color" type="color" value={color} disabled={viewer} onChange={event => { setColor(event.target.value); setSaved(false); }} /></label></div>
+      {!viewer && <button className="primary" disabled={action.busy || !name.trim() || !changed}>Save changes</button>}
+      {saved && <p role="status" className="muted">Saved.</p>}
+    </form>
+  </main>;
+}
+
 /** Bot landing page: its shared Buildr workspace and Secrets Store access. */
 export function BotOverview({ bot }: { bot: z.infer<typeof botSchema> }) {
   const grant = useResource(`/api/v2/bots/${bot.id}/secrets/grant`, secretGrantSchema.nullable());
