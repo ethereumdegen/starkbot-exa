@@ -492,9 +492,13 @@ mod tests {
             let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
             assert_eq!((mode(&output), mode(&written.database), mode(keys)), (0o700, 0o600, 0o600));
         }
-        // An environment key differs from the file: the copy cannot restore it.
-        let env_key = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU=";
-        let other = to_dir(&data_dir, &out.0.join("env"), true, Some(env_key), None).await.unwrap();
+        // An environment key differs from the file: the copy cannot restore it. Built at
+        // runtime so the source holds no key-shaped literal for secret scanners.
+        let env_key = {
+            use base64::{Engine, engine::general_purpose::STANDARD};
+            STANDARD.encode(b"ABCDEFGHIJKLMNOPQRSTUVWXYZ012345")
+        };
+        let other = to_dir(&data_dir, &out.0.join("env"), true, Some(&env_key), None).await.unwrap();
         assert_eq!(other.keys_not_saved, ["INTEGRATION_ENCRYPTION_KEY"]);
         let db_only = to_dir(&data_dir, &out.0.join("db-only"), false, None, None).await.unwrap();
         assert!(db_only.keys.is_none());

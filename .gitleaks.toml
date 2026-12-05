@@ -1,10 +1,12 @@
 [extend]
 useDefault = true
 
-# The only accepted finding: the test-only RSA fixture added to
-# backend/src/identity.rs in d0ded01 (TEST_ONLY_RSA_PRIVATE_KEY, used for
-# deterministic signature-verifier tests, never deployed). Allowlisted by that
-# commit alone, so any other private key anywhere still fails the scan.
+# Accepted findings, each a test-only fixture allowlisted by the commit that added it,
+# so the same kind of value anywhere else still fails the scan:
+# - d0ded01: TEST_ONLY_RSA_PRIVATE_KEY in backend/src/identity.rs (signature-verifier
+#   tests, never deployed).
+# - 7390107: a fixed base64 encryption-key fixture in a backend/src/backup.rs test
+#   (base64 of the ASCII alphabet; later commits build it at runtime instead).
 [allowlist]
-description = "test-only RSA verifier fixture"
-commits = ["d0ded018fb4267263051d6c8626c3f6ad076243d"]
+description = "test-only fixtures"
+commits = ["d0ded018fb4267263051d6c8626c3f6ad076243d", "7390107506882615bfd7c6622b102abcda3cbb0e"]
