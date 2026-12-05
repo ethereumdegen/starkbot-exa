@@ -141,7 +141,15 @@ pub(crate) async fn claim(state: &AppState) -> Result<Option<(starkbot_core::Ses
         },
     )))
 }
+/// How long a run that exceeded its wall-clock limit gets to observe cancellation (tools
+/// stop observing remote jobs promptly and report honestly) before the worker abandons it.
+const RUN_STOP_GRACE: Duration = Duration::from_secs(30);
+
 async fn drive(state: AppState, session: starkbot_core::Session, fence: Fence) -> Result<()> {
+    // The limit counts from claim: it bounds how long this run holds the lease.
+    let deadline = tokio::time::Instant::now()
+        + Duration::from_secs(u64::try_from(state.config.max_run_secs).unwrap_or(u64::MAX));
+    let mut over_budget = false;
     let configured = crate::integrations::state_for_run(&state, &session, fence.run_id).await;
     let configuration_error = configured.as_ref().err().map(|e| e.2.clone());
     let state = configured.unwrap_or(state);
@@ -206,11 +214,9 @@ async fn drive(state: AppState, session: starkbot_core::Session, fence: Fence) -
                             context_bytes: state.config.context_bytes,
                         };
                         let operation = starkbot_agent::run(&config, runtime.as_ref(), &tools, &cancel);
-                        tokio::pin!(operation);
-                        tokio::select! {
-                            value=&mut operation=>value,
-                            _=state.shutdown.cancelled()=> {cancel.cancel(); let _=tokio::time::timeout(Duration::from_secs(20),&mut operation).await; Err(anyhow::anyhow!("server shutting down; run will recover from durable state"))}
-                        }
+                        let (value, exceeded) = supervise(operation, &cancel, &state.shutdown, deadline, RUN_STOP_GRACE).await;
+                        over_budget = exceeded;
+                        value
                     }
                     Err(error) => Err(error),
                 }
@@ -226,31 +232,10 @@ async fn drive(state: AppState, session: starkbot_core::Session, fence: Fence) -
         Ok(()) => outcome,
         Err(error) => Err(error),
     };
-    // Keep the lease renewed through the final commit; never finish work using an expired token.
     let finalization = if state.shutdown.is_cancelled() {
         Ok(())
     } else {
-        async {
-            let mut tx=fence.transaction().await?;
-            let requested:bool=sqlx::query_scalar("SELECT cancel_requested FROM runs WHERE id=$1 FOR UPDATE").bind(fence.run_id).fetch_one(&mut *tx).await?;
-            let (mut status,text,error)=match outcome {
-                Ok(result)=>(if requested {RunStatus::Cancelled}else{result.status},result.final_text,result.error),
-                Err(error)=>(if requested {RunStatus::Cancelled}else{RunStatus::AwaitingInput},String::new(),Some(error.to_string())),
-            };
-            if status == RunStatus::Succeeded {
-                let pending: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM steering WHERE run_id=$1 AND NOT consumed)")
-                    .bind(fence.run_id).fetch_one(&mut *tx).await?;
-                if pending { status = RunStatus::Queued; }
-            }
-            let text=store::truncate(&store::redact_text(&text,&state.config),196_608);
-            let error=error.map(|e|store::truncate(&store::redact_text(&e,&state.config),4096));
-            sqlx::query("UPDATE runs SET status=$2,final_text=$3,error=$4 WHERE id=$1").bind(fence.run_id).bind(status.as_str()).bind(&text).bind(&error).execute(&mut *tx).await?;
-            if status.terminal() {store::repair_terminal_tools(&mut tx,session.id).await?;}
-            store::append_event(&mut tx,fence.run_id,"run_end",json!({"status":status,"final_text":text,"error":error})).await?;
-            sqlx::query("UPDATE scheduler_lease SET expires_at=clock_timestamp(),holder=NULL,run_id=NULL WHERE singleton AND holder=$1 AND token=$2").bind(fence.holder).bind(fence.token).execute(&mut *tx).await?;
-            tx.commit().await?;
-            Ok::<_,anyhow::Error>(())
-        }.await
+        finish(&state, session.id, &fence, outcome, over_budget).await
     };
     heartbeat_stop.cancel();
     let _ = heartbeat.await;
@@ -259,6 +244,83 @@ async fn drive(state: AppState, session: starkbot_core::Session, fence: Fence) -
         let _=sqlx::query("UPDATE scheduler_lease SET expires_at=clock_timestamp(),holder=NULL WHERE singleton AND holder=$1 AND token=$2").bind(fence.holder).bind(fence.token).execute(&fence.pool).await;
     }
     finalization
+}
+
+/// Await the agent loop, bounded by server shutdown and the run's wall-clock limit
+/// (`STARKBOT_MAX_RUN_SECS`). Returns the outcome and whether the limit expired.
+///
+/// One deployment-wide scheduler lease admits one run at a time, and its holder renews it
+/// for as long as the run lasts. Unbounded, a single project could hold it for a day
+/// (a build/test poll may last 24h, plus slow model turns) and starve every other
+/// project's queued runs. Per-project leases would mean redesigning the singleton lease,
+/// every fence check built on it and the agent's one-root-run semaphore; a bounded hold
+/// caps the stall instead, and the fair queue (`starkbot_next_run` serves the least
+/// recently served project first) then hands the lease to the waiting projects.
+pub(crate) async fn supervise(
+    operation: impl Future<Output = Result<starkbot_agent::RunOutcome>>,
+    cancel: &CancellationToken,
+    shutdown: &CancellationToken,
+    deadline: tokio::time::Instant,
+    grace: Duration,
+) -> (Result<starkbot_agent::RunOutcome>, bool) {
+    tokio::pin!(operation);
+    tokio::select! {
+        biased;
+        value = &mut operation => (value, false),
+        _ = shutdown.cancelled() => {
+            cancel.cancel();
+            let _ = tokio::time::timeout(Duration::from_secs(20), &mut operation).await;
+            (Err(anyhow::anyhow!("server shutting down; run will recover from durable state")), false)
+        }
+        _ = tokio::time::sleep_until(deadline) => {
+            cancel.cancel();
+            // Never wait unboundedly on work that ignores cancellation: that would keep the
+            // lease (and this worker) busy again. Dropping it leaves interrupted tool calls
+            // to the terminal repair, as on shutdown.
+            let value = tokio::time::timeout(grace, &mut operation).await.unwrap_or_else(|_| {
+                Err(anyhow::anyhow!("run did not stop within {}s of reaching its time limit", grace.as_secs()))
+            });
+            (value, true)
+        }
+    }
+}
+
+/// Record the run's outcome and release the scheduler lease in one fenced transaction.
+/// The heartbeat keeps the lease renewed through the final commit; never finish work
+/// using an expired token.
+pub(crate) async fn finish(
+    state: &AppState,
+    session_id: Uuid,
+    fence: &Fence,
+    outcome: Result<starkbot_agent::RunOutcome>,
+    over_budget: bool,
+) -> Result<()> {
+    let mut tx=fence.transaction().await?;
+    let requested:bool=sqlx::query_scalar("SELECT cancel_requested FROM runs WHERE id=$1 FOR UPDATE").bind(fence.run_id).fetch_one(&mut *tx).await?;
+    let (mut status,text,mut error)=match outcome {
+        Ok(result)=>(if requested {RunStatus::Cancelled}else{result.status},result.final_text,result.error),
+        Err(error)=>(if requested {RunStatus::Cancelled}else{RunStatus::AwaitingInput},String::new(),Some(error.to_string())),
+    };
+    if over_budget {
+        // The agent reports any stop as cancelled; only a user's request is a cancellation.
+        // Terminal rather than awaiting input/requeued: the run must not take the lease
+        // straight back. The session stays usable; a new message starts a fresh run.
+        status = if requested { RunStatus::Cancelled } else { RunStatus::Failed };
+        error = Some(format!("Run exceeded the {}-second execution time limit and was stopped so other queued runs can proceed. Remote jobs it started may still be running; send a new message to continue.", state.config.max_run_secs));
+    }
+    if status == RunStatus::Succeeded {
+        let pending: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM steering WHERE run_id=$1 AND NOT consumed)")
+            .bind(fence.run_id).fetch_one(&mut *tx).await?;
+        if pending { status = RunStatus::Queued; }
+    }
+    let text=store::truncate(&store::redact_text(&text,&state.config),196_608);
+    let error=error.map(|e|store::truncate(&store::redact_text(&e,&state.config),4096));
+    sqlx::query("UPDATE runs SET status=$2,final_text=$3,error=$4 WHERE id=$1").bind(fence.run_id).bind(status.as_str()).bind(&text).bind(&error).execute(&mut *tx).await?;
+    if status.terminal() {store::repair_terminal_tools(&mut tx,session_id).await?;}
+    store::append_event(&mut tx,fence.run_id,"run_end",json!({"status":status,"final_text":text,"error":error})).await?;
+    sqlx::query("UPDATE scheduler_lease SET expires_at=clock_timestamp(),holder=NULL,run_id=NULL WHERE singleton AND holder=$1 AND token=$2").bind(fence.holder).bind(fence.token).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(())
 }
 /// The run's tool list. An approved plan flips the session to default mode before its run
 /// resumes; that run's pending propose_plan call must still reach the runtime to consume it.
@@ -457,6 +519,12 @@ async fn promote_input(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> Result
 
 #[cfg(test)]
 mod tests {
+    use starkbot_agent::RunOutcome;
+    use starkbot_core::RunStatus;
+    use std::time::Duration;
+    use tokio::time::Instant;
+    use tokio_util::sync::CancellationToken;
+
     /// The run instructions carry the efficiency and pull-request guidance whenever
     /// remote tools are available.
     #[test]
@@ -478,5 +546,44 @@ mod tests {
         ] {
             assert!(guidance.contains(expected), "missing: {expected}");
         }
+    }
+
+    fn outcome(status: RunStatus) -> RunOutcome {
+        RunOutcome { status, final_text: String::new(), error: None }
+    }
+
+    /// A run that reaches its wall-clock limit is cancelled; one that ignores cancellation
+    /// is abandoned after the grace period instead of holding the worker and lease.
+    #[tokio::test]
+    async fn supervise_cancels_runs_at_their_time_limit_and_abandons_ones_that_ignore_it() {
+        let shutdown = CancellationToken::new();
+        let cancel = CancellationToken::new();
+        let observed = cancel.clone();
+        // Like a build/test poll: runs until cancelled, then stops observing.
+        let polling = async move {
+            observed.cancelled().await;
+            Ok::<_, anyhow::Error>(outcome(RunStatus::Cancelled))
+        };
+        let started = Instant::now();
+        let (value, over) = super::supervise(polling, &cancel, &shutdown, started + Duration::from_millis(50), Duration::from_secs(30)).await;
+        assert!(over && cancel.is_cancelled());
+        assert_eq!(value.unwrap().status, RunStatus::Cancelled);
+        assert!(started.elapsed() < Duration::from_secs(5));
+
+        let cancel = CancellationToken::new();
+        let started = Instant::now();
+        let stuck = std::future::pending::<anyhow::Result<RunOutcome>>();
+        let (value, over) = super::supervise(stuck, &cancel, &shutdown, started + Duration::from_millis(50), Duration::from_millis(50)).await;
+        assert!(over && cancel.is_cancelled());
+        let error = value.err().expect("abandoned run reports an error").to_string();
+        assert!(error.contains("did not stop"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+
+        let cancel = CancellationToken::new();
+        let started = Instant::now();
+        let done = async { Ok::<_, anyhow::Error>(outcome(RunStatus::Succeeded)) };
+        let (value, over) = super::supervise(done, &cancel, &shutdown, started + Duration::from_secs(60), Duration::from_secs(30)).await;
+        assert!(!over && !cancel.is_cancelled());
+        assert_eq!(value.unwrap().status, RunStatus::Succeeded);
     }
 }

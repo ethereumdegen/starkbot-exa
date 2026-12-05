@@ -263,7 +263,6 @@ struct Render {
     preset: Option<String>,
     selectors: Option<Vec<String>>,
     full_page: Option<bool>,
-    expect: Option<String>,
     wait: Option<Value>,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -277,7 +276,6 @@ struct Browser {
     preset: Option<String>,
     selectors: Option<Vec<String>>,
     full_page: Option<bool>,
-    expect: Option<String>,
     wait: Option<Value>,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -618,7 +616,6 @@ fn app_path(value: &str) -> Result<()> {
 fn look(
     preset: &Option<String>,
     selectors: &Option<Vec<String>>,
-    expect: &Option<String>,
     wait: &Option<Value>,
 ) -> Result<()> {
     if let Some(preset) = preset {
@@ -633,9 +630,6 @@ fn look(
         for selector in selectors {
             bounded(selector, 1000, "selector")?;
         }
-    }
-    if let Some(expect) = expect {
-        bounded(expect, 4000, "expect")?;
     }
     if let Some(wait) = wait {
         validate_wait(wait)?;
@@ -1228,7 +1222,7 @@ impl ToolExecutor {
             "render" => {
                 let a: Render = parse(call)?;
                 app_path(&a.path)?;
-                look(&a.preset, &a.selectors, &a.expect, &a.wait)?;
+                look(&a.preset, &a.selectors, &a.wait)?;
                 if a.wait.as_ref().is_some_and(|w| w.get("ms").is_some()) {
                     bail!("render wait supports only load, idle, or selector");
                 }
@@ -1236,7 +1230,7 @@ impl ToolExecutor {
             }
             "browser" => {
                 let a: Browser = parse(call)?;
-                look(&a.preset, &a.selectors, &a.expect, &a.wait)?;
+                look(&a.preset, &a.selectors, &a.wait)?;
                 if let Some(p) = &a.path {
                     app_path(p)?;
                 }
@@ -1293,7 +1287,6 @@ impl ToolExecutor {
                             || a.path.is_some()
                             || a.preset.is_some()
                             || a.selectors.is_some()
-                            || a.expect.is_some()
                             || a.wait.is_some()
                             || a.full_page.is_some()
                             || a.keep_alive_secs.is_some()
@@ -2536,17 +2529,17 @@ impl ToolExecutor {
             ),
             definition(
                 "render",
-                "Inspect the actual served app in a remote browser. Workspace app path only. Requires Write/browser time; optional expect costs owner inference credits. Screenshots can contain page secrets.",
-                json!({"path":string,"preset":{"type":"string","enum":["phone","desktop"]},"selectors":{"type":"array","items":{"type":"string"},"maxItems":20},"full_page":{"type":"boolean"},"expect":string,"wait":{"oneOf":[{"type":"string","enum":["load","idle"]},{"type":"object","properties":{"selector":{"type":"string"}},"required":["selector"],"additionalProperties":false}]}}),
+                "Inspect the actual served app in a remote browser. Workspace app path only. Requires Write/browser time. The result includes a `screenshot` path to the PNG (null when the server has no object storage). Screenshots can contain page secrets.",
+                json!({"path":string,"preset":{"type":"string","enum":["phone","desktop"]},"selectors":{"type":"array","items":{"type":"string"},"maxItems":20},"full_page":{"type":"boolean"},"wait":{"oneOf":[{"type":"string","enum":["load","idle"]},{"type":"object","properties":{"selector":{"type":"string"}},"required":["selector"],"additionalProperties":false}]}}),
                 &[],
             ),
             definition(
                 "browser",
-                "Stateful remote browser on the workspace app only. open consumes browser time (Write), list is Read, close is Write; act requires Publish because UI actions may submit/publish data. No JavaScript eval or external URL navigation. Keep session_id to act/close; expired sessions fail truthfully. Optional expect costs inference credits.",
+                "Stateful remote browser on the workspace app only. open consumes browser time (Write), list is Read, close is Write; act requires Publish because UI actions may submit/publish data. No JavaScript eval or external URL navigation. Keep session_id to act/close; expired sessions fail truthfully. Results include a `screenshot` path to the PNG.",
                 json!({
                     "op":{"type":"string","enum":["open","act","list","close"]},"session_id":{"type":"string","format":"uuid"},"path":string,
                     "keep_alive_secs":{"type":"integer","minimum":1,"maximum":600},"preset":{"type":"string","enum":["phone","desktop"]},
-                    "selectors":{"type":"array","items":{"type":"string"},"maxItems":20},"full_page":{"type":"boolean"},"expect":string,
+                    "selectors":{"type":"array","items":{"type":"string"},"maxItems":20},"full_page":{"type":"boolean"},
                     "wait":{"oneOf":[{"type":"string","enum":["load","idle"]},{"type":"object","properties":{"selector":{"type":"string"}},"required":["selector"],"additionalProperties":false}]},
                     "actions":{"type":"array","maxItems":25,"items":{"oneOf":[
                         {"type":"object","properties":{"click":{"type":"string"}},"required":["click"],"additionalProperties":false},

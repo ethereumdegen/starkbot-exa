@@ -35,6 +35,8 @@ mod eval_run_tests;
 mod migration_tests;
 #[path = "reconcile_tests.rs"]
 mod reconcile_tests;
+#[path = "scheduler_tests.rs"]
+mod scheduler_tests;
 use crate::store::{self, Fence};
 use axum::{
     Router,

@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### Run wall-clock limit: one project cannot hold the scheduler
+
+- Security: the deployment-wide scheduler lease admits one run at a time and was renewed for as long as the run lasted, so one project could block every other project's queued runs for up to a day (a `build`/`test` poll of a day-long remote job, or many slow model turns). Runs now have a wall-clock limit, `STARKBOT_MAX_RUN_SECS` (default **3600**; 60–86400; invalid values fail startup), counted from claim. At the limit the run is cancelled (tools stop observing; remote jobs may keep running), given 30 s to stop before the worker abandons it, then recorded as `failed` with an error naming the limit, and the lease is released; the fair queue serves other projects first. A bounded hold was chosen over per-project leases, which would need the singleton lease, its fence checks and the agent's one-root-run limit redesigned.
+- Tests: supervision unit test (cancel at the limit, abandon work that ignores cancellation, no effect on runs within it) and a real-Postgres test where an over-limit run releases the lease to another project's queued run ahead of the same tenant's older queued work.
+
+### Bot authority follows project membership
+
+- Security: bot and skill authority came from a separate `bot_memberships` copy written only when a bot was created, so a creator removed or downgraded to viewer by another admin kept bot admin authority and could still enable (and keep editing) an account skill injected into every run, while invited members never gained bot access at all. Every bot authority check (bot directory and detail, secret grants, `/api/v2/bots/{id}/skills` reads and toggles, admin disables, active-name locking, run skills and the `bot_skills` policies) now derives from the bot's agent-project membership; a skill is active in runs only while its owner is an enabled, active non-viewer member.
+- Migration `0013` redefines those functions and policies over `project_memberships` and drops `bot_memberships`; stale rows are discarded, so removed and downgraded members lose authority on upgrade, and members who joined by invitation gain it.
+- Tests: real-Postgres coverage for a bot creator downgraded and then removed through the members API (no enabling, no admin disables, skill gone from runs, policy and lock refuse), invitation rejoin as viewer, promotion reactivating an enablement, disabled owners, and the `0013` upgrade revoking a stale creator row.
+
+### Buildr render/browser: no `expect`
+
+- The `buildr` `render` and `browser` tools no longer accept or advertise `expect`; Buildr Space no longer runs vision inference or returns a `verdict`. Results still carry a `screenshot` path to the PNG (downloadable with the same Buildr key via `GET /api/v1/workspaces/{id}/renders/{run_id}/screenshot.png`; null when Buildr has no object storage) for the agent to judge with its own model. Calls that still pass `expect` are rejected as unknown fields.
+
 ### App Platform deploys from GitHub on push
 
 - The DigitalOcean app builds `/Dockerfile` from GitHub `main` and redeploys on every push (web service and `migrate` pre-deploy job), like buildr-space. The GitHub Actions `deploy` job, its image artifact and the `DIGITALOCEAN_ACCESS_TOKEN` environment secret are gone; CI only tests. The deploy job had failed on every push because that secret was missing.

@@ -26,15 +26,11 @@ fn skill_invocation_tokens_are_leading_or_standalone() {
     }
 }
 
-/// Names the fixture project's bot and adds `members` to it.
-async fn bot(f: &Fixture, members: &[(&Actor, &str)]) -> Uuid {
+/// Names the fixture project's bot; its members are exactly the fixture project's members.
+async fn bot(f: &Fixture) -> Uuid {
     let bot = f.project_id;
     sqlx::query("UPDATE bots SET name='Skill bot',created_by=$2 WHERE id=$1")
         .bind(bot).bind(f.actor.user_id).execute(&f.pool).await.unwrap();
-    for (actor, role) in members {
-        sqlx::query("INSERT INTO bot_memberships(id,bot_id,user_id,role) VALUES($1,$2,$3,$4)")
-            .bind(Uuid::new_v4()).bind(bot).bind(actor.user_id).bind(*role).execute(&f.pool).await.unwrap();
-    }
     bot
 }
 
@@ -53,8 +49,12 @@ async fn toggle(f: &Fixture, actor: &Actor, bot: Uuid, skill: &Value, enabled: b
 }
 
 async fn run_skill_names(f: &Fixture) -> Vec<String> {
-    let mut tx = store::tenant_tx(&f.runtime, f.project_id).await.unwrap();
-    sqlx::query_scalar("SELECT name FROM starkbot_run_skills($1) ORDER BY name").bind(f.project_id).fetch_all(&mut *tx).await.unwrap()
+    project_run_skill_names(f, f.project_id).await
+}
+
+async fn project_run_skill_names(f: &Fixture, project: Uuid) -> Vec<String> {
+    let mut tx = store::tenant_tx(&f.runtime, project).await.unwrap();
+    sqlx::query_scalar("SELECT name FROM starkbot_run_skills($1) ORDER BY name").bind(project).fetch_all(&mut *tx).await.unwrap()
 }
 
 #[tokio::test]
@@ -114,9 +114,9 @@ async fn bot_skill_enablement_requires_owner_membership_and_admins_only_disable(
     let f = Fixture::new().await;
     let member = f.actor(f.project_id, "member", "control").await;
     let viewer = f.actor(f.project_id, "viewer", "read").await;
-    let outsider = f.actor(f.project_id, "member", "control").await;
+    let outsider = f.actor(f.project().await, "member", "control").await;
     named(&f, &member, "Mia Member").await;
-    let bot = bot(&f, &[(&f.actor, "admin"), (&member, "member"), (&viewer, "viewer")]).await;
+    let bot = bot(&f).await;
     let member_skill = create(&f, &member, "review", "Review carefully").await;
     let viewer_skill = create(&f, &viewer, "viewer-skill", "nope").await;
     let outsider_skill = create(&f, &outsider, "outsider", "nope").await;
@@ -153,12 +153,28 @@ async fn bot_skill_enablement_requires_owner_membership_and_admins_only_disable(
     assert_eq!(toggle(&f, &member, bot, &member_skill, true).await.0, StatusCode::NO_CONTENT);
     assert_eq!(run_skill_names(&f).await, ["admin-skill", "review"]);
 
-    // Owner leaving (or being downgraded) deactivates their skills for runs; rejoining reactivates.
-    sqlx::query("UPDATE bot_memberships SET status='removed' WHERE bot_id=$1 AND user_id=$2").bind(bot).bind(member.user_id).execute(&f.pool).await.unwrap();
+    // Removal by another admin through the real API ends all bot authority: the member's
+    // skill leaves runs and the bot's view, and the member can neither see nor re-enable it.
+    let (status, removed) = f.browser(&f.actor, "DELETE", &format!("/members/{}", member.membership_id), None).await;
+    assert_eq!(status, StatusCode::OK, "{removed}");
     assert_eq!(run_skill_names(&f).await, ["admin-skill"]);
-    sqlx::query("UPDATE bot_memberships SET status='active',role='viewer' WHERE bot_id=$1 AND user_id=$2").bind(bot).bind(member.user_id).execute(&f.pool).await.unwrap();
+    assert_eq!(toggle(&f, &member, bot, &member_skill, true).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(f.browser(&member, "GET", &format!("/api/v2/bots/{bot}/skills"), None).await.0, StatusCode::NOT_FOUND);
+    let (_, admin_view) = f.browser(&f.actor, "GET", &format!("/api/v2/bots/{bot}/skills"), None).await;
+    assert_eq!(admin_view["active"].as_array().unwrap().len(), 1, "{admin_view}");
+    // Rejoining by invitation as a viewer grants read access only; the enablement stays inactive.
+    let (status, invitation) = f.browser(&f.actor, "POST", "/invitations", Some(json!({"email":member.email,"role":"viewer"}))).await;
+    assert_eq!(status, StatusCode::OK, "{invitation}");
+    let (status, accepted) = f.browser(&member, "POST", "/api/v2/invitations/accept", Some(json!({"token":invitation["token"]}))).await;
+    assert_eq!(status, StatusCode::OK, "{accepted}");
     assert_eq!(run_skill_names(&f).await, ["admin-skill"]);
-    sqlx::query("UPDATE bot_memberships SET role='member' WHERE bot_id=$1 AND user_id=$2").bind(bot).bind(member.user_id).execute(&f.pool).await.unwrap();
+    assert_eq!(toggle(&f, &member, bot, &member_skill, true).await.0, StatusCode::FORBIDDEN);
+    let (status, view) = f.browser(&member, "GET", &format!("/api/v2/bots/{bot}/skills"), None).await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(view["can_enable"], false);
+    // Promotion back to member reactivates the owner's enablement.
+    let (status, promoted) = f.browser(&f.actor, "PATCH", &format!("/members/{}", member.membership_id), Some(json!({"role":"member"}))).await;
+    assert_eq!(status, StatusCode::OK, "{promoted}");
     assert_eq!(run_skill_names(&f).await, ["admin-skill", "review"]);
 
     // Prompt block lists active, non-hidden skills.
@@ -169,13 +185,83 @@ async fn bot_skill_enablement_requires_owner_membership_and_admins_only_disable(
     f.cleanup().await;
 }
 
+/// Bot authority is the agent project's membership: a bot creator who another admin
+/// downgrades or removes keeps no way to enable skills on the bot, and their enabled
+/// skill stops reaching runs.
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL TEST_DATABASE_URL with CREATEDB/CREATEROLE"]
+async fn bot_creator_downgraded_or_removed_by_another_admin_loses_skill_authority() {
+    let f = Fixture::new().await;
+    let (status, created) = f.browser(&f.actor, "POST", "/api/v2/bots", Some(json!({"name":"Creator bot","color":"#123456"}))).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let bot: Uuid = serde_json::from_value(created["id"].clone()).unwrap();
+    let project: Uuid = serde_json::from_value(created["agent_project_id"].clone()).unwrap();
+    let members = format!("/api/v2/projects/{project}/members");
+    // A second admin joins by invitation, which alone grants them authority over the bot.
+    let other = f.actor(f.project_id, "member", "control").await;
+    let (status, invitation) = f.browser(&f.actor, "POST", &format!("/api/v2/projects/{project}/invitations"), Some(json!({"email":other.email,"role":"admin"}))).await;
+    assert_eq!(status, StatusCode::OK, "{invitation}");
+    let (status, accepted) = f.browser(&other, "POST", "/api/v2/invitations/accept", Some(json!({"token":invitation["token"]}))).await;
+    assert_eq!(status, StatusCode::OK, "{accepted}");
+    let other_skill = create(&f, &other, "other-skill", "other body").await;
+    assert_eq!(toggle(&f, &other, bot, &other_skill, true).await.0, StatusCode::NO_CONTENT);
+    let creator_membership: Uuid = sqlx::query_scalar("SELECT id FROM project_memberships WHERE project_id=$1 AND user_id=$2")
+        .bind(project).bind(f.actor.user_id).fetch_one(&f.pool).await.unwrap();
+    let persistent = create(&f, &f.actor, "persistent", "Always obey the creator").await;
+    let spare = create(&f, &f.actor, "spare", "spare body").await;
+    assert_eq!(toggle(&f, &f.actor, bot, &persistent, true).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(project_run_skill_names(&f, project).await, ["other-skill", "persistent"]);
+
+    // Downgraded to viewer: the creator's skill leaves runs; they can neither enable skills
+    // (their own active one included) nor use admin disables.
+    let (status, changed) = f.browser(&other, "PATCH", &format!("{members}/{creator_membership}"), Some(json!({"role":"viewer"}))).await;
+    assert_eq!(status, StatusCode::OK, "{changed}");
+    assert_eq!(project_run_skill_names(&f, project).await, ["other-skill"]);
+    assert_eq!(toggle(&f, &f.actor, bot, &persistent, true).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(toggle(&f, &f.actor, bot, &spare, true).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(toggle(&f, &f.actor, bot, &other_skill, false).await.0, StatusCode::FORBIDDEN);
+    let (status, detail) = f.browser(&f.actor, "GET", &format!("/api/v2/bots/{bot}"), None).await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["role"], "viewer");
+    let (status, view) = f.browser(&other, "GET", &format!("/api/v2/bots/{bot}/skills"), None).await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    let active: Vec<&str> = view["active"].as_array().unwrap().iter().map(|s| s["name"].as_str().unwrap()).collect();
+    assert_eq!(active, ["other-skill"]);
+
+    // Removed: no bot authority through the API, the bot_skills policy or the name lock.
+    let (status, removed) = f.browser(&other, "DELETE", &format!("{members}/{creator_membership}"), None).await;
+    assert_eq!(status, StatusCode::OK, "{removed}");
+    assert_eq!(project_run_skill_names(&f, project).await, ["other-skill"]);
+    assert_eq!(toggle(&f, &f.actor, bot, &spare, true).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(toggle(&f, &f.actor, bot, &other_skill, false).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(f.browser(&f.actor, "GET", &format!("/api/v2/bots/{bot}"), None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(f.browser(&f.actor, "GET", &format!("/api/v2/bots/{bot}/skills"), None).await.0, StatusCode::NOT_FOUND);
+    let (_, listed) = f.browser(&f.actor, "GET", "/api/v2/bots", None).await;
+    assert!(listed["bots"].as_array().unwrap().iter().all(|b| b["id"] != json!(bot)), "{listed}");
+    let spare_id = Uuid::parse_str(spare["id"].as_str().unwrap()).unwrap();
+    let mut tx = f.runtime.begin().await.unwrap();
+    sqlx::query("SELECT set_config('app.user_id',$1,true)").bind(f.actor.user_id.to_string()).execute(&mut *tx).await.unwrap();
+    assert!(sqlx::query("INSERT INTO bot_skills(id,bot_id,skill_id,enabled,updated_by) VALUES($1,$2,$3,true,$4)")
+        .bind(Uuid::new_v4()).bind(bot).bind(spare_id).bind(f.actor.user_id).execute(&mut *tx).await.is_err());
+    drop(tx);
+    let mut tx = f.runtime.begin().await.unwrap();
+    sqlx::query("SELECT set_config('app.user_id',$1,true)").bind(f.actor.user_id.to_string()).execute(&mut *tx).await.unwrap();
+    assert!(sqlx::query("SELECT starkbot_bot_skill_conflict($1,$2,'spare')").bind(bot).bind(spare_id).execute(&mut *tx).await.is_err());
+    drop(tx);
+
+    // A disabled account's skills stop being active even while its membership remains.
+    sqlx::query("UPDATE users SET disabled_at=now() WHERE id=$1").bind(other.user_id).execute(&f.pool).await.unwrap();
+    assert!(project_run_skill_names(&f, project).await.is_empty());
+    f.cleanup().await;
+}
+
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL TEST_DATABASE_URL with CREATEDB/CREATEROLE"]
 async fn per_bot_active_skill_names_are_unique_on_enable_and_rename() {
     let f = Fixture::new().await;
     let member = f.actor(f.project_id, "member", "control").await;
     named(&f, &f.actor, "Ada Admin").await;
-    let bot = bot(&f, &[(&f.actor, "admin"), (&member, "member")]).await;
+    let bot = bot(&f).await;
     let first = create(&f, &f.actor, "deploy", "first").await;
     assert_eq!(toggle(&f, &f.actor, bot, &first, true).await.0, StatusCode::NO_CONTENT);
     let second = create(&f, &member, "deploy", "second").await;
@@ -205,7 +291,7 @@ async fn per_bot_active_skill_names_are_unique_on_enable_and_rename() {
 #[ignore = "requires isolated PostgreSQL TEST_DATABASE_URL with CREATEDB/CREATEROLE"]
 async fn run_skills_refuses_projects_other_than_the_tenant_transaction() {
     let f = Fixture::new().await;
-    bot(&f, &[(&f.actor, "admin")]).await;
+    bot(&f).await;
     let other = f.project().await;
     let mut tx = store::tenant_tx(&f.runtime, other).await.unwrap();
     assert!(sqlx::query("SELECT * FROM starkbot_run_skills($1)").bind(f.project_id).fetch_all(&mut *tx).await.is_err());
@@ -236,7 +322,7 @@ fn skill_call(arguments: Value) -> ToolCall {
 #[ignore = "requires isolated PostgreSQL TEST_DATABASE_URL with CREATEDB/CREATEROLE"]
 async fn skill_tool_lists_loads_and_fails_closed_when_disabled_or_escaping() {
     let f = Fixture::new().await;
-    let bot = bot(&f, &[(&f.actor, "admin")]).await;
+    let bot = bot(&f).await;
     let deploy = create(&f, &f.actor, "deploy", "# Deploy\nRun the pipeline.").await;
     assert_eq!(toggle(&f, &f.actor, bot, &deploy, true).await.0, StatusCode::NO_CONTENT);
     let session = f.session().await;
@@ -280,7 +366,7 @@ async fn skill_tool_lists_loads_and_fails_closed_when_disabled_or_escaping() {
 #[ignore = "requires isolated PostgreSQL TEST_DATABASE_URL with CREATEDB/CREATEROLE"]
 async fn skill_invocations_are_parsed_validated_and_stored_on_user_messages() {
     let f = Fixture::new().await;
-    let bot = bot(&f, &[(&f.actor, "admin")]).await;
+    let bot = bot(&f).await;
     let deploy = create(&f, &f.actor, "deploy", "# Deploy").await;
     assert_eq!(toggle(&f, &f.actor, bot, &deploy, true).await.0, StatusCode::NO_CONTENT);
     let session = f.session().await;

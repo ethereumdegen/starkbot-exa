@@ -175,7 +175,7 @@ fn routes(state: AppState) -> Router {
             Some(url.origin().ascii_serialization())
         })
         .unwrap_or_default();
-    let csp = header::HeaderValue::from_str(&format!("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https: data:; connect-src 'self' {socket_origin}; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"))
+    let csp = header::HeaderValue::from_str(&format!("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' {socket_origin}; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"))
         .unwrap_or_else(|_| header::HeaderValue::from_static("default-src 'self'; object-src 'none'; frame-ancestors 'none'"));
     Router::new()
         .merge(identity::router())

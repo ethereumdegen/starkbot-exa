@@ -56,6 +56,7 @@ Copy `.env.example` into a private environment file:
 | `SECRET_STORE_ENCRYPTION_KEY` | Separate base64-encoded **32 random bytes** for user Secrets Store values |
 | `STARKBOT_MAX_TURNS` | Optional model turns per run, `1`–`128` (default `100`); an invalid value fails startup |
 | `STARKBOT_CONTEXT_BYTES` | Optional model-context budget in bytes before compaction, `4096`–`4194304` (default `524288`); an invalid value fails startup |
+| `STARKBOT_MAX_RUN_SECS` | Optional wall-clock limit per run in seconds, `60`–`86400` (default `3600`). One run at a time holds the scheduler lease; a run reaching the limit is stopped (failed, lease released) so other projects' queued runs proceed. An invalid value fails startup |
 | `WEB_ASSETS_DIR` | Defaults to `web/dist`; packaged image uses `/opt/starkbot/web` |
 
 Generate both encryption keys with a secret manager or `openssl rand -base64 32`. Never commit them or provider credentials. Losing/changing either key makes its existing ciphertext undecryptable.

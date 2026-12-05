@@ -534,7 +534,7 @@ impl Api {
                     if run.status == starkbot_core::RunStatus::Failed {
                         bail!(
                             "Run failed: {}",
-                            run.error.as_deref().unwrap_or("see trace")
+                            terminal_safe(run.error.as_deref().unwrap_or("see trace"))
                         );
                     }
                     return Ok(());
@@ -557,7 +557,7 @@ fn render_event(event: &Event, terminal: bool) -> Result<()> {
     if terminal {
         if event.kind == "text_delta" {
             if let Some(text) = event.data.get("text").and_then(Value::as_str) {
-                print!("{text}");
+                print!("{}", terminal_safe(text));
                 io::stdout().flush()?;
             }
         } else {
@@ -567,6 +567,15 @@ fn render_event(event: &Event, terminal: bool) -> Result<()> {
         println!("{}", serde_json::to_string(event)?);
     }
     Ok(())
+}
+
+/// Model text is attacker-influenced (prompt injection). Drop C0/C1 controls other than
+/// newline/tab so it cannot emit ESC/CSI/OSC sequences (clipboard writes, disguised links,
+/// cursor tricks that rewrite what the run appears to have done).
+fn terminal_safe(text: &str) -> String {
+    text.chars()
+        .filter(|c| matches!(c, '\n' | '\t') || !c.is_control())
+        .collect()
 }
 
 fn validate_url(value: &str) -> Result<String> {
@@ -1147,5 +1156,13 @@ mod tests {
         assert!(Cli::try_parse_from(["starkbot", "org"]).is_err());
         assert!(validate_url("https://agent.example/steal").is_err());
         assert!(validate_url("https://token@agent.example").is_err());
+    }
+
+    #[test]
+    fn terminal_output_cannot_carry_escape_sequences() {
+        assert_eq!(
+            terminal_safe("ok\x1b]52;c;ZWNobyBwd25lZA==\x07 done\u{9b}2J\n\tnext"),
+            "ok]52;c;ZWNobyBwd25lZA== done2J\n\tnext"
+        );
     }
 }

@@ -102,3 +102,37 @@ async fn migration_0008_records_the_app_checkout_of_existing_bot_workspaces() {
     assert_eq!(bound,Some(workspace),"attached sessions stay attached");
     scratch.cleanup().await;
 }
+
+async fn run_skill_names(pool:&PgPool,project:Uuid)->Vec<String> {
+    let mut tx=pool.begin().await.unwrap();
+    sqlx::query("SELECT set_config('app.project_id',$1,true)").bind(project.to_string()).execute(&mut *tx).await.unwrap();
+    sqlx::query_scalar("SELECT name FROM starkbot_run_skills($1) ORDER BY name").bind(project).fetch_all(&mut *tx).await.unwrap()
+}
+
+#[tokio::test]
+#[ignore="requires isolated PostgreSQL TEST_DATABASE_URL with CREATEDB/CREATEROLE"]
+async fn migration_0013_derives_bot_authority_from_current_project_membership() {
+    let scratch=ScratchDatabase::new().await;let pool=&scratch.pool;
+    apply(pool,1..13).await.unwrap();
+    let (project,creator,invited)=(Uuid::new_v4(),Uuid::new_v4(),Uuid::new_v4());
+    sqlx::query("INSERT INTO bots(id,name,color) VALUES($1,'Bot','#7c9cff')").bind(project).execute(pool).await.unwrap();
+    sqlx::query("INSERT INTO projects(id,name,bot_id) VALUES($1,'Bot',$1)").bind(project).execute(pool).await.unwrap();
+    // The creator was since removed from the project, but its creation-time bot admin row
+    // stayed active; the invited member never got one.
+    for (user,role,status,skill) in [(creator,"admin","removed","stale"),(invited,"member","active","kept")] {
+        sqlx::query("INSERT INTO users(id,email,display_name) VALUES($1,$2,'User')").bind(user).bind(format!("{user}@example.test")).execute(pool).await.unwrap();
+        sqlx::query("INSERT INTO project_memberships(id,project_id,user_id,role,status) VALUES($1,$2,$3,$4,$5)")
+            .bind(Uuid::new_v4()).bind(project).bind(user).bind(role).bind(status).execute(pool).await.unwrap();
+        let skill_id=Uuid::new_v4();
+        sqlx::query("INSERT INTO account_skills(id,owner_user_id,name,description,body) VALUES($1,$2,$3,'d','b')").bind(skill_id).bind(user).bind(skill).execute(pool).await.unwrap();
+        sqlx::query("INSERT INTO bot_skills(id,bot_id,skill_id,enabled,updated_by) VALUES($1,$2,$3,true,$4)")
+            .bind(Uuid::new_v4()).bind(project).bind(skill_id).bind(user).execute(pool).await.unwrap();
+    }
+    sqlx::query("INSERT INTO bot_memberships(id,bot_id,user_id,role) VALUES($1,$2,$3,'admin')").bind(Uuid::new_v4()).bind(project).bind(creator).execute(pool).await.unwrap();
+    assert_eq!(run_skill_names(pool,project).await,["stale"]);
+    apply(pool,13..14).await.unwrap();
+    assert_eq!(run_skill_names(pool,project).await,["kept"]);
+    let dropped:Option<String>=sqlx::query_scalar("SELECT to_regclass('public.bot_memberships')::text").fetch_one(pool).await.unwrap();
+    assert_eq!(dropped,None);
+    scratch.cleanup().await;
+}

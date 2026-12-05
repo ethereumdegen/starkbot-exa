@@ -128,6 +128,7 @@ pub(super) fn config() -> Config {
         secure_cookies: false,
         max_turns: 4,
         context_bytes: 16_384,
+        max_run_secs: 3600,
         secrets: vec![
             "bsk_test_server_secret_1234567890".into(),
             "sk-test_server_secret_1234567890".into(),

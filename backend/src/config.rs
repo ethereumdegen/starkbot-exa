@@ -19,6 +19,8 @@ pub struct Config {
     pub secure_cookies: bool,
     pub max_turns: usize,
     pub context_bytes: usize,
+    /// Wall-clock seconds one run may hold the deployment-wide scheduler lease.
+    pub max_run_secs: usize,
     pub secrets: Vec<String>,
 }
 fn optional(name: &str) -> Option<String> {
@@ -28,6 +30,10 @@ fn optional(name: &str) -> Option<String> {
 pub const DEFAULT_MAX_TURNS: usize = 100;
 /// Default context budget in bytes (`STARKBOT_CONTEXT_BYTES`, 4096..=`starkbot_agent::MAX_CONTEXT_BYTES`).
 pub const DEFAULT_CONTEXT_BYTES: usize = 524_288;
+/// Default wall-clock limit per run in seconds (`STARKBOT_MAX_RUN_SECS`, 60..=86400).
+/// One run at a time holds the scheduler lease, so this bounds how long any project
+/// can keep every other project's queued runs waiting.
+pub const DEFAULT_MAX_RUN_SECS: usize = 3600;
 /// A numeric setting: unset or blank means `default`; anything else must be an
 /// integer within `range`, otherwise startup fails naming the variable.
 pub fn bounded_setting(
@@ -52,7 +58,8 @@ pub fn bounded_setting(
         })
 }
 impl Config {
-    /// Fails on invalid run-budget settings (`STARKBOT_MAX_TURNS`, `STARKBOT_CONTEXT_BYTES`).
+    /// Fails on invalid run-budget settings (`STARKBOT_MAX_TURNS`, `STARKBOT_CONTEXT_BYTES`,
+    /// `STARKBOT_MAX_RUN_SECS`).
     pub fn from_env() -> anyhow::Result<Self> {
         let max_turns = bounded_setting(
             "STARKBOT_MAX_TURNS",
@@ -65,6 +72,12 @@ impl Config {
             optional("STARKBOT_CONTEXT_BYTES").as_deref(),
             DEFAULT_CONTEXT_BYTES,
             4096..=starkbot_agent::MAX_CONTEXT_BYTES,
+        )?;
+        let max_run_secs = bounded_setting(
+            "STARKBOT_MAX_RUN_SECS",
+            optional("STARKBOT_MAX_RUN_SECS").as_deref(),
+            DEFAULT_MAX_RUN_SECS,
+            60..=86_400,
         )?;
         let buildr_api_key = optional("BUILDR_API_KEY");
         let openai_key = optional("OPENAI_API_KEY");
@@ -112,6 +125,7 @@ impl Config {
             secure_cookies,
             max_turns,
             context_bytes,
+            max_run_secs,
             secrets,
         })
     }
@@ -165,6 +179,14 @@ mod tests {
         for bad in ["4095", "4194305", "512k"] {
             let error = bytes(Some(bad)).unwrap_err().to_string();
             assert!(error.starts_with("STARKBOT_CONTEXT_BYTES must be an integer from 4096 to 4194304"), "{error}");
+        }
+        let run_secs = |value| bounded_setting("STARKBOT_MAX_RUN_SECS", value, DEFAULT_MAX_RUN_SECS, 60..=86_400);
+        assert_eq!(run_secs(None).unwrap(), 3600);
+        assert_eq!(run_secs(Some("60")).unwrap(), 60);
+        assert_eq!(run_secs(Some("86400")).unwrap(), 86_400);
+        for bad in ["0", "59", "86401", "1h"] {
+            let error = run_secs(Some(bad)).unwrap_err().to_string();
+            assert!(error.starts_with("STARKBOT_MAX_RUN_SECS must be an integer from 60 to 86400"), "{error}");
         }
     }
 }

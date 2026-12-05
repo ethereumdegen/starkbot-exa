@@ -90,8 +90,6 @@ async fn create(State(state): State<AppState>, identity: Identity, Json(input): 
         .bind(agent_project_id).bind(format!("{name} Agent")).bind(identity.user_id).bind(bot_id).execute(&mut *tx).await?;
     sqlx::query("INSERT INTO project_memberships(id,project_id,user_id,role) VALUES($1,$2,$3,'admin')")
         .bind(Uuid::new_v4()).bind(agent_project_id).bind(identity.user_id).execute(&mut *tx).await?;
-    sqlx::query("INSERT INTO bot_memberships(id,bot_id,user_id,role) VALUES($1,$2,$3,'admin')")
-        .bind(Uuid::new_v4()).bind(bot_id).bind(identity.user_id).execute(&mut *tx).await?;
     let row = sqlx::query("SELECT * FROM starkbot_bots($1,'session') WHERE id=$2")
         .bind(identity.credential_id).bind(bot_id).fetch_one(&mut *tx).await?;
     let result = bot_view(&row)?;
@@ -128,6 +126,8 @@ fn encrypt_secret(state: &AppState, vault_id: Uuid, secret_id: Uuid, name: &str,
 }
 
 async fn secrets(State(state): State<AppState>, identity: Identity) -> ApiResult<Json<Value>> {
+    // Account-wide vault inventory: a project-bound key must not read beyond its project.
+    identity.browser()?;
     let mut tx = identity.transaction(&state).await?;
     let rows = sqlx::query("SELECT e.* FROM secret_entries e JOIN secret_vaults v ON v.id=e.vault_id WHERE v.owner_user_id=$1 AND e.revoked_at IS NULL ORDER BY e.name")
         .bind(identity.user_id).fetch_all(&mut *tx).await?;
@@ -200,6 +200,7 @@ async fn grant_vault(identity: &Identity, bot_id: Uuid, tx: &mut sqlx::Transacti
 }
 
 async fn secret_grant(State(state): State<AppState>, identity: Identity, Path(bot_id): Path<Uuid>) -> ApiResult<Json<Value>> {
+    identity.browser()?;
     let mut tx = identity.transaction(&state).await?;
     let row = sqlx::query("SELECT g.id,g.scope,g.expires_at,g.created_at FROM bot_secret_grants g JOIN secret_vaults v ON v.id=g.vault_id WHERE g.bot_id=$1 AND v.owner_user_id=$2 AND g.revoked_at IS NULL")
         .bind(bot_id).bind(identity.user_id).fetch_optional(&mut *tx).await?;

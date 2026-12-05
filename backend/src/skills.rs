@@ -70,6 +70,8 @@ fn skill_view(row: &PgRow) -> ApiResult<Value> {
 }
 
 async fn list(State(state): State<AppState>, identity: Identity) -> ApiResult<Json<Value>> {
+    // Account-wide library: a project-bound key must not read beyond its project.
+    identity.browser()?;
     let mut tx = identity.transaction(&state).await?;
     let rows = sqlx::query(&format!("{SKILL_SELECT} WHERE s.owner_user_id=$1 ORDER BY s.name"))
         .bind(identity.user_id).fetch_all(&mut *tx).await?;
@@ -140,8 +142,8 @@ async fn update(State(state): State<AppState>, identity: Identity, Path(id): Pat
             return Err(ApiError::conflict(format!("you already have a skill named `{name}`")));
         }
         // Re-check every bot where this skill is active; bots are locked in id order.
-        let bots: Vec<Uuid> = sqlx::query_scalar("SELECT bs.bot_id FROM bot_skills bs JOIN bot_memberships m ON m.bot_id=bs.bot_id AND m.user_id=$2 AND m.status='active' AND m.role<>'viewer' WHERE bs.skill_id=$1 AND bs.enabled ORDER BY bs.bot_id")
-            .bind(id).bind(identity.user_id).fetch_all(&mut *tx).await?;
+        let bots: Vec<Uuid> = sqlx::query_scalar("SELECT bs.bot_id FROM bot_skills bs WHERE bs.skill_id=$1 AND bs.enabled AND starkbot_bot_caller_role(bs.bot_id) IN ('admin','member') ORDER BY bs.bot_id")
+            .bind(id).fetch_all(&mut *tx).await?;
         for bot in bots {
             name_conflict(&mut tx, bot, id, &name).await?;
         }
