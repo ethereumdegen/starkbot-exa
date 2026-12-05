@@ -3,7 +3,8 @@ import { date, pretty, type Approval, type ApprovalResolution } from './models';
 import { PlanReviewCard } from './PlanReview';
 import { ErrorNotice } from './state';
 
-/** Run approvals: `propose_plan` gets a plan review card, everything else the exact-action approve/deny row. */
+/** Run approvals: `propose_plan` gets a plan review card, everything else the exact-action approve/deny row
+ *  (`adopt_checkout` with a summary of the uncommitted changes being adopted). */
 export function AgentApprovals({approvals, region, dialog, closeDialog, error, busy, canWrite, run, resolve, openPlan}: {
  approvals: Approval[]; region: RefObject<HTMLElement | null>; dialog: boolean; closeDialog: () => void; error: string; busy: boolean; canWrite: boolean;
  /** Runs a page-level action (busy state + error notice). */
@@ -14,12 +15,25 @@ export function AgentApprovals({approvals, region, dialog, closeDialog, error, b
   {dialog && <header className="agent-approval-header"><h2>Action approvals</h2><button onClick={closeDialog}>Close approvals</button></header>}
   {dialog && <ErrorNotice message={error}/>}
   {approvals.map(approval => approval.tool_call.name === 'propose_plan' ? <PlanReviewCard key={approval.id} approval={approval} canWrite={canWrite} open={() => openPlan(approval)} resolve={resolve}/> : <section className={`approval agent-approval ${approval.status === 'pending' ? 'agent-approval-pending' : ''}`} key={approval.id}>
+   {approval.tool_call.name === 'adopt_checkout' ? <AdoptionSummary approval={approval}/> : <>
    <h3>{approval.status === 'pending' ? 'Approval needed' : `Action approval · ${approval.status}`}</h3>
-   <p><strong>{approval.tool_call.name}</strong> · expires {date(approval.expires_at)}</p>
+   <p><strong>{approval.tool_call.name}</strong> · expires {date(approval.expires_at)}</p></>}
    {approval.tool_call.name === 'publish_repository' && <p>Approves publishing the workspace's <code>app</code> checkout to a new GitHub repository: Git initialization, staging and commit, creation of the repository and push of the exact source snapshot below. Private unless visibility explicitly says public; public makes this source visible to everyone. Provisioning consent does not approve publication.</p>}
    <details open={approval.status === 'pending'}><summary>Exact action details</summary><pre>{pretty(approval.tool_call.arguments)}</pre>{approval.tool_call.name === 'publish_repository' && <><p>Target checkout, workspace and owned publication branch</p><pre>{pretty(approval.binding)}</pre></>}</details>
    {approval.status === 'pending' && canWrite && <div className="inline-actions">{[true, false].map(approved => <button className={approved ? 'primary' : ''} key={String(approved)} disabled={busy} onClick={() => run(() => resolve(approval, {approved}))}>{approved ? 'Approve this exact action' : 'Deny'}</button>)}</div>}
    {approval.status === 'pending' && !canWrite && <p className="muted">A project member with write access must resolve this approval.</p>}
   </section>)}
  </section>;
+}
+
+/** An orphaned checkout (uncommitted changes, no lease holder) this session asks to adopt. */
+function AdoptionSummary({approval}: {approval: Approval}) {
+ const args = approval.tool_call.arguments as {repo?: string; dir?: string; branch?: string | null; files?: {status: string; path: string}[]; files_total?: number; for_call?: {name?: string}};
+ const files = Array.isArray(args.files) ? args.files : [];
+ const total = typeof args.files_total === 'number' ? args.files_total : files.length;
+ return <>
+  <h3>{approval.status === 'pending' ? `Adopt uncommitted changes in ${args.repo ?? args.dir}` : `Adopt uncommitted changes in ${args.repo ?? args.dir} · ${approval.status}`}</h3>
+  <p>Checkout <code>{args.dir}</code>{args.branch ? <> on <code>{args.branch}</code></> : null} has {total} uncommitted change{total === 1 ? '' : 's'} that no session owns (for example restored by a workspace checkpoint). Approving lets this session take the checkout{args.for_call?.name ? <> to run <strong>{args.for_call.name}</strong></> : null}; the agent must then review these changes and either commit them deliberately or discard them. Denying leaves them untouched. Expires {date(approval.expires_at)}.</p>
+  <ul className="agent-adoption-files">{files.map(file => <li key={file.path}><code>{file.status}</code> {file.path}</li>)}{total > files.length && <li className="muted">…and {total - files.length} more</li>}</ul>
+ </>;
 }

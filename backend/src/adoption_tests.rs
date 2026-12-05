@@ -1,0 +1,177 @@
+//! Adopting an orphaned checkout (dirty tree, free lease) only with the user's exact
+//! approval, against real Postgres and the loopback Buildr simulator.
+use super::test_support::Fixture;
+use crate::{runtime::RunRuntime, store::{self,Fence}};
+use axum::http::StatusCode;
+use serde_json::{Value,json};
+use starkbot_agent::{Runtime,ToolAction};
+use starkbot_buildr::testing::FakeBuildr;
+use starkbot_core::{Permission,Policy,ToolCall,ToolResult};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+async fn runtime(f:&Fixture,session:Uuid)->(RunRuntime,Uuid) {
+    let run=Uuid::new_v4();let holder=Uuid::new_v4();
+    f.running_run(session,run,1).await;
+    sqlx::query("UPDATE scheduler_lease SET holder=$1,token=1,run_id=$2,expires_at=now()+interval '5 minutes'")
+        .bind(holder).bind(run).execute(&f.pool).await.unwrap();
+    let row=sqlx::query("SELECT * FROM sessions WHERE id=$1").bind(session).fetch_one(&f.pool).await.unwrap();
+    (RunRuntime::new(f.state.clone(),store::session(&row).unwrap(),Fence{pool:f.runtime.clone(),project_id:f.project_id,run_id:run,holder,token:1}),run)
+}
+/// A session attached to the simulated bot workspace whose project grants every
+/// permission policy can grant, so only the adoption itself needs a human.
+async fn granted_session(f:&mut Fixture,fake:&FakeBuildr)->Uuid {
+    let session=f.session().await;
+    sqlx::query("UPDATE sessions SET policy=$2 WHERE id=$1")
+        .bind(session).bind(serde_json::to_value(Policy::requested()).unwrap()).execute(&f.pool).await.unwrap();
+    f.bind_workspace(session,fake.workspace).await;
+    sqlx::query("INSERT INTO project_settings(project_id,policy) VALUES($1,$2) ON CONFLICT(project_id) DO UPDATE SET policy=EXCLUDED.policy")
+        .bind(f.project_id).bind(serde_json::to_value(Policy::requested()).unwrap()).execute(&f.pool).await.unwrap();
+    f.controller_origin(&fake.url).await;
+    let client=starkbot_buildr::BuildrClient::new(&fake.url,"fixture-key").unwrap();
+    f.state.buildr=Some(client.clone());f.state.executor=Some(starkbot_buildr::ToolExecutor::new(client));
+    session
+}
+/// Clones reclipr through the runtime (lease stays free), then leaves uncommitted changes
+/// behind as a stale workspace checkpoint would: a modified and an untracked file.
+async fn orphaned_checkout(runtime:&RunRuntime,fake:&FakeBuildr) {
+    let cloned=act(runtime,&call("clone","repo_clone",json!({"repo":"ethereumdegen/reclipr"}))).await;
+    assert!(matches!(&cloned,ToolAction::Completed(result) if !result.is_error));
+    std::fs::write(fake.dir("reclipr").join("README.md"),"# resurrected edit\n").unwrap();
+    std::fs::write(fake.dir("reclipr").join("stale.txt"),"left behind\n").unwrap();
+}
+fn call(id:&str,name:&str,arguments:Value)->ToolCall { ToolCall{id:id.into(),name:name.into(),arguments} }
+fn write_notes()->ToolCall { call("w1","write",json!({"repo":"reclipr","path":"NOTES.md","content":"task notes\n"})) }
+async fn act(runtime:&RunRuntime,call:&ToolCall)->ToolAction { runtime.tool(call,&CancellationToken::new()).await.unwrap() }
+fn result(action:ToolAction)->ToolResult {
+    match action { ToolAction::Completed(result)=>result, ToolAction::AwaitingInput(reason)=>panic!("unexpectedly paused: {reason}") }
+}
+async fn lease(f:&Fixture,fake:&FakeBuildr)->Option<Uuid> {
+    sqlx::query_scalar("SELECT lease_session_id FROM workspace_checkouts WHERE workspace_id=$1 AND dir='reclipr'").bind(fake.workspace).fetch_one(&f.pool).await.unwrap()
+}
+async fn resolve(f:&Fixture,run:Uuid,approved:bool) {
+    sqlx::query("UPDATE runs SET status='awaiting_input' WHERE id=$1").bind(run).execute(&f.pool).await.unwrap();
+    let id:Uuid=sqlx::query_scalar("SELECT id FROM approvals WHERE run_id=$1 AND status='pending'").bind(run).fetch_one(&f.pool).await.unwrap();
+    let(status,body)=f.request("POST",&format!("/approvals/{id}/resolve"),Some(&f.key),Some(json!({"approved":approved}))).await;
+    assert_eq!(status,StatusCode::OK,"{body}");
+    sqlx::query("UPDATE runs SET status='running' WHERE id=$1").bind(run).execute(&f.pool).await.unwrap();
+}
+/// The pending adoption request of `run`: it must name the checkout, its files and fingerprint.
+async fn requested(f:&Fixture,run:Uuid)->Value {
+    let tool_call:Value=sqlx::query_scalar("SELECT tool_call FROM approvals WHERE run_id=$1 AND call_id='w1:adopt' AND status='pending'").bind(run).fetch_one(&f.pool).await.unwrap();
+    assert_eq!(tool_call["name"],"adopt_checkout");
+    tool_call["arguments"].clone()
+}
+
+#[test]
+fn checkout_adoption_is_never_granted_by_policy() {
+    assert!(!Policy::requested().allows(&Permission::CheckoutAdoption));
+}
+
+#[tokio::test]
+#[ignore="requires isolated PostgreSQL TEST_DATABASE_URL with CREATEDB/CREATEROLE"]
+async fn approved_adoption_takes_the_lease_and_runs_the_call_with_a_review_notice() {
+    let mut f=Fixture::new().await;let fake=FakeBuildr::start().await;
+    let session=granted_session(&mut f,&fake).await;
+    let(runtime,run)=runtime(&f,session).await;
+    orphaned_checkout(&runtime,&fake).await;
+    // Every policy permission is granted, yet adopting needs the human.
+    assert!(matches!(act(&runtime,&write_notes()).await,ToolAction::AwaitingInput(reason) if reason.contains("adopt")));
+    let request=requested(&f,run).await;
+    assert_eq!(request["repo"],"ethereumdegen/reclipr");assert_eq!(request["dir"],"reclipr");assert_eq!(request["workspace_id"],json!(fake.workspace));
+    assert_eq!(request["files"],json!([{"status":"M","path":"README.md"},{"status":"??","path":"stale.txt"}]));
+    assert_eq!(request["files_total"],2);
+    assert!(request["fingerprint"].as_str().is_some_and(|f| f.len()==64));
+    assert_eq!(request["for_call"],json!({"id":"w1","name":"write"}));
+    let permission:String=sqlx::query_scalar("SELECT permission FROM tool_invocations WHERE run_id=$1 AND call_id='w1:adopt'").bind(run).fetch_one(&f.pool).await.unwrap();
+    assert_eq!(permission,"checkoutadoption");
+    assert!(!fake.dir("reclipr").join("NOTES.md").exists(),"nothing runs before approval");
+    assert_eq!(lease(&f,&fake).await,None);
+    // Waiting again does not request a second approval.
+    assert!(matches!(act(&runtime,&write_notes()).await,ToolAction::AwaitingInput(_)));
+
+    resolve(&f,run,true).await;
+    let wrote=result(act(&runtime,&write_notes()).await);
+    assert!(!wrote.is_error,"{:?}",wrote.content);
+    let adopted=&wrote.content["adopted_checkout"];
+    assert_eq!(adopted["files"],request["files"]);
+    assert!(adopted["notice"].as_str().unwrap().contains("git checkout --"),"{adopted}");
+    assert_eq!(lease(&f,&fake).await,Some(session));
+    assert_eq!(std::fs::read_to_string(fake.dir("reclipr").join("NOTES.md")).unwrap(),"task notes\n");
+    assert_eq!(std::fs::read_to_string(fake.dir("reclipr").join("README.md")).unwrap(),"# resurrected edit\n","adopted changes are kept");
+    let event:Value=sqlx::query_scalar("SELECT data FROM events WHERE run_id=$1 AND kind='checkout_adopted'").bind(run).fetch_one(&f.pool).await.unwrap();
+    assert_eq!(event["repo"],"ethereumdegen/reclipr");assert_eq!(event["dir"],"reclipr");assert_eq!(event["previous"],Value::Null);
+    assert_eq!(event["files"],request["files"]);
+    let status:String=sqlx::query_scalar("SELECT status FROM approvals WHERE run_id=$1 AND call_id='w1:adopt'").bind(run).fetch_one(&f.pool).await.unwrap();
+    assert_eq!(status,"consumed");
+    // The holder keeps working on its now-owned tree without further approvals.
+    let next=result(act(&runtime,&call("w2","write",json!({"repo":"reclipr","path":"MORE.md","content":"x\n"}))).await);
+    assert!(!next.is_error&&next.content.get("adopted_checkout").is_none(),"{:?}",next.content);
+    drop(fake);f.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore="requires isolated PostgreSQL TEST_DATABASE_URL with CREATEDB/CREATEROLE"]
+async fn changes_after_the_request_refuse_adoption_and_keep_the_lease_free() {
+    let mut f=Fixture::new().await;let fake=FakeBuildr::start().await;
+    let session=granted_session(&mut f,&fake).await;
+    let(runtime,run)=runtime(&f,session).await;
+    orphaned_checkout(&runtime,&fake).await;
+    assert!(matches!(act(&runtime,&write_notes()).await,ToolAction::AwaitingInput(_)));
+    requested(&f,run).await;
+    std::fs::write(fake.dir("reclipr").join("stale.txt"),"edited after the request\n").unwrap();
+    resolve(&f,run,true).await;
+    let refused=result(act(&runtime,&write_notes()).await);
+    assert!(refused.is_error);
+    assert!(refused.content["error"].as_str().unwrap().contains("changed since you approved"),"{:?}",refused.content);
+    assert_eq!(lease(&f,&fake).await,None);
+    assert!(!fake.dir("reclipr").join("NOTES.md").exists());
+    let status:String=sqlx::query_scalar("SELECT status FROM approvals WHERE run_id=$1 AND call_id='w1:adopt'").bind(run).fetch_one(&f.pool).await.unwrap();
+    assert_eq!(status,"expired");
+    let adopted:i64=sqlx::query_scalar("SELECT count(*) FROM events WHERE run_id=$1 AND kind='checkout_adopted'").bind(run).fetch_one(&f.pool).await.unwrap();
+    assert_eq!(adopted,0);
+    drop(fake);f.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore="requires isolated PostgreSQL TEST_DATABASE_URL with CREATEDB/CREATEROLE"]
+async fn declined_adoption_changes_nothing_and_explains_why() {
+    let mut f=Fixture::new().await;let fake=FakeBuildr::start().await;
+    let session=granted_session(&mut f,&fake).await;
+    let(runtime,run)=runtime(&f,session).await;
+    orphaned_checkout(&runtime,&fake).await;
+    assert!(matches!(act(&runtime,&write_notes()).await,ToolAction::AwaitingInput(_)));
+    resolve(&f,run,false).await;
+    let declined=result(act(&runtime,&write_notes()).await);
+    assert!(declined.is_error);
+    let message=declined.content["error"].as_str().unwrap();
+    assert!(message.contains("declined") && message.contains("stay as they are"),"{message}");
+    assert_eq!(lease(&f,&fake).await,None);
+    assert!(!fake.dir("reclipr").join("NOTES.md").exists());
+    assert_eq!(std::fs::read_to_string(fake.dir("reclipr").join("README.md")).unwrap(),"# resurrected edit\n");
+    // The adoption request is no model tool call: no transcript entry belongs to it.
+    let entries:i64=sqlx::query_scalar("SELECT count(*) FROM messages WHERE session_id=$1 AND message->>'tool_call_id'='w1:adopt'").bind(session).fetch_one(&f.pool).await.unwrap();
+    assert_eq!(entries,0);
+    let journal:String=sqlx::query_scalar("SELECT state FROM tool_invocations WHERE run_id=$1 AND call_id='w1'").bind(run).fetch_one(&f.pool).await.unwrap();
+    assert_eq!(journal,"completed");
+    drop(fake);f.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore="requires isolated PostgreSQL TEST_DATABASE_URL with CREATEDB/CREATEROLE"]
+async fn a_lease_held_by_another_session_is_refused_without_an_adoption_request() {
+    let mut f=Fixture::new().await;let fake=FakeBuildr::start().await;
+    let holder=f.session().await;
+    let session=granted_session(&mut f,&fake).await;
+    let(runtime,run)=runtime(&f,session).await;
+    orphaned_checkout(&runtime,&fake).await;
+    sqlx::query("UPDATE workspace_checkouts SET lease_session_id=$2 WHERE workspace_id=$1 AND dir='reclipr'")
+        .bind(fake.workspace).bind(holder).execute(&f.pool).await.unwrap();
+    let refused=result(act(&runtime,&write_notes()).await);
+    assert!(refused.is_error);
+    assert!(refused.content["error"].as_str().unwrap().contains(&holder.to_string()),"{:?}",refused.content);
+    let approvals:i64=sqlx::query_scalar("SELECT count(*) FROM approvals WHERE run_id=$1").bind(run).fetch_one(&f.pool).await.unwrap();
+    assert_eq!(approvals,0);
+    assert_eq!(lease(&f,&fake).await,Some(holder));
+    drop(fake);f.cleanup().await;
+}

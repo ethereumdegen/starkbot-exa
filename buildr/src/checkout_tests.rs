@@ -726,3 +726,33 @@ async fn pull_request_opens_only_this_sessions_pushed_branch_idempotently() {
     assert!(refused.content["error"].as_str().unwrap().contains("No commits between main"), "{:?}", refused.content);
     assert_eq!(refused.content["status"], 502);
 }
+
+#[tokio::test]
+async fn lease_targets_and_change_fingerprints_identify_orphaned_trees() {
+    let fresh = session(Some(Uuid::new_v4()), vec![checkout("ethereumdegen/reclipr", "reclipr", None)]);
+    let target = |name: &str, arguments: Value| ToolExecutor::lease_target(&tool(name, arguments), &fresh).map(|c| c.dir.clone());
+    for (name, arguments) in [("write", json!({"repo":"reclipr","path":"a","content":"b"})), ("bash", json!({"repo":"reclipr","cmd":"ls"})), ("git", json!({"repo":"reclipr","op":"commit","message":"m"}))] {
+        assert_eq!(target(name, arguments), Some("reclipr".into()), "{name}");
+    }
+    for (name, arguments) in [("read", json!({"repo":"reclipr","path":"a"})), ("git", json!({"repo":"reclipr","op":"log"})), ("git", json!({"repo":"reclipr","op":"push"})), ("pull_request", json!({"repo":"reclipr","title":"t"}))] {
+        assert_eq!(target(name, arguments), None, "{name}");
+    }
+
+    let fake = FakeBuildr::start().await;
+    fake.seed_checkout("ethereumdegen/reclipr", "reclipr");
+    let executor = executor(&fake);
+    let reclipr = checkout("ethereumdegen/reclipr", "reclipr", None);
+    let clean = executor.checkout_changes(fake.workspace, &reclipr).await.unwrap();
+    assert_eq!((clean["clean"].clone(), clean["files"].clone()), (json!(true), json!([])));
+    std::fs::write(fake.dir("reclipr").join("README.md"), "edited\n").unwrap();
+    std::fs::write(fake.dir("reclipr").join("new.txt"), "one\n").unwrap();
+    let dirty = executor.checkout_changes(fake.workspace, &reclipr).await.unwrap();
+    assert_eq!(dirty["clean"], false);
+    assert_eq!(dirty["files"], json!([{"status":"M","path":"README.md"},{"status":"??","path":"new.txt"}]));
+    assert_ne!(dirty["fingerprint"], clean["fingerprint"]);
+    assert_eq!(executor.checkout_changes(fake.workspace, &reclipr).await.unwrap()["fingerprint"], dirty["fingerprint"], "stable while unchanged");
+    // Untracked contents count, not just their names.
+    std::fs::write(fake.dir("reclipr").join("new.txt"), "two\n").unwrap();
+    assert_ne!(executor.checkout_changes(fake.workspace, &reclipr).await.unwrap()["fingerprint"], dirty["fingerprint"]);
+    assert!(fake.requests_to("POST", "/git").is_empty(), "inspection is read-only");
+}

@@ -95,6 +95,7 @@
 .agent-approval:not(.agent-approval-pending) { border-color: var(--line); }
 .agent-approval h3 { font-size: .9rem; margin-bottom: .4rem; }
 .agent-approval > p { color: var(--muted); font-size: .75rem; margin-bottom: .4rem; overflow-wrap: anywhere; }
+.agent-adoption-files { margin: 0 0 .6rem; padding-left: 1.1rem; max-height: 14rem; overflow: auto; font-size: .75rem; overflow-wrap: anywhere; }
 .agent-approval .inline-actions { margin-bottom: 0; }
 .agent-queued { margin: 1.5rem 0; border-top: 1px solid var(--line); padding-top: 1rem; }
 .agent-queued h2 { font-size: .78rem; color: var(--muted); }

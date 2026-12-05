@@ -188,6 +188,44 @@ def tree_state(root, a):
     result['default_branch'] = local[0] if len(local) == 1 else None
     return result
 
+def changes_state(root, a):
+    # Read-only inventory of a checkout's uncommitted changes for an adoption approval:
+    # bounded entries plus a fingerprint over the full status, tracked diff, untracked
+    # file contents and HEAD, so any change between request and approval is detected.
+    # input=b'' keeps git output as bytes (paths and diffs need not be UTF-8).
+    result = verify(root, {'repo': a['repo']})
+    status = git('status', '--porcelain=v1', '-z', '--untracked-files=all', input=b'')
+    head = git('rev-parse', '--verify', '--quiet', 'HEAD', input=b'')
+    diff = git('diff', '--no-ext-diff', '--no-textconv', '--binary', 'HEAD', input=b'')
+    if status.returncode or diff.returncode:
+        refuse('status_failed', 'could not inspect the working tree')
+    digest = hashlib.sha256()
+    for label, data in ((b'head', head.stdout), (b'status', status.stdout), (b'diff', diff.stdout)):
+        digest.update(label + b'\0' + str(len(data)).encode() + b'\0' + data)
+    fields = status.stdout.split(b'\0')
+    entries, untracked, index = [], [], 0
+    while index < len(fields) and len(fields[index]) > 3:
+        code, path = fields[index][:2].decode('ascii', 'replace'), fields[index][3:]
+        index += 2 if code[0] in 'RC' else 1
+        entries.append({'status': code.strip(), 'path': path.decode('utf-8', 'replace')})
+        if code == '??':
+            untracked.append(path)
+    for path in sorted(untracked):
+        info = os.lstat(path)
+        digest.update(b'untracked\0' + path + b'\0' + str(info.st_mode).encode() + b'\0')
+        if stat.S_ISREG(info.st_mode):
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, 'rb') as handle:
+                for chunk in iter(lambda: handle.read(1 << 20), b''):
+                    digest.update(chunk)
+        elif stat.S_ISLNK(info.st_mode):
+            digest.update(os.readlink(path))
+    result['clean'] = not entries
+    result['files'] = entries[:200]
+    result['files_total'] = len(entries)
+    result['fingerprint'] = digest.hexdigest()
+    return result
+
 def switch_branch(root, a):
     # Hand a clean shared tree to the next lease holder. Never creates, resets or
     # discards anything: refuses unless the tree is clean and the branch exists.
@@ -442,6 +480,8 @@ def run(q):
             return result
         if op == 'tree':
             return tree_state(root, a)
+        if op == 'changes':
+            return changes_state(root, a)
         if op == 'switch':
             return switch_branch(root, a)
         if op == 'skills':

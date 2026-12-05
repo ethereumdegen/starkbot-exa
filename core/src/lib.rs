@@ -51,6 +51,9 @@ pub enum Permission {
     PublicPreview,
     /// A proposed plan leaving plan mode. Never allowed by policy: always needs a human.
     PlanApproval,
+    /// Taking the working-tree lease of an orphaned checkout (dirty tree, no holder),
+    /// thereby owning changes nobody in this session made. Never allowed by policy.
+    CheckoutAdoption,
 }
 impl Policy {
     /// Requested defaults for a new session; organization policy is still enforced at execution.
@@ -72,7 +75,7 @@ impl Policy {
             Permission::Publish => self.allow_publish,
             Permission::RepositoryPublish => self.allow_shell && self.allow_write && self.allow_publish,
             Permission::PublicPreview => self.allow_public_preview,
-            Permission::PlanApproval => false,
+            Permission::PlanApproval | Permission::CheckoutAdoption => false,
         }
     }
 }

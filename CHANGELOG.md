@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Adopt orphaned checkouts with approval
+
+- A checkout with uncommitted changes but no lease holder (for example edits resurrected when Buildr restored a stale checkpoint on wake) no longer blocks every mutating call. The call pauses for an exact-action approval of the new `CheckoutAdoption` permission, which policy never grants: the card ("Adopt uncommitted changes in <repo>") lists the changed files, and the binding carries a fingerprint of HEAD, status, tracked diff and untracked contents from a read-only helper op.
+- On approval the runtime re-checks in its fenced transaction that the lease is still free and the fingerprint unchanged (otherwise "changed since you approved; review again" and the lease stays free), takes the lease for the session, emits `checkout_adopted {repo, dir, files, previous: null}` and runs the original call; its result includes `adopted_checkout` telling the agent to review the changes and commit or discard them deliberately. Denial completes the call with an error and changes nothing. Leases held by another session are still refused, naming the holder. The run prompt explains adoption in one line.
+- Tests: real-Postgres adoption flows (approve, fingerprint drift, deny, held lease, full policy still asking), helper fingerprint and lease-target unit coverage.
+
 ### Agent run budget, pull requests and work guidance
 
 - Run budget is configurable: `STARKBOT_MAX_TURNS` (default **100**, was a fixed 40; 1–128) and `STARKBOT_CONTEXT_BYTES` (default **524288**, was 196608; 4096–4194304). Invalid values fail startup naming the variable. A live run had hit the 40-turn limit after four compactions of a ~175 KB context.

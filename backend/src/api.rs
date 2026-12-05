@@ -752,7 +752,9 @@ pub async fn resolve(
             .await
             .map_err(|_| ApiError::unavailable("could not persist session update"))?;
     }
-    if !approved {
+    // An adoption approval belongs to no model tool call: the resumed run completes the
+    // waiting original call with the outcome instead of a transcript entry here.
+    if !approved && call.name != crate::runtime::ADOPTION_TOOL {
         let result = ToolResult::error(crate::runtime::denial_message(
             &call.name,
             !expired,

@@ -611,6 +611,28 @@ impl ToolExecutor {
         self.client.checkout_binding(id, checkout, None).await?;
         Ok((checkout.dir.clone(), checkout))
     }
+    /// The recorded checkout whose working-tree lease `call` would take: file writes,
+    /// shell, and git commit (or pull/push once the session's branch exists). The
+    /// runtime asks the user to adopt it first when that lease is free but the tree is
+    /// dirty (an orphaned checkout).
+    pub fn lease_target<'a>(call: &ToolCall, context: &'a ToolContext) -> Option<&'a Checkout> {
+        let requested = call.arguments.get("repo").and_then(Value::as_str);
+        let checkout = resolve_checkout(requested, context).ok()?;
+        let leases = match call.name.as_str() {
+            "write" | "edit" | "bash" | "build" | "test" | "serve" => true,
+            "git" => match call.arguments["op"].as_str() {
+                Some("commit") => true,
+                Some("pull" | "push") => checkout.branch.is_some(),
+                _ => false,
+            },
+            _ => false,
+        };
+        leases.then_some(checkout)
+    }
+    /// Read-only inventory and fingerprint of a checkout's uncommitted changes.
+    pub async fn checkout_changes(&self, id: Uuid, checkout: &Checkout) -> Result<Value> {
+        self.client.checkout_changes(id, checkout).await
+    }
     /// Verified directory of the resolved checkout for a mutating call. A checkout's
     /// working tree is shared by the workspace's sessions, so this session must hold
     /// its lease: a free lease is taken; another holder's lease transfers only when
@@ -670,7 +692,7 @@ impl ToolExecutor {
                     checkout.dir
                 ),
                 None => bail!(
-                    "checkout {label} (dir {}) has uncommitted changes made outside any working-tree lease; inspect them (read tools see the current tree) and have them committed or discarded before mutating",
+                    "checkout {label} (dir {}) has uncommitted changes made outside any working-tree lease, which appeared after the user's adoption check; repeat the call to request the user's approval to adopt them (read tools see the current tree)",
                     checkout.dir
                 ),
             }

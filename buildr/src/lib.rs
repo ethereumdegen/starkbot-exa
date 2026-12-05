@@ -347,6 +347,30 @@ impl BuildrClient {
         }
         Ok(data)
     }
+    /// Read-only inventory of a checkout's uncommitted changes for an adoption
+    /// approval: `clean`, up to 200 `files` (`status`, `path`), `files_total`, and a
+    /// `fingerprint` over HEAD, the full status, the tracked diff and untracked contents.
+    pub async fn checkout_changes(
+        &self,
+        id: Uuid,
+        checkout: &starkbot_core::Checkout,
+    ) -> Result<Value> {
+        let repo = git_repo(checkout)?;
+        self.checkout_present(id, checkout).await?;
+        let data = self
+            .checkout_helper(id, &checkout.dir, "changes", serde_json::json!({"repo":repo}), false)
+            .await?;
+        let fingerprint = data["fingerprint"].as_str().unwrap_or_default();
+        if data["repo"] != repo
+            || !data["clean"].is_boolean()
+            || !data["files"].is_array()
+            || fingerprint.len() != 64
+            || !fingerprint.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            bail!("remote project verification binding mismatch");
+        }
+        Ok(data)
+    }
     /// Switch a clean checkout to an existing local `branch`; the helper re-verifies
     /// origin and cleanliness first and never creates, resets or discards anything.
     pub(crate) async fn switch_checkout(

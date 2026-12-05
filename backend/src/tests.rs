@@ -21,6 +21,8 @@ mod test_support;
 mod publication_tests;
 #[path = "checkout_tests.rs"]
 mod checkout_tests;
+#[path = "adoption_tests.rs"]
+mod adoption_tests;
 #[path = "bot_workspace_tests.rs"]
 mod bot_workspace_tests;
 #[path = "eval_run_tests.rs"]

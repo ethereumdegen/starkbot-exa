@@ -50,6 +50,27 @@ pub(crate) fn denial_message(tool: &str, denied: bool, note: Option<&str>) -> St
         (false, false, _) => "Exact-action approval expired; action was not executed. Do not repeat this action without new owner input.".into(),
     }
 }
+/// Synthetic tool name of an orphaned-checkout adoption approval (`<call-id>:adopt`).
+pub(crate) const ADOPTION_TOOL: &str = "adopt_checkout";
+/// Orphaned-checkout gate outcome for one lease-taking call.
+enum Adoption {
+    Proceed,
+    /// The lease was adopted for this call; the notice joins its tool result.
+    Adopted(Value),
+    Stop(ToolAction),
+}
+/// Tells the agent it now owns pre-existing uncommitted changes.
+fn with_adoption(mut result: ToolResult, notice: &Option<Value>) -> ToolResult {
+    if let Some(notice) = notice {
+        match result.content.as_object_mut() {
+            Some(object) => {
+                object.insert("adopted_checkout".into(), notice.clone());
+            }
+            None => result.content = json!({"result":result.content,"adopted_checkout":notice}),
+        }
+    }
+    result
+}
 pub struct RunRuntime {
     pub state: AppState,
     pub session: Session,
@@ -108,6 +129,166 @@ impl RunRuntime {
     pub(crate) async fn binding(&self) -> Result<ToolContext> {
         let mut tx = self.fence.transaction().await?;
         store::tool_context(&mut tx, self.session.id, self.fence.run_id).await
+    }
+    /// Orphaned-checkout adoption: a lease-taking call whose target checkout has a free
+    /// lease but a dirty tree (changes nobody owns, e.g. restored by a stale workspace
+    /// checkpoint) waits for the user's exact approval to adopt them. Never granted by
+    /// policy. Approval is re-verified in the fenced transaction (lease still free,
+    /// fingerprint unchanged) before the lease is taken for this session.
+    async fn adoption_gate(&self, call: &ToolCall, context: &ToolContext, permission: &Permission, digest: &str) -> Result<Adoption> {
+        let (Some(executor), Some(workspace)) = (self.state.executor.as_ref(), context.workspace_id) else {
+            return Ok(Adoption::Proceed);
+        };
+        let Some(checkout) = ToolExecutor::lease_target(call, context) else { return Ok(Adoption::Proceed) };
+        let Some(label) = checkout.repo.clone() else { return Ok(Adoption::Proceed) };
+        let held_by_me = checkout.lease_session_id == Some(self.session.id);
+        if checkout.lease_session_id.is_some() && !held_by_me {
+            return Ok(Adoption::Proceed);
+        }
+        let run = self.fence.run_id;
+        let adopt_id = format!("{}:adopt", call.id);
+        let approval = {
+            let mut tx = self.fence.transaction().await?;
+            let state: Option<String> = sqlx::query_scalar("SELECT state FROM tool_invocations WHERE run_id=$1 AND call_id=$2")
+                .bind(run).bind(&call.id).fetch_optional(&mut *tx).await?;
+            if state.is_some_and(|state| state != "prepared") {
+                return Ok(Adoption::Proceed);
+            }
+            if held_by_me {
+                // Adopted for this very call before a later pause (e.g. its own approval):
+                // the tool result still carries the adoption notice.
+                let notice: Option<Value> = sqlx::query_scalar("SELECT result->'content' FROM tool_invocations WHERE run_id=$1 AND call_id=$2 AND state='completed' AND result->'content'->>'adopted'='true'")
+                    .bind(run).bind(&adopt_id).fetch_optional(&mut *tx).await?;
+                return Ok(notice.map_or(Adoption::Proceed, Adoption::Adopted));
+            }
+            let transition: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM session_publications WHERE session_id=$1 AND state->>'stage'<>'succeeded')")
+                .bind(self.session.id).fetch_one(&mut *tx).await?;
+            if transition || store::has_unresolved(&mut tx, self.session.id, Some(run), Some(&call.id)).await? {
+                return Ok(Adoption::Proceed);
+            }
+            sqlx::query("SELECT * FROM approvals WHERE run_id=$1 AND call_id=$2")
+                .bind(run).bind(&adopt_id).fetch_optional(&mut *tx).await?
+        };
+        let declined = |reason: &str| ToolResult::error(format!(
+            "{reason} The uncommitted changes in checkout {label} (dir {}) stay as they are and this call was not executed. Do not work around it; tell the user the checkout needs their decision (approve adopting the changes, or have them committed or discarded).",
+            checkout.dir
+        ));
+        let Some(row) = approval else {
+            // Read-only inventory; failures fall through so the tool reports them.
+            let Ok(changes) = executor.checkout_changes(workspace, checkout).await else { return Ok(Adoption::Proceed) };
+            if changes["clean"] == true {
+                return Ok(Adoption::Proceed);
+            }
+            let files: Vec<Value> = changes["files"].as_array().into_iter().flatten().take(200)
+                .map(|entry| json!({"status":store::truncate(entry["status"].as_str().unwrap_or(""), 4),"path":store::truncate(entry["path"].as_str().unwrap_or(""), 500)}))
+                .collect();
+            let adoption = ToolCall { id: adopt_id, name: ADOPTION_TOOL.into(), arguments: json!({
+                "repo":label,"dir":checkout.dir,"workspace_id":workspace,
+                "branch":changes["branch"].as_str().map(|branch| store::truncate(branch, 255)),
+                "files":files,"files_total":changes["files_total"].as_u64().unwrap_or(files.len() as u64),
+                "fingerprint":changes["fingerprint"],"for_call":{"id":call.id,"name":call.name},
+            })};
+            let mut tx = self.fence.transaction().await?;
+            if !store::run_authorized(&mut tx, run).await? {
+                bail!("initiating authority or integration was revoked before tool dispatch");
+            }
+            // The original call is journaled too, so its eventual outcome is recorded.
+            sqlx::query("INSERT INTO tool_invocations(run_id,call_id,call,digest,permission,state,fence) VALUES($1,$2,$3,$4,$5,'prepared',$6) ON CONFLICT DO NOTHING")
+                .bind(run).bind(&call.id).bind(serde_json::to_value(call)?).bind(digest).bind(format!("{permission:?}").to_lowercase()).bind(self.fence.token).execute(&mut *tx).await?;
+            let adoption_permission = format!("{:?}", Permission::CheckoutAdoption).to_lowercase();
+            sqlx::query("INSERT INTO tool_invocations(run_id,call_id,call,digest,permission,state,fence) VALUES($1,$2,$3,$4,$5,'prepared',$6)")
+                .bind(run).bind(&adoption.id).bind(serde_json::to_value(&adoption)?).bind(store::digest(&serde_json::to_value(&adoption)?)?)
+                .bind(&adoption_permission).bind(self.fence.token).execute(&mut *tx).await?;
+            let binding = store::approval_binding(&mut tx, run, context, &adoption).await?;
+            let approval_digest = store::digest(&json!({"call":adoption,"binding":binding}))?;
+            let id = Uuid::new_v4();
+            sqlx::query("INSERT INTO approvals(id,run_id,call_id,tool_call,digest,binding,status,expires_at) VALUES($1,$2,$3,$4,$5,$6,'pending',clock_timestamp()+interval '30 minutes')")
+                .bind(id).bind(run).bind(&adoption.id).bind(serde_json::to_value(&adoption)?).bind(approval_digest).bind(binding).execute(&mut *tx).await?;
+            store::append_event(&mut tx, run, "approval_requested", store::sanitize(&json!({"approval_id":id,"tool_call":adoption,"permission":adoption_permission}), &self.state.config)).await?;
+            tx.commit().await?;
+            return Ok(Adoption::Stop(ToolAction::AwaitingInput(format!(
+                "Awaiting the user's approval to adopt {} uncommitted change(s) in checkout {label} that no session owns; the call continues after approval.",
+                adoption.arguments["files_total"]
+            ))));
+        };
+        let approval_id: Uuid = row.try_get("id")?;
+        let status: String = row.try_get("status")?;
+        let expired = row.try_get::<chrono::DateTime<chrono::Utc>, _>("expires_at")? <= chrono::Utc::now();
+        let adoption: ToolCall = serde_json::from_value(row.try_get("tool_call")?)?;
+        match status.as_str() {
+            "pending" if !expired => {
+                return Ok(Adoption::Stop(ToolAction::AwaitingInput(format!(
+                    "Awaiting the user's approval to adopt the uncommitted changes in checkout {label}."
+                ))));
+            }
+            "denied" => {
+                let note = row.try_get::<Option<String>, _>("note")?.map(|note| format!(" Owner note: {note}.")).unwrap_or_default();
+                return self.refuse_adoption(call, &adoption.id, approval_id, "adoption declined", declined(&format!("The user declined adopting these changes.{note}"))).await;
+            }
+            "approved" => {}
+            "consumed" => return self.refuse_adoption(call, &adoption.id, approval_id, "adoption already used", declined("This adoption approval was already used and the lease has since been released; repeat the call to ask again.")).await,
+            _ => return self.refuse_adoption(call, &adoption.id, approval_id, "adoption approval expired", declined("The adoption approval expired before it was granted; repeat the call to ask again.")).await,
+        }
+        let authorized = {
+            let mut tx = self.fence.transaction().await?;
+            let approver = store::actor_authorized(&mut tx, self.session.project_id, row.try_get("resolved_by")?,
+                row.try_get("approver_membership_id")?, row.try_get("approver_membership_version")?,
+                row.try_get("approver_credential_id")?, row.try_get::<Option<String>, _>("approver_credential_kind")?.as_deref()).await?;
+            let binding = store::approval_binding(&mut tx, run, context, &adoption).await?;
+            approver && !expired && row.try_get::<String, _>("digest")? == store::digest(&json!({"call":adoption,"binding":binding}))?
+        };
+        if !authorized {
+            return self.refuse_adoption(call, &adoption.id, approval_id, "adoption approval no longer valid", declined("The adoption approval expired or its approver or binding changed; repeat the call to ask again.")).await;
+        }
+        let changed = || declined(&format!(
+            "The checkout changed since you approved (its uncommitted changes differ from the approved fingerprint, or another session took its lease); nothing was adopted. Review again: repeat the call to request a new approval for checkout {label}."
+        ));
+        let Ok(changes) = executor.checkout_changes(workspace, checkout).await else {
+            return self.refuse_adoption(call, &adoption.id, approval_id, "checkout could not be re-inspected", changed()).await;
+        };
+        let mut tx = self.fence.transaction().await?;
+        let still_approved: Option<String> = sqlx::query_scalar("SELECT status FROM approvals WHERE id=$1 FOR UPDATE")
+            .bind(approval_id).fetch_optional(&mut *tx).await?;
+        let bound: Option<Uuid> = sqlx::query_scalar("SELECT workspace_id FROM sessions WHERE id=$1 FOR UPDATE")
+            .bind(self.session.id).fetch_one(&mut *tx).await?;
+        let lease: Option<Option<Uuid>> = sqlx::query_scalar("SELECT lease_session_id FROM workspace_checkouts WHERE workspace_id=$1 AND dir=$2 AND repo=$3 FOR UPDATE")
+            .bind(workspace).bind(&checkout.dir).bind(&label).fetch_optional(&mut *tx).await?;
+        let unchanged = still_approved.as_deref() == Some("approved")
+            && bound == Some(workspace)
+            && lease == Some(None)
+            && changes["clean"] == false
+            && changes["fingerprint"] == adoption.arguments["fingerprint"]
+            && !store::workspace_busy(&mut tx, workspace, run).await?;
+        if !unchanged {
+            drop(tx);
+            return self.refuse_adoption(call, &adoption.id, approval_id, "checkout changed since approval", changed()).await;
+        }
+        sqlx::query("UPDATE workspace_checkouts SET lease_session_id=$3 WHERE workspace_id=$1 AND dir=$2 AND lease_session_id IS NULL")
+            .bind(workspace).bind(&checkout.dir).bind(self.session.id).execute(&mut *tx).await?;
+        sqlx::query("UPDATE approvals SET status='consumed' WHERE id=$1").bind(approval_id).execute(&mut *tx).await?;
+        let files = adoption.arguments["files"].clone();
+        let notice = json!({
+            "adopted":true,"repo":label,"dir":checkout.dir,"files":files,"files_total":adoption.arguments["files_total"],
+            "notice":format!("With the user's approval this session now holds checkout {label} (dir {}) together with pre-existing uncommitted changes it did not make (listed in files). Review them (git diff, read) before committing: commit them deliberately if they belong to the task, or discard them with bash `git checkout -- <paths>` (deleting untracked files) if they do not.", checkout.dir),
+        });
+        sqlx::query("UPDATE tool_invocations SET state='completed',result=$3 WHERE run_id=$1 AND call_id=$2")
+            .bind(run).bind(&adoption.id).bind(serde_json::to_value(ToolResult::success(notice.clone()))?).execute(&mut *tx).await?;
+        store::append_event(&mut tx, run, "checkout_adopted", json!({
+            "tool_call_id":call.id,"approval_id":approval_id,"workspace_id":workspace,"repo":label,"dir":checkout.dir,
+            "files":files,"files_total":adoption.arguments["files_total"],"fingerprint":adoption.arguments["fingerprint"],"previous":null,
+        })).await?;
+        tx.commit().await?;
+        Ok(Adoption::Adopted(notice))
+    }
+    /// Ends an adoption request without adopting: the approval can no longer be used,
+    /// and the original call completes with `result`; the lease stays as it is.
+    async fn refuse_adoption(&self, call: &ToolCall, adoption_id: &str, approval_id: Uuid, reason: &str, result: ToolResult) -> Result<Adoption> {
+        let mut tx = self.fence.transaction().await?;
+        sqlx::query("UPDATE approvals SET status='expired' WHERE id=$1 AND status IN ('pending','approved')").bind(approval_id).execute(&mut *tx).await?;
+        sqlx::query("UPDATE tool_invocations SET state='completed',result=$3 WHERE run_id=$1 AND call_id=$2")
+            .bind(self.fence.run_id).bind(adoption_id).bind(serde_json::to_value(ToolResult::error(reason))?).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(Adoption::Stop(self.complete(call, result).await?))
     }
     async fn complete(&self, call: &ToolCall, mut result: ToolResult) -> Result<ToolAction> {
         if self.state.shutdown.is_cancelled() {
@@ -412,8 +593,20 @@ impl Runtime for RunRuntime {
                 "Plan mode is read-only: this action is unavailable until the user approves a plan. Continue exploring and submit the plan with propose_plan.",
             )));
         }
-        let context = self.binding().await?;
+        let mut context = self.binding().await?;
         let digest = store::digest(&serde_json::to_value(call)?)?;
+        let adopted = if backend_tool {
+            None
+        } else {
+            match self.adoption_gate(call, &context, &permission, &digest).await? {
+                Adoption::Proceed => None,
+                Adoption::Stop(action) => return Ok(action),
+                Adoption::Adopted(notice) => {
+                    context = self.binding().await?;
+                    Some(notice)
+                }
+            }
+        };
         let mut tx = self.fence.transaction().await?;
         let transition: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM session_publications WHERE session_id=$1 AND state->>'stage'<>'succeeded')")
@@ -625,7 +818,7 @@ impl Runtime for RunRuntime {
             cancel: cancel.clone(),
         };
         match executor.execute(call, &context, cancel, &sink).await {
-            Ok(result) => self.complete(call, result).await,
+            Ok(result) => self.complete(call, with_adoption(result, &adopted)).await,
             Err(error) => {
                 let saved = sink.checkpoint_state().await?;
                 let created = saved.as_ref().is_some_and(|v| v["phase"] == "created");
@@ -662,7 +855,7 @@ impl Runtime for RunRuntime {
                 }) {
                     result.disposition = Some("blocked_dependency".into());
                 }
-                self.complete(call, result).await
+                self.complete(call, with_adoption(result, &adopted)).await
             }
         }
     }
