@@ -23,7 +23,8 @@
 //! proves the command never launched. Every mutating dispatch is
 //! preceded by a checkpoint. HTTP requests have no redirects/proxies, a 150-second
 //! deadline, and a 1 MiB response cap; only effect-free requests answered 502/503/504
-//! are retried (twice, after 0.5 s and 1.5 s), never a mutation. No external URL fetch tool is
+//! are retried (twice, after 0.5 s and 1.5 s), never a mutation. A 504 HTML page that
+//! App Platform substituted for a 5xx is judged by its `x-do-orig-status`. No external URL fetch tool is
 //! exposed; approved remote shell may use its own network authority explicitly.
 mod tools;
 pub use tools::{RemoteEvents, ToolExecutor, approval_target, repo_scoped, resolve_checkout, targeted_checkout, valid_repo};
@@ -213,7 +214,19 @@ impl BuildrClient {
                 format!("request transport failed: {}", e.without_url()),
             )
         })?;
-        let status = response.status();
+        // DigitalOcean App Platform replaces any 5xx response of an app with its own HTML
+        // page and status 504, dropping the body; only `x-do-orig-status` keeps the status.
+        // The original status classifies the failure (and effect-free retries).
+        let replaced = (response.status() == reqwest::StatusCode::GATEWAY_TIMEOUT
+            && response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| value.trim_start().starts_with("text/html")))
+        .then(|| response.headers().get("x-do-orig-status")?.to_str().ok()?.trim().parse::<u16>().ok())
+        .flatten()
+        .and_then(|code| reqwest::StatusCode::from_u16(code).ok());
+        let status = replaced.unwrap_or(response.status());
         let mut response = response;
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(|e| {
@@ -228,10 +241,18 @@ impl BuildrClient {
             bytes.extend_from_slice(&chunk);
         }
         if !status.is_success() {
-            let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            let value: Value = if replaced.is_some() {
+                Value::Null
+            } else {
+                serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+            };
             let message = value["error"]
                 .as_str()
-                .unwrap_or("Buildr rejected request")
+                .unwrap_or(if replaced.is_some() {
+                    "App Platform replaced the response body"
+                } else {
+                    "Buildr rejected request"
+                })
                 .replace(&self.token, "[REDACTED]");
             // Current Buildr workspace_ops::run encodes an upstream execution
             // timeout as HTTP 400 without a machine code. That is not a refusal:

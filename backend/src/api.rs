@@ -1149,19 +1149,24 @@ pub async fn reconcile(
         .map_err(|_| ApiError::unavailable("could not inspect unresolved file mutations"))?;
     read_tx.commit().await?;
     let mut observed = Vec::with_capacity(stale.len());
-    for item in stale.into_iter().filter(|item| Some(item.workspace_id) == session.workspace_id && item.checkout.is_some()) {
+    // A hibernated workspace needs no read-back (nor wake): its file mutations settle
+    // without one. Only job rows below need the workspace verified.
+    for item in stale.into_iter().filter(|item| Some(item.workspace_id) == session.workspace_id) {
         let client = state.buildr.as_ref().ok_or_else(|| {
             ApiError::unavailable("Buildr is required to read unresolved file mutations back")
         })?;
-        let file = crate::settle::observe(&starkbot_buildr::ToolExecutor::new(client.clone()), &item)
-            .await
-            .map_err(|e| {
-                ApiError::new(
+        let file = match crate::settle::observe(&starkbot_buildr::ToolExecutor::new(client.clone()), &item).await {
+            Ok(file) => file,
+            // Its checkout can no longer be told: it stays unresolved (remaining_uncertainty).
+            Err(_) if item.checkout.is_none() => continue,
+            Err(e) => {
+                return Err(ApiError::new(
                     StatusCode::BAD_GATEWAY,
                     "file_reconciliation_failed",
                     store::redact_text(&format!("could not read back {} of call {}: {e}", item.call.name, item.call.id), &state.config),
-                )
-            })?;
+                ));
+            }
+        };
         observed.push((item, file));
     }
     let mut evidence = Vec::with_capacity(rows.len());

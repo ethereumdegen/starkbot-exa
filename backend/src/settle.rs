@@ -81,13 +81,23 @@ pub(crate) async fn stale(tx: &mut Transaction<'_, Postgres>, scope: &Scope) -> 
     Ok(found)
 }
 
-/// Read the file of `stale` back (read-only; no transaction may be held).
+/// Why a settlement had no read-back: a hibernated workspace (checkpointed and stopped)
+/// runs no helper, so an ended run's unconfirmed mutation is no longer in flight.
+const HIBERNATED: &str = "workspace hibernated after the run ended";
+
+/// The file state of `stale` (read-only; no transaction may be held): read back, or,
+/// when its workspace is hibernated, `unknown` with no read-back and `reason`, so a
+/// settlement never wakes the workspace (that costs compute and needs approval).
 pub(crate) async fn observe(executor: &ToolExecutor, stale: &Stale) -> Result<Value> {
+    let workspace = executor.workspace_status(stale.workspace_id).await?;
+    if workspace["status"] == "hibernated" {
+        return Ok(json!({"path":stale.call.arguments["path"],"sha256":null,"bytes":null,"state":"unknown","reason":HIBERNATED}));
+    }
     let checkout = stale.checkout.as_ref().context("the checkout this call wrote to can no longer be determined")?;
     executor.file_state(stale.workspace_id, checkout, &stale.call).await
 }
 
-/// Record the settlement of `stale` from its read-back `observed` state, only if it is
+/// Record the settlement of `stale` from its `observed` state, only if it is
 /// still unresolved and its run still ended: the invocation completes with the matching
 /// disposition, the session's context carries the settled result instead of the unknown
 /// one, and `file_mutation_settled` (with `by`) is recorded on its run. Returns the event.
@@ -99,10 +109,14 @@ pub(crate) async fn record(tx: &mut Transaction<'_, Postgres>, stale: &Stale, ob
     let (message, disposition) = match state {
         "applied" => (format!("{ended} and holds the {name}'s result, so it applied."), "remote_finished"),
         "unapplied" => (format!("{ended} and still holds the original it expected (sha256 {sha}), so it was not applied."), "remote_not_started"),
+        _ if observed["reason"] == HIBERNATED => (format!("The run ended before Buildr confirmed this {name}, and its workspace hibernated after the run ended, so nothing is in flight; the file was not read back (that would wake the workspace), so whether it applied cannot be told: read the file before relying on it."), "remote_unknown_settled"),
         _ => (format!("{ended} and holds neither its result nor the original it expected (sha256 {sha}). Nothing is in flight, but whether it ever applied cannot be told: read the file before relying on it."), "remote_unknown_settled"),
     };
     let applied = state == "applied";
     let mut content = json!({"path":observed["path"],"sha256":observed["sha256"],"state":state,"settled":true});
+    if let Some(reason) = observed["reason"].as_str() {
+        content["reason"] = json!(reason);
+    }
     content[if applied { "message" } else { "error" }] = json!(message);
     let result = ToolResult { content, is_error: !applied, remote_job_id: None, disposition: Some(disposition.into()) };
     let value = serde_json::to_value(&result)?;
@@ -130,7 +144,7 @@ pub(crate) async fn record(tx: &mut Transaction<'_, Postgres>, stale: &Stale, ob
         }
     }
     let event = json!({"tool_call_id":stale.call.id,"tool":name,"workspace_id":stale.workspace_id,"dir":dir,"path":observed["path"],
-        "state":state,"sha256":observed["sha256"],"disposition":disposition,"by":by});
+        "state":state,"sha256":observed["sha256"],"reason":observed["reason"],"disposition":disposition,"by":by});
     store::append_event(tx, stale.run_id, "file_mutation_settled", event.clone()).await?;
     Ok(Some(event))
 }

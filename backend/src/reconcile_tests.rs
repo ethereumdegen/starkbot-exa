@@ -289,3 +289,72 @@ async fn an_unresolved_remote_build_job_stays_unreconciled_and_blocking() {
     assert_eq!(execs(&fake,"mutation_state"),0);
     drop(fake);f.cleanup().await;
 }
+
+fn hibernate(fake:&FakeBuildr,status:&str) {
+    fake.state.lock().unwrap().status=status.into();
+}
+
+#[tokio::test]
+#[ignore="requires isolated PostgreSQL TEST_DATABASE_URL with CREATEDB/CREATEROLE"]
+async fn a_hibernated_workspace_settles_an_ended_runs_write_without_waking_or_reading_back() {
+    let mut f=Fixture::new().await;let fake=FakeBuildr::start().await;
+    let (session,runtime)=cloned(&mut f,&fake).await;
+    let stale=ToolCall{id:"stale-write".into(),name:"write".into(),arguments:json!({"repo":"reclipr","path":"NOTES.md","content":"holder notes\n"})};
+    let (holder,stale_run)=stale_holder(&f,&fake,"reclipr",&stale,"write",dispatching(&fake,"stale-write","write")).await;
+    // The bot workspace hibernated after the holder's run ended; execs are refused now.
+    hibernate(&fake,"hibernated");
+    let listing=completed(&runtime,"list","repo_list",json!({})).await;
+    assert_eq!(listed(&listing.content["checkouts"],"reclipr")["lease"],json!({"session_id":holder,"holder":"idle"}),"{}",listing.content);
+    let (state,result)=invocation(&f,stale_run,"stale-write").await;
+    assert_eq!((state.as_str(),&result["disposition"],&result["content"]["state"],&result["content"]["sha256"]),("completed",&json!("remote_unknown_settled"),&json!("unknown"),&Value::Null));
+    assert_eq!(result["content"]["reason"],"workspace hibernated after the run ended");
+    let events=settled_events(&f,stale_run).await;
+    assert_eq!((events.len(),&events[0]["reason"],&events[0]["by"]["by"]),(1,&json!("workspace hibernated after the run ended"),&json!("lease_check")));
+    assert!(fake.requests_to("POST","/wake").is_empty(),"settling never wakes the workspace");
+    assert_eq!(execs(&fake,"mutation_state"),0,"no read-back");
+    // Once the user wakes it, the next write there takes the (clean) lease as usual.
+    hibernate(&fake,"ready");
+    let mine=completed(&runtime,"mine","write",json!({"repo":"reclipr","path":"MINE.md","content":"mine\n"})).await;
+    assert!(!mine.is_error,"{}",mine.content);
+    let lease:Option<Uuid>=sqlx::query_scalar("SELECT lease_session_id FROM workspace_checkouts WHERE workspace_id=$1 AND dir='reclipr'").bind(fake.workspace).fetch_one(&f.pool).await.unwrap();
+    assert_eq!(lease,Some(session));
+    drop(fake);f.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore="requires isolated PostgreSQL TEST_DATABASE_URL with CREATEDB/CREATEROLE"]
+async fn reconcile_settles_file_mutations_on_a_hibernated_workspace() {
+    let mut f=Fixture::new().await;let fake=FakeBuildr::start().await;
+    let (_,_runtime)=cloned(&mut f,&fake).await;
+    let stale=ToolCall{id:"stale-write".into(),name:"write".into(),arguments:json!({"repo":"reclipr","path":"NOTES.md","content":"holder notes\n"})};
+    let (holder,stale_run)=stale_holder(&f,&fake,"reclipr",&stale,"write",dispatching(&fake,"stale-write","write")).await;
+    hibernate(&fake,"hibernated");
+    let (status,run)=f.request("POST",&format!("/runs/{stale_run}/reconcile"),Some(&f.key),None).await;
+    assert_eq!(status,axum::http::StatusCode::OK,"{run}");
+    let (state,result)=invocation(&f,stale_run,"stale-write").await;
+    assert_eq!((state.as_str(),&result["disposition"],&result["content"]["reason"]),("completed",&json!("remote_unknown_settled"),&json!("workspace hibernated after the run ended")));
+    let audit:Value=sqlx::query_scalar("SELECT data FROM audit_log WHERE action='remote_jobs_reconciled' AND resource_id=$1").bind(stale_run).fetch_one(&f.pool).await.unwrap();
+    assert_eq!((&audit["settled_call_ids"],&audit["remaining_uncertainty"]),(&json!(["stale-write"]),&json!(false)));
+    let mut tx=f.pool.begin().await.unwrap();
+    assert!(!store::has_unresolved(&mut tx,holder,None,None).await.unwrap());
+    drop(tx);
+    assert!(fake.requests_to("POST","/wake").is_empty());
+    drop(fake);f.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore="requires isolated PostgreSQL TEST_DATABASE_URL with CREATEDB/CREATEROLE"]
+async fn a_remote_build_job_on_a_hibernated_workspace_is_not_settled_by_hibernation() {
+    let mut f=Fixture::new().await;let fake=FakeBuildr::start().await;
+    let (_,runtime)=cloned(&mut f,&fake).await;
+    let build=ToolCall{id:"stale-build".into(),name:"build".into(),arguments:json!({"repo":"reclipr","cmd":"cargo build"})};
+    let checkpoint=json!({"tool_call_id":"stale-build","workspace_id":fake.workspace,"job_id":Uuid::new_v4(),"kind":"build","phase":"polling"});
+    let (holder,stale_run)=stale_holder(&f,&fake,"reclipr",&build,"shell",checkpoint).await;
+    hibernate(&fake,"hibernated");
+    let listing=completed(&runtime,"list","repo_list",json!({})).await;
+    assert_eq!(listed(&listing.content["checkouts"],"reclipr")["lease"],json!({"session_id":holder,"holder":"unreconciled","run_id":stale_run}));
+    let (state,_)=invocation(&f,stale_run,"stale-build").await;
+    assert_eq!(state,"indeterminate");
+    assert!(settled_events(&f,stale_run).await.is_empty());
+    drop(fake);f.cleanup().await;
+}

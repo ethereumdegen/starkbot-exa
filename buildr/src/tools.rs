@@ -2031,6 +2031,10 @@ impl ToolExecutor {
         self.client.checkout_binding(id, checkout, None).await?;
         self.mutation_state(id, &checkout.dir, call).await
     }
+    /// Owner-verified Buildr record of workspace `id`, status included (e.g. `hibernated`).
+    pub async fn workspace_status(&self, id: Uuid) -> Result<Value> {
+        self.client.workspace_status(id).await
+    }
     async fn finish(
         &self,
         call: &ToolCall,

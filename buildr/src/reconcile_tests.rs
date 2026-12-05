@@ -269,3 +269,29 @@ async fn an_interrupted_reconciliation_resumes_by_reading_the_file_back() {
     assert!(unleased.is_error && unleased.content["state"] == "unapplied", "{}", unleased.content);
     assert_eq!(execs(&fake, "write"), 1);
 }
+
+#[tokio::test]
+async fn app_platform_replaced_responses_report_and_retry_on_the_original_status() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    // App Platform turned Buildr's 502 into its own HTML page with status 504.
+    let server = tokio::spawn(async move {
+        for _ in 0..4 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut socket).await;
+            let page = "<html><body>504 Gateway Timeout</body></html>";
+            socket.write_all(format!("HTTP/1.1 504 Gateway Timeout\r\nContent-Type: text/html; charset=utf-8\r\nx-do-orig-status: 502\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}", page.len()).as_bytes()).await.unwrap();
+        }
+        assert!(tokio::time::timeout(Duration::from_millis(200), listener.accept()).await.is_err(), "no further attempt");
+    });
+    let client = BuildrClient::new(&format!("http://{address}"), "test-only-key").unwrap();
+    // Effect-free: retried as the 502 it was (three attempts), then reported as 502.
+    let error = client.whoami().await.unwrap_err();
+    assert_eq!(error.downcast_ref::<RemoteError>().map(|e| e.status), Some(502), "{error}");
+    assert!(error.to_string().contains("Buildr HTTP 502") && error.to_string().contains("App Platform replaced the response body"), "{error}");
+    // A mutation stays indeterminate (the body that could prove a refusal is gone), naming 502.
+    let error = client.request("POST", "/api/v1/workspaces", Some(&json!({}))).await.unwrap_err();
+    let unknown = error.downcast_ref::<IndeterminateError>().expect("indeterminate");
+    assert!(unknown.0.contains("HTTP 502: App Platform replaced the response body"), "{error}");
+    server.await.unwrap();
+}

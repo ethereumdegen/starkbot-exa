@@ -19,6 +19,7 @@ use uuid::Uuid;
 /// Mutable simulator state; tests inspect and steer it between calls.
 pub struct SimState {
     pub owner: Uuid,
+    /// Workspace status (`ready`, `hibernated`, …); execs are refused (HTTP 400) unless `ready`.
     pub status: String,
     /// Buildr's default-checkout mirror (`workspaces.repo_full_name`).
     pub repo_full_name: Option<String>,
@@ -293,17 +294,26 @@ async fn serve(mut socket: TcpStream, workspace: Uuid, state: Arc<Mutex<SimState
         ("POST", p) if p == format!("{base}/exec") => {
             let (dir, cmd) = (body["repo"].as_str().unwrap(), body["cmd"].as_str().unwrap());
             let op = exec_op(cmd);
-            let fault = {
-                let mut s = state.lock().unwrap();
-                s.exec_faults.iter().position(|fault| fault.op == op).map(|index| s.exec_faults.remove(index))
+            let not_ready = {
+                let s = state.lock().unwrap();
+                (s.status != "ready").then(|| s.status.clone())
             };
-            if let Some(fault) = fault {
-                if fault.applied {
+            let failure = match not_ready {
+                // Buildr refuses an exec in a workspace that is not ready and runs nothing.
+                Some(status) => Some((400, false, format!("workspace is not ready (status: {status}) — wake it first"))),
+                None => {
+                    let mut s = state.lock().unwrap();
+                    s.exec_faults.iter().position(|fault| fault.op == op).map(|index| s.exec_faults.remove(index))
+                        .map(|fault| (fault.status, fault.applied, "workspace exec failed".to_owned()))
+                }
+            };
+            if let Some((status, applied, message)) = failure {
+                if applied {
                     exec(&root, dir, cmd);
                 }
-                let error = json!({"error":"workspace exec failed"}).to_string();
+                let error = json!({"error":message}).to_string();
                 let _ = socket
-                    .write_all(format!("HTTP/1.1 {} Transient Failure\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{error}", fault.status, error.len()).as_bytes())
+                    .write_all(format!("HTTP/1.1 {status} Failure\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{error}", error.len()).as_bytes())
                     .await;
                 return;
             }
