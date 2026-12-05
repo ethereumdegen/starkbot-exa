@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Pull requests from a hibernated workspace
+
+- `pull_request` no longer needs the workspace running: its origin and push checks run in the workspace, so a hibernated one failed them with Buildr's "workspace is not ready" and the agent then tried `workspace_wake` (live: blocked by the account's exhausted compute, so the pull request could not be opened at all). When Buildr reports the workspace not running, both checks are skipped (a hibernated workspace cannot have changed since its last push, its checkout record is authoritative, and GitHub refuses an unpushed head) and the result carries `local_check` saying so; Buildr opens the pull request without waking anything. The tool description tells the agent never to wake the workspace for it.
+- Test: simulator pull request from a hibernated workspace opens it, reports the skipped check, and never wakes the workspace.
+
 ### Unstick sessions after an uncertain pull request: re-issue, Resolve, Release lease
 
 - Incident: a session's `pull_request` named `base: "main"` on a repository whose default branch is `master`; GitHub refused, Buildr answered 502 and DigitalOcean App Platform replaced that body, so Starkbot recorded the call as indeterminate. Its run paused awaiting input, Reconcile could not settle it (no job id), the session kept its working-tree lease shown as `active`, and another session refused to push, telling the user to use "Buildr's session controls", which do not exist.

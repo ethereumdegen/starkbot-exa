@@ -868,6 +868,23 @@ async fn pull_request_without_base_targets_the_checkouts_recorded_default_branch
     assert_eq!(named.content["base"], "develop");
 }
 
+/// A hibernated workspace refuses execs, so the local push check is skipped instead of
+/// waking billed compute; Buildr opens the pull request from the pushed branch.
+#[tokio::test]
+async fn pull_request_from_a_hibernated_workspace_skips_the_local_check_without_waking_it() {
+    let fake = FakeBuildr::start().await;
+    let (executor, sink) = (executor(&fake), Sink::default());
+    let bound = pushed_branch(&fake, &executor, &sink, "master").await;
+    fake.state.lock().unwrap().status = "hibernated".into();
+    let opened = run(&executor, &open_lessons(None), &bound, &sink).await.unwrap();
+    assert!(!opened.is_error, "{:?}", opened.content);
+    assert_eq!(opened.content["base"], "master");
+    assert!(opened.content["local_check"].as_str().unwrap().contains("hibernated"), "{:?}", opened.content);
+    assert_eq!(fake.state.lock().unwrap().status, "hibernated", "not woken");
+    assert!(fake.requests_to("POST", "/wake").is_empty());
+    assert_eq!(fake.state.lock().unwrap().pull_requests.len(), 1);
+}
+
 #[tokio::test]
 async fn pull_request_reissues_once_after_app_platform_replaced_a_502() {
     let fake = FakeBuildr::start().await;

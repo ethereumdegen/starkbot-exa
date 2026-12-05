@@ -1948,22 +1948,44 @@ impl ToolExecutor {
                 if target.branch.is_none() {
                     bail!("this session has no branch {branch} on {label} yet: commit and git push first, then call pull_request");
                 }
-                let (dir, _) = self.target_dir(id, context, Some(&a.repo)).await?;
-                let checked = self
-                    .client
-                    .request_with_effect("POST", &format!("{base}/exec"), Some(&json!({"cmd":push_state(&branch),"repo":dir})), false)
-                    .await?;
-                let state = checked["output"]
-                    .as_str()
-                    .and_then(|output| output.lines().rev().find_map(|line| line.trim().strip_prefix("__STARKBOT_UNPUSHED__")))
-                    .map(str::to_owned);
-                match state.as_deref() {
-                    Some("0") => {}
-                    Some("never") => bail!("branch {branch} of {label} was never pushed: commit and git push first, then call pull_request"),
-                    Some(count) if count.parse::<u64>().is_ok() => bail!(
-                        "{count} commit(s) on {branch} of {label} are not pushed yet: git push first, then call pull_request"
-                    ),
-                    _ => bail!("could not verify that {branch} of {label} is pushed; inspect it with git status/log"),
+                // The origin and push checks need a running workspace. A hibernated one
+                // cannot have changed since its last push, its checkout record is
+                // authoritative, and Buildr opens the pull request from the pushed branch
+                // without the workspace (GitHub refuses an unpushed one), so both checks are
+                // skipped rather than waking billed compute.
+                let not_running = |error: &anyhow::Error| {
+                    error.downcast_ref::<crate::RemoteError>().is_some_and(|refused| refused.status == 400 && refused.message.contains("not ready"))
+                };
+                let dir = match self.target_dir(id, context, Some(&a.repo)).await {
+                    Ok((dir, _)) => Some(dir),
+                    Err(error) if not_running(&error) => None,
+                    Err(error) => return Err(error),
+                };
+                let checked = match &dir {
+                    Some(dir) => match self
+                        .client
+                        .request_with_effect("POST", &format!("{base}/exec"), Some(&json!({"cmd":push_state(&branch),"repo":dir})), false)
+                        .await
+                    {
+                        Ok(checked) => Some(checked),
+                        Err(error) if not_running(&error) => None,
+                        Err(error) => return Err(error),
+                    },
+                    None => None,
+                };
+                if let Some(checked) = &checked {
+                    let state = checked["output"]
+                        .as_str()
+                        .and_then(|output| output.lines().rev().find_map(|line| line.trim().strip_prefix("__STARKBOT_UNPUSHED__")))
+                        .map(str::to_owned);
+                    match state.as_deref() {
+                        Some("0") => {}
+                        Some("never") => bail!("branch {branch} of {label} was never pushed: commit and git push first, then call pull_request"),
+                        Some(count) if count.parse::<u64>().is_ok() => bail!(
+                            "{count} commit(s) on {branch} of {label} are not pushed yet: git push first, then call pull_request"
+                        ),
+                        _ => bail!("could not verify that {branch} of {label} is pushed; inspect it with git status/log"),
+                    }
                 }
                 // Journaled as dispatching above. Buildr returns the existing open pull request
                 // for the same head and base (`created: false`), so an uncertain outcome is
@@ -1995,7 +2017,11 @@ impl ToolExecutor {
                         None => return Err(error),
                     },
                 };
-                pull_request_result(&pr, &label, &branch, sent_base.as_deref(), uncertain.as_deref(), false)
+                let mut result = pull_request_result(&pr, &label, &branch, sent_base.as_deref(), uncertain.as_deref(), false);
+                if checked.is_none() {
+                    result["local_check"] = json!(format!("skipped: the workspace is not running (hibernated), so local commits were not inspected; the pull request proposes what is pushed to {branch}"));
+                }
+                result
             }
             "pull_request_read" => {
                 let a: PullRequestRead = parse(call)?;
