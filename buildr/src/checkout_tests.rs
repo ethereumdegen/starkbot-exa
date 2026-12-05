@@ -656,3 +656,73 @@ async fn publishing_the_app_checkout_creates_its_remote_on_the_session_branch_on
     assert_eq!(fake.state.lock().unwrap().publications.len(), 1);
     assert_eq!(fake.requests_to("POST", "/publish").len(), 1);
 }
+
+#[test]
+fn pull_request_requires_publish_names_its_checkout_and_never_takes_a_head() {
+    let call = tool("pull_request", json!({"repo":"ethereumdegen/reclipr","title":"Add lessons","body":"More lessons","base":"main","draft":true}));
+    assert_eq!(ToolExecutor::permission(&call).unwrap(), Permission::Publish);
+    for bad in [
+        json!({"title":"t"}), json!({"repo":"ethereumdegen/reclipr"}), json!({"repo":"ethereumdegen/reclipr","title":" "}),
+        json!({"repo":"ethereumdegen/reclipr","title":"two\nlines"}), json!({"repo":"ethereumdegen/reclipr","title":"t","base":"-x"}),
+        json!({"repo":"ethereumdegen/reclipr","title":"t","head":"main"}), json!({"repo":"../x","title":"t"}),
+    ] {
+        assert!(ToolExecutor::permission(&tool("pull_request", bad.clone())).is_err(), "{bad}");
+    }
+    // The approval binding names the resolved checkout and this session's branch.
+    let branch = format!("starkbot/{SESSION}");
+    let context = session(Some(Uuid::new_v4()), vec![checkout("ethereumdegen/reclipr", "reclipr", Some(branch.clone()))]);
+    assert_eq!(approval_target(&call, &context), json!({"repo":"ethereumdegen/reclipr","dir":"reclipr","branch":branch}));
+    assert_eq!(targeted_checkout(&call, &context).unwrap().dir, "reclipr");
+    assert!(ToolExecutor::definitions().iter().any(|d| d.name == "pull_request" && d.parameters["required"] == json!(["repo","title"])));
+}
+
+#[tokio::test]
+async fn pull_request_opens_only_this_sessions_pushed_branch_idempotently() {
+    let fake = FakeBuildr::start().await;
+    fake.seed_checkout("ethereumdegen/reclipr", "reclipr");
+    let executor = executor(&fake);
+    let sink = Sink::default();
+    let branch = format!("starkbot/{SESSION}");
+    let open = |base: Option<&str>| tool("pull_request", json!({"repo":"ethereumdegen/reclipr","title":"Add lessons","body":"Five new lessons","base":base}));
+    let fresh = session(Some(fake.workspace), vec![leased(checkout("ethereumdegen/reclipr", "reclipr", None), SESSION)]);
+    let early = run(&executor, &open(None), &fresh, &sink).await.unwrap_err();
+    assert!(early.to_string().contains("commit and git push first"), "{early}");
+
+    std::fs::write(fake.dir("reclipr").join("LESSONS.md"), "lesson 1\n").unwrap();
+    run(&executor, &tool("git", json!({"op":"commit","message":"Add lessons"})), &fresh, &sink).await.unwrap();
+    let bound = session(Some(fake.workspace), vec![leased(checkout("ethereumdegen/reclipr", "reclipr", Some(branch.clone())), SESSION)]);
+    let unpushed = run(&executor, &open(None), &bound, &sink).await.unwrap_err();
+    assert!(unpushed.to_string().contains("never pushed: commit and git push first"), "{unpushed}");
+    run(&executor, &tool("git", json!({"op":"push"})), &bound, &sink).await.unwrap();
+    std::fs::write(fake.dir("reclipr").join("LESSONS.md"), "lesson 1\nlesson 2\n").unwrap();
+    run(&executor, &tool("git", json!({"op":"commit","message":"One more"})), &bound, &sink).await.unwrap();
+    let behind = run(&executor, &open(None), &bound, &sink).await.unwrap_err();
+    assert!(behind.to_string().contains("1 commit(s)") && behind.to_string().contains("git push first"), "{behind}");
+    assert!(fake.requests_to("POST", "/pull-request").is_empty(), "refusals never reach Buildr's pull-request route");
+    run(&executor, &tool("git", json!({"op":"push"})), &bound, &sink).await.unwrap();
+
+    let opened = run(&executor, &open(None), &bound, &sink).await.unwrap();
+    assert!(!opened.is_error, "{:?}", opened.content);
+    assert_eq!(opened.content["html_url"], "https://github.com/ethereumdegen/reclipr/pull/1");
+    assert_eq!(opened.content["created"], true);
+    assert_eq!(opened.content["head"], branch);
+    assert_eq!(sink.saved.lock().unwrap().as_ref().unwrap()["phase"], "completed");
+    let sent = fake.requests_to("POST", "/pull-request");
+    assert_eq!(sent, vec![json!({"title":"Add lessons","body":"Five new lessons","head":branch,"base":null,"draft":false,"repo":"reclipr"})]);
+    assert_eq!(fake.state.lock().unwrap().pull_requests[0]["base"], "main", "base defaults to the repository's default branch");
+    // A deliberate retry returns the open pull request instead of a duplicate.
+    let again = run(&executor, &open(None), &bound, &sink).await.unwrap();
+    assert_eq!(again.content["created"], false);
+    assert_eq!(again.content["html_url"], opened.content["html_url"]);
+    assert_eq!(fake.state.lock().unwrap().pull_requests.len(), 1);
+    let develop = run(&executor, &open(Some("develop")), &bound, &sink).await.unwrap();
+    assert_eq!(develop.content["base"], "develop");
+    assert_eq!(fake.state.lock().unwrap().pull_requests[1]["base"], "develop");
+
+    // GitHub's refusal (Buildr 502) is a definite error result carrying its reason.
+    fake.state.lock().unwrap().pull_request_refusal = Some("Validation Failed: No commits between main and starkbot/x".into());
+    let refused = run(&executor, &open(Some("release")), &bound, &sink).await.unwrap();
+    assert!(refused.is_error);
+    assert!(refused.content["error"].as_str().unwrap().contains("No commits between main"), "{:?}", refused.content);
+    assert_eq!(refused.content["status"], 502);
+}

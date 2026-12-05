@@ -38,6 +38,10 @@ pub struct SimState {
     pub publish_owner: String,
     /// Publications created by `POST /workspaces/{id}/repos/{dir}/publish` (all succeed).
     pub publications: Vec<Value>,
+    /// Pull requests opened by `POST /workspaces/{id}/pull-request`.
+    pub pull_requests: Vec<Value>,
+    /// Make pull-request creation fail with HTTP 502 and this message (GitHub refusal).
+    pub pull_request_refusal: Option<String>,
 }
 
 pub struct FakeBuildr {
@@ -68,6 +72,8 @@ impl FakeBuildr {
             pushed: Vec::new(),
             publish_owner: "octo-owner".into(),
             publications: Vec::new(),
+            pull_requests: Vec::new(),
+            pull_request_refusal: None,
         }));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -248,7 +254,7 @@ async fn serve(mut socket: TcpStream, workspace: Uuid, state: Arc<Mutex<SimState
                 "push" => {
                     let branch = body["branch"].as_str().unwrap_or("HEAD").to_owned();
                     state.lock().unwrap().pushed.push((dir.to_owned(), branch.clone()));
-                    git(&local, &["rev-parse", "--verify", &format!("refs/heads/{branch}")])
+                    track_push(&local, &branch)
                 }
                 op => git(&local, &[op]),
             };
@@ -270,6 +276,7 @@ async fn serve(mut socket: TcpStream, workspace: Uuid, state: Arc<Mutex<SimState
                 assert!(git(&local, &["remote", "add", "origin", &format!("https://github.com/{full_name}.git")]).status.success());
                 s.repos.push(json!({"workspace_id":workspace,"dir":dir,"repo_full_name":full_name}));
                 s.pushed.push((dir.clone(), branch.clone()));
+                assert!(track_push(&local, &branch).status.success());
                 let publication = json!({"id":Uuid::new_v4(),"workspace_id":workspace,"dir":dir,"status":"succeeded",
                     "repo_full_name":full_name,"repository_id":s.publications.len() + 1,"html_url":format!("https://github.com/{full_name}"),
                     "branch":branch,"expected_head":head,"observed_remote_sha":head});
@@ -285,11 +292,51 @@ async fn serve(mut socket: TcpStream, workspace: Uuid, state: Arc<Mutex<SimState
     };
     let (status, body) = match response {
         Some(value) => ("200 OK", value.to_string()),
+        None if method == "POST" && path == format!("{base}/pull-request") => match pull_request(&state, &body) {
+            Ok(value) => ("200 OK", value.to_string()),
+            Err((status, message)) => (status, json!({"error":message}).to_string()),
+        },
         None => ("404 Not Found", json!({"error":"not found"}).to_string()),
     };
     let _ = socket
         .write_all(format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes())
         .await;
+}
+
+/// A real push updates the remote-tracking ref; the simulator has no remote, so it
+/// records the pushed branch there (which `pull_request` checks) and fails like git
+/// when the branch does not exist.
+fn track_push(local: &Path, branch: &str) -> std::process::Output {
+    git(local, &["update-ref", &format!("refs/remotes/origin/{branch}"), &format!("refs/heads/{branch}")])
+}
+
+/// Buildr's pull-request contract: title required, base defaults to `main` (the
+/// fixture's default branch), head == base is a 400, and an open pull request for the
+/// same head/base is returned with `created: false`.
+fn pull_request(state: &Mutex<SimState>, body: &Value) -> Result<Value, (&'static str, String)> {
+    let mut s = state.lock().unwrap();
+    let title = body["title"].as_str().filter(|t| !t.trim().is_empty()).ok_or(("400 Bad Request", "a pull request needs a title".to_owned()))?;
+    let dir = body["repo"].as_str().unwrap_or_default();
+    let full_name = s.repos.iter().find(|r| r["dir"] == dir).and_then(|r| r["repo_full_name"].as_str()).map(str::to_owned)
+        .ok_or(("400 Bad Request", format!("{dir} has no GitHub remote — a pull request needs one")))?;
+    let head = body["head"].as_str().ok_or(("400 Bad Request", "no branch to propose".to_owned()))?.to_owned();
+    let base = body["base"].as_str().unwrap_or("main").to_owned();
+    if head == base {
+        return Err(("400 Bad Request", format!("{head} is already the branch you would merge into")));
+    }
+    if let Some(message) = s.pull_request_refusal.clone() {
+        return Err(("502 Bad Gateway", message));
+    }
+    if let Some(open) = s.pull_requests.iter().find(|pr| pr["head"] == head.as_str() && pr["base"] == base.as_str() && pr["full_name"] == full_name.as_str()) {
+        let mut existing = open.clone();
+        existing["created"] = json!(false);
+        return Ok(existing);
+    }
+    let number = s.pull_requests.len() + 1;
+    let pr = json!({"number":number,"html_url":format!("https://github.com/{full_name}/pull/{number}"),"state":"open",
+        "title":title,"created":true,"head":head,"base":base,"full_name":full_name,"draft":body["draft"],"body":body["body"]});
+    s.pull_requests.push(pr.clone());
+    Ok(pr)
 }
 
 /// Helper commands run the real helper with only its cwd identity mapped; any

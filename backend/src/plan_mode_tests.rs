@@ -234,12 +234,14 @@ async fn plan_mode_offers_only_read_tools_and_refuses_mutations_without_approval
     for dropped in [
         "write", "edit", "bash", "build", "test", "serve", "serve_stop", "preview", "expose",
         "fetch", "render", "publish_repository", "publication_snapshot", "workspace_hibernate",
+        "pull_request",
     ] {
         assert!(!plan.iter().any(|name| name == dropped), "plan mode drops {dropped}");
     }
     let default = names(SessionMode::Default);
     assert!(!default.iter().any(|name| name == "workspace_clone"));
     assert!(default.iter().any(|name| name == "write"));
+    assert!(default.iter().any(|name| name == "pull_request"));
     assert!(default.iter().any(|name| name == "skill"));
     assert!(!default.iter().any(|name| name == "propose_plan"));
 
@@ -249,6 +251,7 @@ async fn plan_mode_offers_only_read_tools_and_refuses_mutations_without_approval
         call("w1", "write", json!({"path":"README.md","content":"x"})),
         call("g1", "git", json!({"op":"commit","message":"x"})),
         call("b1", "bash", json!({"cmd":"ls"})),
+        call("p1", "pull_request", json!({"repo":"owner/repo","title":"x"})),
     ] {
         let ToolAction::Completed(result) = runtime
             .tool(&forced, &CancellationToken::new())

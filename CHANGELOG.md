@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Agent run budget, pull requests and work guidance
+
+- Run budget is configurable: `STARKBOT_MAX_TURNS` (default **100**, was a fixed 40; 1–128) and `STARKBOT_CONTEXT_BYTES` (default **524288**, was 196608; 4096–4194304). Invalid values fail startup naming the variable. A live run had hit the 40-turn limit after four compactions of a ~175 KB context.
+- New `pull_request {repo, title, body?, base?, draft?}` tool proposes the session's own branch `starkbot/<session-id>` of a cloned checkout through Buildr's `POST /workspaces/{id}/pull-request`. Publish permission (exact-action approval unless granted, like `git push`), approval bound to the checkout's repo/dir/branch, excluded from plan mode. Refused before the branch exists, before it was ever pushed, or while commits are unpushed (checked read-only against the remote-tracking ref). Journaled like push; an interrupted call is indeterminate, while a deliberate retry is safe because Buildr returns an open matching pull request with `created: false`. GitHub refusals (Buildr 502 with a reason) are definite error results. The Buildr simulator gained the pull-request route and push tracking.
+- Run instructions now tell the agent to validate with the narrowest command covering the change first, report missing infrastructure (database, toolchain) as an environment limit with evidence instead of installing/debugging it, read large files with grep and targeted ranges and keep notes in the todo list rather than re-reading after compaction, and open pull requests via commit → `git push` → `pull_request`, reporting the PR URL.
+
 ### Eval runs in the web UI
 
 - Bots get an **Evals** page (`/bots/{id}/evals`, sidebar entry). The list shows suite, start, status (running animates), passed/total, score and Jev tokens, newest first. A run's page shows totals, agent/Jev usage, the baseline diff and per case: verdict, failed assertions, collapsible ground-truth reference and every attempt with an "Open transcript" link to its (archived) session, run statuses, the Markdown final answer, tools called, approval decisions, notes, judge errors and a Jev table (question, kind, value bar 0..1, rule, pass/fail, expandable raw answer with choice probabilities and score legend). Running runs poll every 5 s; the empty state explains how to run a suite.

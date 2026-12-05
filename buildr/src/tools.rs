@@ -168,6 +168,16 @@ struct Git {
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+struct PullRequest {
+    repo: String,
+    title: String,
+    body: Option<String>,
+    base: Option<String>,
+    #[serde(default)]
+    draft: bool,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct Serve {
     cmd: String,
     #[serde(default = "default_port")]
@@ -308,10 +318,10 @@ fn repo_selector(value: Option<&str>) -> Result<()> {
     Ok(())
 }
 /// Tools that act inside one checkout and accept the `repo` selector (optional except
-/// for publication, which always names the checkout it publishes).
-const REPO_SCOPED: [&str; 12] = [
+/// for publication and pull requests, which always name their checkout).
+const REPO_SCOPED: [&str; 13] = [
     "read", "glob", "grep", "write", "edit", "bash", "build", "test", "serve", "git",
-    "publication_snapshot", "publish_repository",
+    "publication_snapshot", "publish_repository", "pull_request",
 ];
 /// Resolve the recorded checkout of the bound workspace (shared by every session
 /// attached to it) a repository-scoped tool runs in: `requested` names it by
@@ -891,6 +901,22 @@ impl ToolExecutor {
                     _ => bail!("unknown git operation"),
                 }
             }
+            "pull_request" => {
+                let a: PullRequest = parse(call)?;
+                repo_selector(Some(&a.repo))?;
+                bounded(&a.title, 256, "title")?;
+                if a.title.trim().is_empty() || a.title.contains(['\n', '\r']) {
+                    bail!("pull_request needs a one-line title");
+                }
+                if let Some(body) = &a.body {
+                    bounded(body, 65_536, "body")?;
+                }
+                if a.base.as_deref().is_some_and(|base| safe_branch(&json!(base)).is_none()) {
+                    bail!("base must be a branch name");
+                }
+                // Creates a public artifact on GitHub, like push.
+                Permission::Publish
+            }
             "serve" => {
                 let a: Serve = parse(call)?;
                 repo_selector(a.repo.as_deref())?;
@@ -1415,6 +1441,60 @@ impl ToolExecutor {
                     value
                 }
             }
+            "pull_request" => {
+                let a: PullRequest = parse(call)?;
+                let target = resolve_checkout(Some(&a.repo), context)?;
+                let label = target.label().to_owned();
+                if target.repo.is_none() {
+                    bail!("checkout {} has no GitHub remote; publish it (publication_snapshot, then publish_repository) before proposing changes", target.dir);
+                }
+                // `head` is never caller-supplied: only this session's own branch is proposed.
+                let branch = format!("starkbot/{}", context.session_id);
+                if target.branch.is_none() {
+                    bail!("this session has no branch {branch} on {label} yet: commit and git push first, then call pull_request");
+                }
+                let (dir, _) = self.target_dir(id, context, Some(&a.repo)).await?;
+                let checked = self
+                    .client
+                    .request("POST", &format!("{base}/exec"), Some(&json!({"cmd":push_state(&branch),"repo":dir})))
+                    .await?;
+                let state = checked["output"]
+                    .as_str()
+                    .and_then(|output| output.lines().rev().find_map(|line| line.trim().strip_prefix("__STARKBOT_UNPUSHED__")))
+                    .map(str::to_owned);
+                match state.as_deref() {
+                    Some("0") => {}
+                    Some("never") => bail!("branch {branch} of {label} was never pushed: commit and git push first, then call pull_request"),
+                    Some(count) if count.parse::<u64>().is_ok() => bail!(
+                        "{count} commit(s) on {branch} of {label} are not pushed yet: git push first, then call pull_request"
+                    ),
+                    _ => bail!("could not verify that {branch} of {label} is pushed; inspect it with git status/log"),
+                }
+                // Journaled as dispatching above. Buildr returns the existing open pull request
+                // for the same head and base (`created: false`), so a deliberate retry after an
+                // indeterminate outcome cannot open a duplicate.
+                let request = json!({"title":a.title.trim(),"body":a.body,"head":branch,"base":a.base,"draft":a.draft,"repo":dir});
+                let pr = match self.client.request_refusable("POST", &format!("{base}/pull-request"), &request).await {
+                    Ok(pr) => pr,
+                    Err(error) => match error.downcast_ref::<crate::RemoteError>() {
+                        Some(refused) => {
+                            let result = ToolResult {
+                                content: json!({"error":format!("Buildr/GitHub refused the pull request (HTTP {}): {}", refused.status, refused.message),"status":refused.status}),
+                                is_error: true,
+                                remote_job_id: None,
+                                disposition: None,
+                            };
+                            return self.finish(call, Some(id), result, sink).await;
+                        }
+                        None => return Err(error),
+                    },
+                };
+                json!({
+                    "number":pr["number"],"html_url":pr["html_url"],"state":pr["state"],"title":pr["title"],
+                    "created":pr["created"],"repo":label,"head":branch,"base":a.base,
+                    "message":if pr["created"] == false { "An open pull request for this branch already existed; it was returned, not duplicated." } else { "Pull request opened." },
+                })
+            }
             "serve" => {
                 let a: Serve = parse(call)?;
                 let (dir, _) = self.leased_dir(id, context, a.repo.as_deref(), call, cancel, sink).await?;
@@ -1886,6 +1966,13 @@ impl ToolExecutor {
                 &["op"],
             ),
             definition(
+                "pull_request",
+                "Open a GitHub pull request proposing this session's branch starkbot/<session-id> of a cloned checkout (head is always that branch). Requires Publish (exact-action approval unless granted): it creates a public artifact. Commit and git push first; it is refused before the branch exists or while commits are unpushed. base defaults to the repository's default branch. Idempotent upstream: if an open pull request for the same head and base exists it is returned with created=false, so retrying after an unclear outcome is safe. Report the returned html_url.",
+                json!({"repo":repo,"title":{"type":"string","description":"One-line title."},"body":{"type":"string","description":"Markdown description: what changed and why."},
+                    "base":{"type":"string","description":"Branch to merge into; defaults to the repository's default branch."},"draft":{"type":"boolean"}}),
+                &["repo", "title"],
+            ),
+            definition(
                 "serve",
                 "Start a remote app server with a private owner preview. Arbitrary cmd requires Shell. Never makes a public exposure; bind the app to 0.0.0.0.",
                 json!({"cmd":string,"port":{"type":"integer","minimum":1,"maximum":65535},"ready_timeout_secs":{"type":"integer","minimum":1,"maximum":90},"repo":repo}),
@@ -1968,8 +2055,16 @@ fn safe_git_read(op: &str, limit: Option<usize>, rev: Option<&str>) -> String {
         ),
         _ => "diff --no-ext-diff --no-textconv HEAD".to_owned(),
     };
+    format!("{SAFE_GIT} {operation}")
+}
+/// git with hooks, fsmonitor, pagers and user/system configuration disabled.
+const SAFE_GIT: &str = "env -i PATH=/usr/bin:/bin GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_OPTIONAL_LOCKS=0 git -c core.fsmonitor=false -c core.hooksPath=/dev/null --no-pager";
+/// Read-only check whether `branch` was pushed: prints `__STARKBOT_UNPUSHED__never`
+/// without a remote-tracking ref (set by `git push`), else the count of local commits
+/// not on it. `branch` is the session branch `starkbot/<uuid>` (no shell metacharacters).
+fn push_state(branch: &str) -> String {
     format!(
-        "env -i PATH=/usr/bin:/bin GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_OPTIONAL_LOCKS=0 git -c core.fsmonitor=false -c core.hooksPath=/dev/null --no-pager {operation}"
+        "{SAFE_GIT} rev-parse --verify --quiet refs/remotes/origin/{branch} >/dev/null || {{ echo __STARKBOT_UNPUSHED__never; exit 0; }}; echo __STARKBOT_UNPUSHED__$({SAFE_GIT} rev-list --count refs/remotes/origin/{branch}..refs/heads/{branch})"
     )
 }
 

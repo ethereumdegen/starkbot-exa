@@ -6,7 +6,7 @@ async fn main() -> anyhow::Result<()> {
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
-    let state = AppState::from_config(Config::from_env());
+    let state = AppState::from_config(Config::from_env()?);
     state.validate_runtime_database().await?;
     let shutdown = state.shutdown.clone();
     let drained = state.scheduler_done.clone();

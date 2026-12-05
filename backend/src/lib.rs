@@ -232,7 +232,7 @@ fn routes(state: AppState) -> Router {
         .with_state(state)
 }
 pub async fn app_from_env() -> anyhow::Result<Router> {
-    let state = AppState::from_config(config::Config::from_env());
+    let state = AppState::from_config(config::Config::from_env()?);
     state.validate_runtime_database().await?;
     Ok(app(state))
 }

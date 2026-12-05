@@ -133,16 +133,22 @@ impl BuildrClient {
         body: Option<&Value>,
         mutation: bool,
     ) -> Result<Value> {
-        self.request_keyed(method, path, body, mutation, None).await
+        self.request_keyed(method, path, body, mutation, None, false).await
     }
     pub async fn request_idempotent(
         &self, method: &str, path: &str, body: &Value, key: Uuid,
     ) -> Result<Value> {
-        self.request_keyed(method, path, Some(body), true, Some(key)).await
+        self.request_keyed(method, path, Some(body), true, Some(key), false).await
+    }
+    /// A mutation whose upstream refusal Buildr reports as HTTP 502 with a JSON `error`
+    /// (e.g. GitHub rejecting a pull request). That 502 is a definite refusal
+    /// ([`RemoteError`]); transport failures and other 5xx stay indeterminate.
+    pub(crate) async fn request_refusable(&self, method: &str, path: &str, body: &Value) -> Result<Value> {
+        self.request_keyed(method, path, Some(body), true, None, true).await
     }
     async fn request_keyed(
         &self, method: &str, path: &str, body: Option<&Value>,
-        mutation: bool, key: Option<Uuid>,
+        mutation: bool, key: Option<Uuid>, upstream_refusal: bool,
     ) -> Result<Value> {
         let method = Method::from_bytes(method.as_bytes())?;
         let mutation = mutation || (method != Method::GET && method != Method::HEAD);
@@ -203,7 +209,8 @@ impl BuildrClient {
             // the process may have run, so this legacy response is ambiguous too.
             let execution_timeout =
                 status.as_u16() == 400 && message == "timed out talking to the workspace";
-            if mutation && (status.is_server_error() || status.as_u16() == 408 || execution_timeout)
+            let refused = upstream_refusal && status.as_u16() == 502 && value["error"].is_string();
+            if mutation && !refused && (status.is_server_error() || status.as_u16() == 408 || execution_timeout)
             {
                 return Err(self.failure(true, format!("HTTP {}: {}", status.as_u16(), message)));
             }

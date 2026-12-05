@@ -323,7 +323,7 @@ pub(crate) fn plan_allows(name: &str, permission: &Permission) -> bool {
     matches!(name, "propose_plan" | "repo_clone")
         || (PLAN_TOOLS.contains(&name) && matches!(permission, Permission::Read | Permission::Provision))
 }
-const REPOSITORY_INSTRUCTIONS: &str = "\nWorkspace model: the bot has one persistent workspace shared by all its Agent Chat sessions; workspace_create attaches to it (no new compute) or provisions it once, and lists its checkouts. Its own app directory is the checkout app, which has no remote until published; new projects start there. Never repo_clone a repository repo_list already shows. Reads see a checkout's current shared tree. Mutating a checkout takes its working-tree lease; if another session holds it with uncommitted changes (app, which has no git history, counts as uncommitted until its holder releases the workspace) the call is refused naming that session, and shell (bash/build/test/serve) is refused while another session leases any checkout: tell the user instead of working around it (no bash workarounds, no other directories).\nExisting-repository workflow: to work on an existing GitHub repository, resolve its exact owner/name with github_repos (read-only, no workspace needed; when the user says \"my ...\", prefer the repository under their personal account), ensure the workspace (workspace_create, then workspace_status until ready), clone it with repo_clone, then pass repo (owner/name or the returned dir) to read/glob/grep/write/edit/bash/build/test/serve/git. Use repo_list to recall checkouts. Read-only questions need no branch: inspect with git log/show and read. Commits go to the session branch starkbot/<session-id>, created by the first commit; push only pushes that branch. Report concrete evidence from tool results (commit SHA, subject, author, changed files) rather than guesses.";
+const REPOSITORY_INSTRUCTIONS: &str = "\nWorkspace model: the bot has one persistent workspace shared by all its Agent Chat sessions; workspace_create attaches to it (no new compute) or provisions it once, and lists its checkouts. Its own app directory is the checkout app, which has no remote until published; new projects start there. Never repo_clone a repository repo_list already shows. Reads see a checkout's current shared tree. Mutating a checkout takes its working-tree lease; if another session holds it with uncommitted changes (app, which has no git history, counts as uncommitted until its holder releases the workspace) the call is refused naming that session, and shell (bash/build/test/serve) is refused while another session leases any checkout: tell the user instead of working around it (no bash workarounds, no other directories).\nExisting-repository workflow: to work on an existing GitHub repository, resolve its exact owner/name with github_repos (read-only, no workspace needed; when the user says \"my ...\", prefer the repository under their personal account), ensure the workspace (workspace_create, then workspace_status until ready), clone it with repo_clone, then pass repo (owner/name or the returned dir) to read/glob/grep/write/edit/bash/build/test/serve/git. Use repo_list to recall checkouts. Read-only questions need no branch: inspect with git log/show and read. Commits go to the session branch starkbot/<session-id>, created by the first commit; push only pushes that branch. Report concrete evidence from tool results (commit SHA, subject, author, changed files) rather than guesses.\nWorking efficiently: validate with the narrowest command that covers the change first (e.g. the crate/package owning the edited files: cargo test -p <crate>, a single workspace package), and widen only if needed. When a check needs infrastructure the workspace lacks (a database, a missing toolchain), report it as an environment limit with the evidence (command and exit/output) instead of spending turns installing or debugging it, unless the user asked for that. Read large files with grep and targeted read ranges, and keep findings in the todo list instead of re-reading files after compaction. To open a pull request: commit, git push, then pull_request {repo, title, body}; report the PR URL from its result.";
 pub(crate) fn propose_plan_definition() -> starkbot_core::ToolDefinition {
     starkbot_core::ToolDefinition {
         name: "propose_plan".into(),
@@ -452,4 +452,23 @@ async fn promote_input(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> Result
     )
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    /// The run instructions carry the efficiency and pull-request guidance whenever
+    /// remote tools are available.
+    #[test]
+    fn repository_guidance_covers_narrow_validation_environment_limits_and_pull_requests() {
+        let guidance = super::REPOSITORY_INSTRUCTIONS;
+        for expected in [
+            "narrowest command that covers the change first",
+            "report it as an environment limit with the evidence",
+            "grep and targeted read ranges",
+            "commit, git push, then pull_request",
+            "report the PR URL",
+        ] {
+            assert!(guidance.contains(expected), "missing: {expected}");
+        }
+    }
 }

@@ -24,8 +24,48 @@ pub struct Config {
 fn optional(name: &str) -> Option<String> {
     env::var(name).ok().filter(|s| !s.trim().is_empty())
 }
+/// Default model turns per run (`STARKBOT_MAX_TURNS`, 1..=`starkbot_agent::MAX_TURNS`).
+pub const DEFAULT_MAX_TURNS: usize = 100;
+/// Default context budget in bytes (`STARKBOT_CONTEXT_BYTES`, 4096..=`starkbot_agent::MAX_CONTEXT_BYTES`).
+pub const DEFAULT_CONTEXT_BYTES: usize = 524_288;
+/// A numeric setting: unset or blank means `default`; anything else must be an
+/// integer within `range`, otherwise startup fails naming the variable.
+pub fn bounded_setting(
+    name: &str,
+    value: Option<&str>,
+    default: usize,
+    range: std::ops::RangeInclusive<usize>,
+) -> anyhow::Result<usize> {
+    let Some(value) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(default);
+    };
+    value
+        .parse::<usize>()
+        .ok()
+        .filter(|parsed| range.contains(parsed))
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "{name} must be an integer from {} to {}, got {value:?}",
+                range.start(),
+                range.end()
+            )
+        })
+}
 impl Config {
-    pub fn from_env() -> Self {
+    /// Fails on invalid run-budget settings (`STARKBOT_MAX_TURNS`, `STARKBOT_CONTEXT_BYTES`).
+    pub fn from_env() -> anyhow::Result<Self> {
+        let max_turns = bounded_setting(
+            "STARKBOT_MAX_TURNS",
+            optional("STARKBOT_MAX_TURNS").as_deref(),
+            DEFAULT_MAX_TURNS,
+            1..=starkbot_agent::MAX_TURNS,
+        )?;
+        let context_bytes = bounded_setting(
+            "STARKBOT_CONTEXT_BYTES",
+            optional("STARKBOT_CONTEXT_BYTES").as_deref(),
+            DEFAULT_CONTEXT_BYTES,
+            4096..=starkbot_agent::MAX_CONTEXT_BYTES,
+        )?;
         let buildr_api_key = optional("BUILDR_API_KEY");
         let openai_key = optional("OPENAI_API_KEY");
         let anthropic_key = optional("ANTHROPIC_API_KEY");
@@ -52,7 +92,7 @@ impl Config {
                 )
             });
         let secure_cookies = public_url.starts_with("https://");
-        Self {
+        Ok(Self {
             database_url: optional("DATABASE_URL"),
             buildr_base_url: optional("BUILDR_BASE_URL")
                 .unwrap_or_else(|| "https://buildr.space".into()),
@@ -70,10 +110,10 @@ impl Config {
             encryption_key,
             secrets_encryption_key,
             secure_cookies,
-            max_turns: 40,
-            context_bytes: 196_608,
+            max_turns,
+            context_bytes,
             secrets,
-        }
+        })
     }
     pub fn provider(&self, provider: &str, model: &str) -> anyhow::Result<ProviderConfig> {
         let (key, base) = match provider {
@@ -100,5 +140,31 @@ impl Config {
             missing.push("GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET".into());
         }
         missing
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_budget_settings_default_parse_and_reject_out_of_range_values() {
+        let turns = |value| bounded_setting("STARKBOT_MAX_TURNS", value, DEFAULT_MAX_TURNS, 1..=starkbot_agent::MAX_TURNS);
+        let bytes = |value| bounded_setting("STARKBOT_CONTEXT_BYTES", value, DEFAULT_CONTEXT_BYTES, 4096..=starkbot_agent::MAX_CONTEXT_BYTES);
+        assert_eq!(turns(None).unwrap(), 100);
+        assert_eq!(turns(Some("  ")).unwrap(), 100);
+        assert_eq!(turns(Some("1")).unwrap(), 1);
+        assert_eq!(turns(Some(" 128 ")).unwrap(), 128);
+        assert_eq!(bytes(None).unwrap(), 524_288);
+        assert_eq!(bytes(Some("4096")).unwrap(), 4096);
+        assert_eq!(bytes(Some("4194304")).unwrap(), 4_194_304);
+        for bad in ["0", "129", "-1", "forty", "1e2", "100.0"] {
+            let error = turns(Some(bad)).unwrap_err().to_string();
+            assert_eq!(error, format!("STARKBOT_MAX_TURNS must be an integer from 1 to 128, got {bad:?}"));
+        }
+        for bad in ["4095", "4194305", "512k"] {
+            let error = bytes(Some(bad)).unwrap_err().to_string();
+            assert!(error.starts_with("STARKBOT_CONTEXT_BYTES must be an integer from 4096 to 4194304"), "{error}");
+        }
     }
 }
