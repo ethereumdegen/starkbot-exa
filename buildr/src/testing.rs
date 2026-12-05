@@ -58,6 +58,9 @@ pub struct SimState {
     pub runs: Vec<Value>,
     /// Transient failures of upcoming execs, each consumed by the first exec of its operation.
     pub exec_faults: Vec<ExecFault>,
+    /// More workspaces of the account in `GET /workspaces`, after the simulated one; their
+    /// `GET /workspaces/{id}/repos` is not served (404).
+    pub other_workspaces: Vec<Value>,
 }
 
 /// A transient Buildr failure of one exec (as when the workspace exec fails upstream):
@@ -104,6 +107,7 @@ impl FakeBuildr {
             reviews: Vec::new(),
             runs: Vec::new(),
             exec_faults: Vec::new(),
+            other_workspaces: Vec::new(),
         }));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -275,6 +279,12 @@ async fn serve(mut socket: TcpStream, workspace: Uuid, state: Arc<Mutex<SimState
             state.lock().unwrap().runs.iter().find(|run| run["id"] == id).cloned()
         }
         ("GET", "/api/v1/github/repos") => Some(state.lock().unwrap().github.clone()),
+        ("GET", "/api/v1/workspaces") => {
+            let s = state.lock().unwrap();
+            let simulated = json!({"id":workspace,"user_id":s.owner,"name":"bot workspace","status":s.status,"repo_full_name":s.repo_full_name,
+                "repo_count":s.repos.len(),"created_at":"2026-12-01T00:00:00Z","last_active_at":"2026-12-04T00:00:00Z","sprite_name":"internal-sprite"});
+            Some(Value::Array(std::iter::once(simulated).chain(s.other_workspaces.iter().cloned()).collect()))
+        }
         ("GET", p) if p == base => {
             let s = state.lock().unwrap();
             Some(json!({"id":workspace,"user_id":s.owner,"status":s.status,"repo_full_name":s.repo_full_name}))

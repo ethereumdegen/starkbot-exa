@@ -1084,6 +1084,40 @@ impl ToolExecutor {
             "message":format!("This session had no branch in {label}, so the checkout was moved to the freshly fetched origin/{base} (detached HEAD); your first commit creates your session branch from it."),
         })).await
     }
+    /// Every workspace of the connected Buildr account (newest first, at most
+    /// `MAX_LISTED_WORKSPACES`) with its checkouts, read from Buildr's records only: no
+    /// workspace is attached, woken or provisioned. A workspace whose checkouts cannot be
+    /// read carries `repos_error` instead of `repos`.
+    async fn buildr_workspaces(&self, context: &ToolContext) -> Result<Value> {
+        const MAX_LISTED_WORKSPACES: usize = 25;
+        let listing = self.client.request("GET", "/api/v1/workspaces", None).await?;
+        let all = listing.as_array().context("invalid Buildr workspaces response")?;
+        let bot_workspace = context.bot_workspace.map(|id| id.to_string());
+        let mut workspaces = Vec::new();
+        for workspace in all.iter().take(MAX_LISTED_WORKSPACES) {
+            let id = workspace["id"].as_str().context("invalid Buildr workspace id")?;
+            let mut entry = json!({
+                "id": id, "name": workspace["name"], "status": workspace["status"],
+                "created_at": workspace["created_at"], "last_active_at": workspace["last_active_at"],
+                "this_bot": bot_workspace.as_deref() == Some(id),
+            });
+            match self.client.request("GET", &format!("/api/v1/workspaces/{id}/repos"), None).await {
+                Ok(repos) => {
+                    let repos = repos.as_array().context("invalid Buildr workspace repos response")?;
+                    entry["repos"] = repos.iter().map(|repo| json!({
+                        "dir": repo["dir"], "repo": repo["repo_full_name"],
+                        "branch": repo["branch"], "default": repo["is_default"],
+                    })).collect();
+                }
+                Err(error) => entry["repos_error"] = json!(format!("{error:#}")),
+            }
+            workspaces.push(entry);
+        }
+        Ok(json!({
+            "workspaces": workspaces, "total": all.len(),
+            "truncated": all.len() > MAX_LISTED_WORKSPACES,
+        }))
+    }
     /// The permission `call` needs in its resolved `context`, used for the policy and
     /// exact-action approval decision. `workspace_create` attaching to the bot's existing
     /// workspace (decided by `context.bot_workspace`, never by arguments) provisions and
@@ -1102,7 +1136,7 @@ impl ToolExecutor {
     /// Shell is intentionally broad: code can use the workspace's network and secrets.
     pub fn permission(call: &ToolCall) -> Result<Permission> {
         Ok(match call.name.as_str() {
-            "github_installations" | "repo_list" => {
+            "github_installations" | "repo_list" | "buildr_workspaces" => {
                 let _: Empty = parse(call)?;
                 Permission::Read
             }
@@ -1510,6 +1544,10 @@ impl ToolExecutor {
             let a: GithubRepos = parse(call)?;
             let listing = self.client.request("GET", "/api/v1/github/repos", None).await?;
             let result = github_repos(&listing, a.query.as_deref())?;
+            return self.finish(call, context.workspace_id, ToolResult::success(result), sink).await;
+        }
+        if call.name == "buildr_workspaces" {
+            let result = self.buildr_workspaces(context).await?;
             return self.finish(call, context.workspace_id, ToolResult::success(result), sink).await;
         }
         if call.name == "repo_list" {
@@ -2521,6 +2559,9 @@ impl ToolExecutor {
             definition("github_repos",
                 "List GitHub repositories reachable through the user's connected installations (full_name, private, installation_id, account_login, default_branch), optionally filtered by a case-insensitive substring of full_name. Read-only; no workspace required. Use it to resolve a name like \"my reclipr\" to owner/name; per-installation errors are reported, not hidden.",
                 json!({"query":string}), &[]),
+            definition("buildr_workspaces",
+                "List every workspace of the connected Buildr account, newest first: id, name, status (ready, hibernated, …), created_at, last_active_at, this_bot (true for this bot's shared workspace) and the repositories checked out in each (dir, repo = owner/name or null, branch, default). Straight from Buildr's records: read-only and free; no workspace needed, and it never attaches, wakes or provisions anything. Use it to answer what the user has on Buildr.",
+                json!({}), &[]),
             definition("repo_clone",
                 "Clone an existing GitHub repository (owner/name) into the bot's bound, ready workspace as a new checkout, verify its origin, and report its directory and HEAD commit. Requires Write approval. A repository already checked out in the workspace (by any session sharing it) is only verified and returned, preserving changes. Never repeat after an indeterminate outcome.",
                 json!({"repo":{"type":"string","description":"GitHub owner/name, e.g. from github_repos."}}), &["repo"]),

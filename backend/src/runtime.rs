@@ -696,7 +696,7 @@ impl Runtime for RunRuntime {
             "SELECT EXISTS(SELECT 1 FROM session_publications WHERE session_id=$1 AND state->>'stage'<>'succeeded')")
             .bind(self.session.id).fetch_one(&mut *tx).await?;
         if transition && !backend_tool && !matches!(call.name.as_str(),
-            "publish_repository" | "github_installations" | "github_repos" | "repo_list" | "workspace_status" | "workspace_wake" | "buildr_limits") {
+            "publish_repository" | "github_installations" | "github_repos" | "buildr_workspaces" | "repo_list" | "workspace_status" | "workspace_wake" | "buildr_limits") {
             tx.commit().await?;
             return self.complete(call, ToolResult::error(
                 "A publication of the app checkout is unresolved. Ordinary source tools are fenced. Resolve the reported dependency and call publish_repository with its exact saved arguments to observe/resume; do not initialize Git or clone manually.")).await;

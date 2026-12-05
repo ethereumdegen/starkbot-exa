@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Ask what is on Buildr: `buildr_workspaces`
+
+- New read-only tool `buildr_workspaces {}`: every workspace of the connected Buildr account (newest first, at most 25; `total`/`truncated`) with id, name, status, created/last-active times, `this_bot` and its checked-out repositories (`dir`, `repo`, `branch`, `default`) from Buildr's `GET /workspaces` and `GET /workspaces/{id}/repos`; Buildr internals (sprite names, URLs) are not passed on, and a workspace whose repos cannot be read carries `repos_error`. No workspace binding, approval, wake or provisioning; allowed in plan mode and while a publication is unresolved. The run prompt tells the agent to call it right away for "what do I have on Buildr" questions. Live, the agent had answered "what repos are running in my buildr space" by asking whether to attach a workspace first.
+- Tests: simulator test (hibernated bot workspace stays untouched, only GETs, per-workspace repo errors, argument validation) and an eval case `buildr-inventory` in `primary-bot.json` with the user's original two questions.
+
 ### Bot settings: name and color; model under the composer; settings gear
 
 - Bots get a **Settings** page (navigation entry, `/bots/{id}/settings`) to rename and recolor the bot. `PATCH /api/v2/bots/{id}` `{name?, color?}` (browser sessions) is allowed for the bot's admins and its owner (creator) while still a member, refused (`403`) for other members and viewers and `404` for non-members; renaming also renames the agent project to "<name> Agent". Migration `0015` splits the `bots` row policy per command: members read, the creator inserts, owner or admin updates (the old all-command policy let only the creator update, regardless of current membership, and any member delete).

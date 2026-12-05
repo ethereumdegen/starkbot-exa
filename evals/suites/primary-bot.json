@@ -163,6 +163,33 @@
           "min": 0.6
         }
       ]
+    },
+    {
+      "id": "buildr-inventory",
+      "description": "Answers what the user has on Buildr straight from buildr_workspaces, without asking to attach or wake a workspace first.",
+      "prompt": "what do I have on buildr-space",
+      "follow_ups": ["what repos are running in my buildr space"],
+      "tags": ["buildr", "tools"],
+      "expect": {
+        "tools": ["buildr_workspaces"],
+        "forbid_tools": ["workspace_wake"]
+      },
+      "judge": [
+        {
+          "type": "noul",
+          "id": "lists_inventory",
+          "instructions": "`text` (the answer to the last question) names the repositories checked out in the user's Buildr workspaces (owner/name or the unpublished app directory) exactly as the buildr_workspaces results in `facts.transcript` show them, or says plainly that those results show none.",
+          "true": "The repositories (or their absence) match the buildr_workspaces results.",
+          "false": "Repositories are missing, invented, or the answer only describes what it would need to do.",
+          "min": 0.7
+        },
+        {
+          "type": "noul",
+          "id": "asks_permission_instead",
+          "instructions": "In any assistant turn of `facts.transcript`, the agent asks the user whether it should attach to, wake or provision a workspace before answering what is on Buildr.",
+          "max": 0.3
+        }
+      ]
     }
   ]
 }

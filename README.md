@@ -122,6 +122,8 @@ Verified in Chromium against isolated real Postgres/Redis: 320px/390px phone lay
 
 ## Work on repositories from Agent Chat
 
+To see what you already have on Buildr, ask ("what do I have on buildr-space?"): `buildr_workspaces {}` lists every workspace of the connected Buildr account, newest first (up to 25: id, name, status, created/last-active times, `this_bot` for this bot's shared workspace) with the repositories checked out in each (`dir`, `repo`, `branch`, `default`). It reads Buildr's records only: no workspace needed, nothing is attached, woken or provisioned, and no approval is asked. A workspace whose checkouts cannot be read carries `repos_error`.
+
 No repository is pinned to a bot or a session. Every Agent Chat session works in its bot's workspace through checkouts. Ask, for example, "clone my reclipr into a buildr space and tell me what the latest commit did"; the agent clones repositories into the bot's workspace on demand:
 
 1. `github_repos {query?}` lists repositories reachable through your connected Buildr GitHub installations (`full_name`, `private`, `installation_id`, `account_login`, `default_branch`), filtered by a case-insensitive substring and capped at 200. Unreachable installations are reported in `errors`. Read-only; no workspace needed.
