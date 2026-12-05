@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Prompts live in RON files
+
+- [ADR 0001](docs/adr/0001-prompts-live-in-ron-files.md): model-facing prose moves out of Rust string constants into `agent/prompts.ron` (platform, research-subagent and compaction prompts; `task`/`todo` descriptions), `backend/prompts.ron` (run instructions by section, run-start and no-Buildr notes, plan mode, repository-skill notice; `propose_plan`/`skill` descriptions) and `buildr/prompts.ron` (Buildr tool descriptions). RON raw strings keep the prose readable without escapes; each file is embedded with `include_str!`, parsed once into a typed struct (unknown fields rejected), and templates use named placeholders (`{target}`, `{workspace}`). Tool parameter schemas stay in Rust. Adds the `ron` crate.
+- The text sent to models is unchanged: every tool definition and instruction section was compared byte for byte before and after the move. Each crate's tests check its file parses and describes exactly its tools.
+
 ### Ask what is on Buildr: `buildr_workspaces`
 
 - New read-only tool `buildr_workspaces {}`: every workspace of the connected Buildr account (newest first, at most 25; `total`/`truncated`) with id, name, status, created/last-active times, `this_bot` and its checked-out repositories (`dir`, `repo`, `branch`, `default`) from Buildr's `GET /workspaces` and `GET /workspaces/{id}/repos`; Buildr internals (sprite names, URLs) are not passed on, and a workspace whose repos cannot be read carries `repos_error`. No workspace binding, approval, wake or provisioning; allowed in plan mode and while a publication is unresolved. The run prompt tells the agent to call it right away for "what do I have on Buildr" questions. Live, the agent had answered "what repos are running in my buildr space" by asking whether to attach a workspace first.

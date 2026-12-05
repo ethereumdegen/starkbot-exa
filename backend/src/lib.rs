@@ -11,6 +11,7 @@ mod integrations;
 mod model_catalog;
 pub mod projects;
 mod realtime;
+mod prompts;
 mod runtime;
 mod scheduler;
 mod settle;
