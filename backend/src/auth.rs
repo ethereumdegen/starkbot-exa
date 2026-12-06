@@ -645,16 +645,21 @@ fn client_hints(headers: &HeaderMap) -> (Option<String>, Option<String>) {
 struct EmailInput {
     email: String,
 }
-/// Rate limits one sign-in send (code or link) to `email` from `ip`: per email one per
-/// 30 s and five per hour, per client IP 20 per hour, and 200 per hour overall. The
-/// 30 s bucket also bounds how often a resend can replace a still-valid code.
+/// Rate limits one sign-in send (code or link) to `email` from `ip`. Checked first: 200 per
+/// hour overall and 20 per hour per client IP; then per canonical email (`Bob+x@` and
+/// `bob@` share) one per 30 s and ten per hour, and per (canonical email, IP) five per
+/// hour, so one sender alone cannot use up an address's hourly quota. The 30 s bucket also
+/// bounds how often a resend can replace a still-valid code. Residual risk: senders on
+/// several IPs can still use up an address's quota or the global one (docs/security.md).
 fn limit_sign_in(state: &AppState, ip: &str, email: &str) -> ApiResult<()> {
-    use crate::ratelimit::{EMAIL_BURST, EMAIL_HOURLY, SIGN_IN_GLOBAL, SIGN_IN_IP};
+    use crate::ratelimit::{EMAIL_BURST, EMAIL_HOURLY, EMAIL_IP_HOURLY, SIGN_IN_GLOBAL, SIGN_IN_IP};
+    let email = canonical_email(email);
     state.limits.check(&[
+        ("sign-in:global".to_owned(), SIGN_IN_GLOBAL),
+        (format!("sign-in:ip:{ip}"), SIGN_IN_IP),
         (format!("sign-in:email-burst:{email}"), EMAIL_BURST),
         (format!("sign-in:email-hour:{email}"), EMAIL_HOURLY),
-        (format!("sign-in:ip:{ip}"), SIGN_IN_IP),
-        ("sign-in:global".to_owned(), SIGN_IN_GLOBAL),
+        (format!("sign-in:email-ip:{ip}:{email}"), EMAIL_IP_HOURLY),
     ])
 }
 /// Refuses replacing a valid browser session of a different user unless `replace` is

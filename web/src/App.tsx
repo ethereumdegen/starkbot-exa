@@ -13,6 +13,7 @@ import { SecretsPage } from './Secrets';
 import { SkillsPage } from './Skills';
 import { BotSkillsPage } from './BotSkills';
 import { EvalsPage } from './Evals';
+import { nextPath } from './nextPath';
 export function App() { return <BrowserRouter><IdentityApp/></BrowserRouter>; }
 function IdentityApp() {
   const [me,setMe]=useState<Me|null>(null);const [loading,setLoading]=useState(true);const [error,setError]=useState('');
@@ -50,7 +51,7 @@ function IdentityApp() {
   if(loading)return <main className="welcome" role="status">Connecting to your workspace…</main>;
   const signIn=<SignIn error={error} connected={refresh}/>;
   return <Routes>
-    <Route path="/sign-in" element={me?<Navigate to={nextPath(location.search)} replace/>:signIn}/>
+    <Route path="/sign-in" element={me?<Navigate to={nextPath(location.search,window.location.origin)} replace/>:signIn}/>
     <Route path="/sign-in/verify" element={<MagicLink me={me} connected={refresh}/>}/>
     <Route path="/device" element={me?(native?<main className="welcome"><h1>Approve in your browser</h1><p>Open the device verification URL in a browser signed in to this workspace. API keys cannot approve new credentials.</p></main>:<Device me={me}/>):signIn}/>
     <Route path="*" element={me?<WorkspaceProvider key={`${me.user.id}:${me.user.role}:${me.credential.scope}`} me={me} refreshAuthority={refresh}><SignedIn logout={logout}/></WorkspaceProvider>:signIn}/>
@@ -112,8 +113,6 @@ function SignIn({error,connected}:{error:string;connected:()=>Promise<void>}) {
     </div>}
   </main>;
 }
-/** `?next=` of the sign-in URL: a path on this origin, else the bot list. */
-function nextPath(search:string){const next=new URLSearchParams(search).get('next');return next&&next.startsWith('/')&&!next.startsWith('//')&&!next.startsWith('/sign-in')?next:'/bots';}
 /** A 409 `session_exists`: this browser is signed in as someone else; switching needs `replace_session`. */
 function sessionExists(reason:unknown){
   if(!(reason instanceof ApiError&&reason.status===409&&reason.detail.code==='session_exists'))return undefined;

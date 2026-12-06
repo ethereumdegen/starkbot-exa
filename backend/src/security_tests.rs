@@ -63,6 +63,44 @@ async fn sign_in_sends_are_limited_per_email_and_client_ip_and_a_resend_cannot_d
 }
 
 #[tokio::test]
+async fn one_sender_cannot_use_up_an_email_and_plus_aliases_share_its_buckets() {
+    let f = Fixture::new(&[("CLIENT_IP_HEADER", "cf-connecting-ip")]).await;
+    let send = |email: String, ip: &'static str| {
+        let f = &f;
+        async move {
+            let request = Request::post("/api/v3/auth/code")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::ORIGIN, PUBLIC_URL)
+                .header("x-forwarded-for", "107.5.122.36, 172.70.100.99, 10.30.207.194")
+                .header("cf-connecting-ip", ip)
+                .body(Body::from(json!({"email":email}).to_string()))
+                .unwrap();
+            f.app.clone().oneshot(request).await.unwrap().status()
+        }
+    };
+    // `+tag` aliases are one mailbox: the 30 s bucket is shared.
+    assert_eq!(send("Bob+1@example.com".into(), "6.6.6.6").await, StatusCode::OK);
+    assert_eq!(send("bob+2@example.com".into(), "6.6.6.6").await, StatusCode::TOO_MANY_REQUESTS);
+    // One attacker IP gets five sends an hour to the address, however it is spelled.
+    for n in 2..=5 {
+        f.state.limits.forget("sign-in:email-burst:");
+        assert_eq!(send(format!("bob+{n}@example.com"), "6.6.6.6").await, StatusCode::OK, "send {n}");
+    }
+    f.state.limits.forget("sign-in:email-burst:");
+    assert_eq!(send("bob+6@example.com".into(), "6.6.6.6").await, StatusCode::TOO_MANY_REQUESTS);
+    // The owner, from another IP, still gets a code.
+    assert_eq!(send("bob@example.com".into(), "107.5.122.36").await, StatusCode::OK);
+    assert!(!f.delivery.last("bob@example.com", "email").is_empty());
+    // Residual risk: several IPs together still use up the address's ten per hour.
+    for ip in ["8.8.8.8", "8.8.8.8", "8.8.8.8", "8.8.4.4"] {
+        f.state.limits.forget("sign-in:email-burst:");
+        assert_eq!(send("bob@example.com".into(), ip).await, StatusCode::OK);
+    }
+    f.state.limits.forget("sign-in:email-burst:");
+    assert_eq!(send("bob@example.com".into(), "9.9.9.9").await, StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
 async fn device_starts_are_limited_per_client_ip_and_by_the_pending_total() {
     let f = Fixture::new(&[("TRUST_PROXY_HEADERS", "1")]).await;
     for n in 0..10 {
@@ -166,4 +204,21 @@ fn trust_proxy_headers_is_a_count_of_trusted_proxies() {
     assert_eq!(parse(Some("2")).unwrap(), 2);
     assert_eq!(parse(Some("false")).unwrap(), 0);
     assert!(parse(Some("9")).is_err() && parse(Some("yes")).is_err());
+}
+
+#[test]
+fn client_ip_header_is_a_lowercased_header_name() {
+    let dir = crate::db::tests::TempDir::new();
+    let parse = |value: Option<&str>| {
+        crate::config::Config::from_lookup(|name| match name {
+            "CLIENT_IP_HEADER" => value.map(str::to_owned),
+            "DATA_DIR" => Some(dir.0.display().to_string()),
+            "INTEGRATION_ENCRYPTION_KEY" | "SECRET_STORE_ENCRYPTION_KEY" => Some("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into()),
+            _ => None,
+        })
+        .map(|config| config.client_ip_header)
+    };
+    assert_eq!(parse(None).unwrap(), None);
+    assert_eq!(parse(Some(" CF-Connecting-IP ")).unwrap().as_deref(), Some("cf-connecting-ip"));
+    assert!(parse(Some("not a header")).is_err());
 }

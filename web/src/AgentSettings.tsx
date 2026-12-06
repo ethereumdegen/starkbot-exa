@@ -5,6 +5,7 @@ import { botWorkspaceSchema, checkoutsSchema, type ModelCatalog, type Session } 
 import { CheckoutSource } from './Bots';
 import { ErrorNotice, useAction, useBotScope, useResource, useWorkspace } from './state';
 import { PlanUsage } from './ChatGPTPlan';
+import { providerIssue } from './providerStatus';
 export function SessionSettings({session,catalog,loading,error,retry,provider,model,locked,checking,busy,changed,changeProvider,changeModel,saveModel,refresh}:{session:Session;catalog?:ModelCatalog;loading:boolean;error:string;retry:()=>void;provider:string;model:string;locked:boolean;checking:boolean;busy:boolean;changed:boolean;changeProvider:(value:string)=>void;changeModel:(value:string)=>void;saveModel:()=>Promise<void>;refresh:()=>Promise<void>}) {
  const {canWrite}=useWorkspace();const {bot,base,root}=useBotScope();const action=useAction();const checkouts=useResource(`${base}/sessions/${session.id}/checkouts`,checkoutsSchema,'session',session.id);
  const botWorkspace=useResource(`${base}/workspace`,botWorkspaceSchema,'bot',bot.id);
@@ -18,19 +19,20 @@ export function SessionSettings({session,catalog,loading,error,retry,provider,mo
  </section>;
 }
 function ModelSelection({session,catalog,loading,error,retry,provider,model,locked,checking,busy,changed,changeProvider,changeModel,save}:{session:Session;catalog?:ModelCatalog;loading:boolean;error:string;retry:()=>void;provider:string;model:string;locked:boolean;checking:boolean;busy:boolean;changed:boolean;changeProvider:(value:string)=>void;changeModel:(value:string)=>void;save:()=>void}) {
- const {canWrite,admin}=useWorkspace();const selected=catalog?.providers.find(item=>item.id===provider);
+ const {canWrite,admin}=useWorkspace();const selected=catalog?.providers.find(item=>item.id===provider);const issue=providerIssue(catalog,provider,locked);
  return <section className="model-selection" aria-labelledby="model-selection-heading">
   <h2 id="model-selection-heading">Session model</h2>
   {loading&&<p role="status" className="muted">Loading provider and model choices…</p>}
   <ErrorNotice message={error}/>{error&&<button disabled={busy} onClick={retry}>Retry model choices</button>}
   <div className="form-row">
    <label>Provider<select value={provider} disabled={!canWrite||locked||checking||busy||!catalog} onChange={e=>changeProvider(e.target.value)}>{!provider&&<option value="">Loading providers…</option>}{provider&&!catalog?.providers.some(item=>item.id===provider)&&<option value={provider}>{provider} (current)</option>}{catalog?.providers.map(item=><option key={item.id} value={item.id}>{item.name}</option>)}</select></label>
-   <label>Model<select value={model} disabled={!canWrite||locked||checking||busy||!catalog} onChange={e=>changeModel(e.target.value)}>{!model&&<option value="">Loading models…</option>}{model&&!selected?.models.some(item=>item.id===model)&&<option value={model}>{model}{session.model===model?' (current)':''}</option>}{selected?.models.map(item=><option key={item.id} value={item.id}>{item.name}</option>)}</select></label>
+   <label>Model<select value={model} disabled={!canWrite||locked||checking||busy||!catalog} onChange={e=>changeModel(e.target.value)}>{!model&&<option value="">{catalog?issue?.reason||'No model selected':'Loading models…'}</option>}{model&&!selected?.models.some(item=>item.id===model)&&<option value={model}>{model}{session.model===model?' (current)':''}</option>}{selected?.models.map(item=><option key={item.id} value={item.id}>{item.name}</option>)}</select></label>
   </div>
   {locked?<p className="muted">Model locked: this session has started. Use New session in the sidebar to choose another provider or model.</p>:<><p className="muted">You can change this selection until the first run or consumed provider context. Model availability depends on your provider account.</p>{checking&&<p role="status" className="muted">Checking whether this session has started…</p>}{canWrite&&<button disabled={busy||checking||!catalog||!provider||!model||!changed} onClick={save}>Save model</button>}</>}
-  {selected&&<p role="status" className={selected.configured?'muted':'notice'}>{selected.configured?selected.id==='chatgpt'?'Models offered by the connected ChatGPT plan. Every run in this session uses that plan.':`${selected.name} connected. This does not guarantee access to every listed model.`:<>{selected.id==='chatgpt'?selected.notice||'The ChatGPT plan is not connected.':`${selected.name} API key is not connected.`} {admin?native?<a href={`${serverOrigin()}/admin/connections`} target="_blank" rel="noreferrer">Open connection settings in your browser</a>:<Link to="/admin/connections">Open connection settings</Link>:<>Ask an admin to connect this provider.</>} You can save this session now; starting inference requires a connected provider.</>}</p>}
-  {selected?.id==='chatgpt'&&selected.configured&&<PlanUsage/>}
-  {selected?.configured&&selected.notice&&<p className="muted">{selected.notice}</p>}
+  {issue?<p role="status" className="notice">{issue.reason} {admin?native?<a href={`${serverOrigin()}/admin/connections`} target="_blank" rel="noreferrer">Open connection settings in your browser</a>:<Link to="/admin/connections">Open connection settings</Link>:<>Ask an admin to connect this provider.</>}{!locked&&' You can save this session now; starting inference requires a connected provider with models.'}</p>
+  :selected&&<p role="status" className="muted">{selected.id==='chatgpt'?'Models offered by the connected ChatGPT plan. Every run in this session uses that plan.':`${selected.name} connected. This does not guarantee access to every listed model.`}</p>}
+  {!issue&&selected?.id==='chatgpt'&&<PlanUsage/>}
+  {!issue&&selected?.notice&&<p className="muted">{selected.notice}</p>}
   <p className="muted">Conversational inference does not require Buildr. Remote coding tools require an active Buildr connection.</p>
  </section>;
 }

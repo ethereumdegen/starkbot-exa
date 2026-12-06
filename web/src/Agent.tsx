@@ -14,13 +14,15 @@ import { AgentUnresolved } from './AgentUnresolved';
 import type { ToolContext } from './AgentTools';
 import './Agent.css';
 import { RunErrorNotice } from './ChatGPTPlan';
+import { providerIssue } from './providerStatus';
+import { secretsAwaitingOthers, waitingText } from './approvalSecrets';
 const sessionsSchema=z.array(sessionSchema),runsSchema=z.array(runSchema),inputsSchema=z.array(pendingSchema),approvalsSchema=z.array(approvalSchema),membersSchema=z.array(memberSchema),readSchema=z.array(sessionReadSchema),unresolvedSchema=z.array(unresolvedOperationSchema);
 const contextSchema=z.object({context:z.string().optional(),chatMessage:z.string().optional()});
 const taskBoardSchema=z.object({note:z.object({board_id:z.string()})}),linkedBoardSchema=z.object({board:boardSchema});
 const panelTabSchema=z.enum(['todo','review','plans','evidence']);
 const childCallSchema=z.object({tool_call_id:z.string()});
 export function AgentPage(){
- const {canWrite}=useWorkspace();const {bot,base,root}=useBotScope();const {sessionId}=useParams();const navigate=useMountedNavigate();const location=useLocation();const context=contextSchema.safeParse(location.state);
+ const {canWrite,me}=useWorkspace();const {bot,base,root}=useBotScope();const {sessionId}=useParams();const navigate=useMountedNavigate();const location=useLocation();const context=contextSchema.safeParse(location.state);
  const mobile=useMobileNavigation();
  const rootPath=`${root}/agent`;const settingsPage=location.pathname.endsWith('/settings');
  const sessions=useResource(`${base}/sessions?limit=100`,sessionsSchema,'bot',bot.id,'id');
@@ -85,7 +87,6 @@ export function AgentPage(){
  const modelChecking=runs.loading||transcript.loading||!!runs.error||!!transcript.error;
  useEffect(()=>{if(modelLocked){setProvider(session.data?.provider||'');setModel(session.data?.model||'');}},[modelLocked,session.data?.provider,session.data?.model]);
  const modelReady=!!provider&&!!model;
- const selectedProvider=catalog.data?.providers.find(item=>item.id===provider);
  const modelChanged=provider!==session.data?.provider||model!==session.data?.model;
  const saveModel=async()=>{
   if(!modelReady)throw new Error('Wait for the model choices to load.');
@@ -94,19 +95,29 @@ export function AgentPage(){
  };
  const pendingApprovals=approvals.data?.filter(approval=>approval.status==='pending')||[];
  const pendingPlan=pendingApprovals.find(approval=>approval.tool_call.name==='propose_plan');
+ // Approvals injecting someone else's secret wait for that owner; the alert never asks this user for them.
+ const waitingApprovals=pendingApprovals.filter(approval=>secretsAwaitingOthers(approval.binding,me.user.id).length>0);
+ const yours=pendingApprovals.length-waitingApprovals.length;
+ const approvalAlert=pendingPlan?pendingApprovals.length===1?'A plan is ready for your review':`A plan and ${pendingApprovals.length-1} more ${pendingApprovals.length===2?'action need':'actions need'} review`
+  :!waitingApprovals.length?pendingApprovals.length===1?'An action needs your approval':`${pendingApprovals.length} actions need approval`
+  :!yours?waitingApprovals.length===1?waitingText(secretsAwaitingOthers(waitingApprovals[0].binding,me.user.id)):`${waitingApprovals.length} actions are waiting for their secrets' owners`
+  :`${yours} ${yours===1?'action needs':'actions need'} your approval; ${waitingApprovals.length} waiting for their secrets' owners`;
  const planList=plans.data||[];
  const panelTab=panel==='review'&&!pendingPlan?'todo':panel==='plans'&&!planList.length?'todo':panel;
  const planMode=session.data?.mode==='plan';
  // Open a newly proposed plan for review on desktop (once per approval).
  const reviewed=useRef(new Set<string>());
  useEffect(()=>{if(!pendingPlan||reviewed.current.has(pendingPlan.id))return;reviewed.current.add(pendingPlan.id);if(!mobile)setPanel('review');},[pendingPlan?.id]);
- const sendDisabled=action.busy||sending||!message.trim()||!modelReady||(modelChanged&&modelChecking)||(mode==='turn'&&selectedProvider?.configured===false);
+ const issue=providerIssue(catalog.data,provider,modelLocked);
+ const sendDisabled=action.busy||sending||!message.trim()||!modelReady||(modelChanged&&modelChecking)||(mode==='turn'&&!!issue);
+ // Before the first run: move this session to a usable provider in one click.
+ const switchProvider=issue?.switchTo&&!modelChecking?()=>{const target=issue.switchTo!;void action.run(async()=>{try{await api(`${base}/sessions/${sessionId}`,'PATCH',{provider:target.id,model:target.model});}catch(reason){if(reason instanceof ApiError&&reason.status===409)setServerLocked(true);throw reason;}setProvider(target.id);setModel(target.model);await session.refresh();});}:undefined;
  const submit=()=>{
   if(!canWrite||!valid||sendDisabled||sendingInput.current||compositionActive.current)return;
   sendingInput.current=true;setSending(true);
   void action.run(async()=>{
    if(!modelReady)throw new Error('Wait for the model choices to load.');
-   if(mode==='turn'&&selectedProvider?.configured===false)throw new Error('Ask an admin to connect this provider under Admin › Connections before starting a turn.');
+   if(mode==='turn'&&issue)throw new Error(issue.reason);
    if(modelChanged){if(modelLocked)throw new Error('The model is locked after a session starts. Create a new session to change it.');if(modelChecking)throw new Error('Wait while the session start state is checked.');await saveModel();}
    const path=mode==='queue'?`sessions/${sessionId}/inputs`:mode==='steer'?`runs/${active?.id}/steer`:`sessions/${sessionId}/messages`;
    await api(`${base}/${path}`,'POST',{message,command_id:inputId.current});
@@ -176,7 +187,7 @@ export function AgentPage(){
        {!transcript.loading&&!transcript.error&&!transcript.data?.length&&<div className="agent-welcome"><div className="agent-welcome-mark" aria-hidden="true">✦</div><h2>{planMode?'What should we plan?':'What would you like to work on?'}</h2><p>{planMode?'Plan mode explores read-only and ends with a plan for your review. Nothing changes until you approve it.':'Ask a question, plan a change, or give your agent a task. This conversation is shared with your team.'}</p><span>{modelLocked?'Continue with this session’s saved model.':'Choose your model and permissions in Settings, or just start a conversation.'}</span></div>}
        {transcript.data&&<AgentTranscript entries={transcript.data} members={members.data||[]} context={toolContext}/>}
        <RunErrorNotice message={latest?.error}/>
-       {!!approvals.data?.length&&<AgentApprovals approvals={approvals.data} region={approvalRegion} dialog={mobile&&reviewingApprovals} closeDialog={()=>setReviewingApprovals(false)} error={action.error} busy={action.busy} canWrite={canWrite} run={task=>void action.run(task)} resolve={resolve} openPlan={openPlanApproval}/>}
+       {!!approvals.data?.length&&<AgentApprovals approvals={approvals.data} region={approvalRegion} dialog={mobile&&reviewingApprovals} closeDialog={()=>setReviewingApprovals(false)} error={action.error} busy={action.busy} canWrite={canWrite} userId={me.user.id} run={task=>void action.run(task)} resolve={resolve} openPlan={openPlanApproval}/>}
        {!!inputs.data?.length&&<section className="agent-queued" aria-label="Queued inputs"><h2>Queued for the next turn</h2>{inputs.data.map(input=><article key={input.id}><p>{input.message}</p><div><small>{members.data?.find(member=>member.id===input.user_id)?.display_name||input.user_id} · {date(input.created_at)}</small>{canWrite&&<button disabled={action.busy} onClick={()=>void action.run(async()=>{await api(`${base}/sessions/${sessionId}/inputs/${input.id}`,'DELETE');await inputs.refresh();})}>Remove queued input</button>}</div></article>)}</section>}
       </div>
      </div>
@@ -186,8 +197,8 @@ export function AgentPage(){
      <TodoHud phases={todo.data?.phases||[]} open={panelTab==='todo'} onOpen={()=>setPanel(panelTab==='todo'?null:'todo')}/>
      {!!unresolved.data?.length&&<AgentUnresolved operations={unresolved.data} canWrite={canWrite} busy={action.busy} resolve={resolveOperation}/>}
      {latest&&<div className="agent-run-status"><span className={`agent-status-dot${active?' agent-status-active':''}`} aria-hidden="true"/><span role="status">{latest.status.replaceAll('_',' ')}</span><span className="agent-token-usage">{latest.usage.input_tokens.toLocaleString()} in / {latest.usage.output_tokens.toLocaleString()} out</span>{canWrite&&<details className="agent-run-actions"><summary>Run actions</summary><div><button className="agent-run-actions-close" type="button" onClick={event=>{const details=event.currentTarget.closest('details');if(details){details.open=false;details.querySelector('summary')?.focus({preventScroll:true});}}}>Close run actions</button><button disabled={action.busy} title="Settle unconfirmed operations from remote evidence: known jobs, file writes (read back) and pull requests (re-issued once; never duplicated)" onClick={()=>void action.run(async()=>{await api(`${base}/runs/${latest.id}/reconcile`,'POST',{});await refresh();})}>Reconcile remote operations</button>{active&&<button disabled={action.busy} onClick={()=>{if(confirm('Stop new agent work? Existing remote jobs may still run.'))void action.run(async()=>{await api(`${base}/runs/${active.id}/cancel`,'POST',{});await refresh();});}}>Cancel new work</button>}</div></details>}</div>}
-     {!!pendingApprovals.length&&<div className="agent-approval-alert" role="status"><span>{pendingPlan?pendingApprovals.length===1?'A plan is ready for your review':`A plan and ${pendingApprovals.length-1} more ${pendingApprovals.length===2?'action need':'actions need'} review`:pendingApprovals.length===1?'An action needs your approval':`${pendingApprovals.length} actions need approval`}</span><button id="agent-review-approvals" onClick={()=>{followConversation.current=false;if(pendingPlan&&pendingApprovals.length===1){setPanel('review');return;}if(mobile)setReviewingApprovals(true);else{approvalRegion.current?.scrollIntoView({block:'start'});approvalRegion.current?.focus({preventScroll:true});}}}>{pendingPlan&&pendingApprovals.length===1?'Review plan':`Review ${pendingApprovals.length===1?'approval':'approvals'}`}</button></div>}
-     {session.data.archived?<div className="agent-archived" role="status"><ErrorNotice message={action.error}/><p>This conversation is archived.{canWrite?' Unarchive it to continue.':''}</p>{canWrite&&<button disabled={action.busy} onClick={()=>void action.run(async()=>{await api(`${base}/sessions/${sessionId}`,'PATCH',{archived:false});await refresh();})}>Unarchive session</button>}</div>:canWrite?<AgentComposer message={message} change={value=>{setMessage(value);inputId.current=uuid();}} mode={mode} setMode={setMode} runActive={!!active} planMode={planMode} sending={sending} busy={action.busy} sendDisabled={sendDisabled} submit={submit} textarea={textarea} compositionActive={compositionActive} mobile={mobile} error={action.error} unconfiguredProvider={mode==='turn'&&selectedProvider?.configured===false?selectedProvider.name:undefined} settingsPath={`${rootPath}/${sessionId}/settings`} model={model} planUsage={provider==='chatgpt'} modelSaveHint={!modelLocked&&modelChanged} skillsPath={`${base}/sessions/${sessionId}/skills`}/>:<p className="agent-readonly">You have view-only access to this conversation. Model and execution details are available in Settings.</p>}
+     {!!pendingApprovals.length&&<div className="agent-approval-alert" role="status"><span>{approvalAlert}</span><button id="agent-review-approvals" onClick={()=>{followConversation.current=false;if(pendingPlan&&pendingApprovals.length===1){setPanel('review');return;}if(mobile)setReviewingApprovals(true);else{approvalRegion.current?.scrollIntoView({block:'start'});approvalRegion.current?.focus({preventScroll:true});}}}>{pendingPlan&&pendingApprovals.length===1?'Review plan':`Review ${pendingApprovals.length===1?'approval':'approvals'}`}</button></div>}
+     {session.data.archived?<div className="agent-archived" role="status"><ErrorNotice message={action.error}/><p>This conversation is archived.{canWrite?' Unarchive it to continue.':''}</p>{canWrite&&<button disabled={action.busy} onClick={()=>void action.run(async()=>{await api(`${base}/sessions/${sessionId}`,'PATCH',{archived:false});await refresh();})}>Unarchive session</button>}</div>:canWrite?<AgentComposer message={message} change={value=>{setMessage(value);inputId.current=uuid();}} mode={mode} setMode={setMode} runActive={!!active} planMode={planMode} sending={sending} busy={action.busy} sendDisabled={sendDisabled} submit={submit} textarea={textarea} compositionActive={compositionActive} mobile={mobile} error={action.error} providerIssue={mode==='turn'?issue?.reason:undefined} switchProvider={mode==='turn'&&issue?.switchTo&&switchProvider?{name:issue.switchTo.name,run:switchProvider}:undefined} settingsPath={`${rootPath}/${sessionId}/settings`} model={model} planUsage={provider==='chatgpt'&&!issue} modelSaveHint={!modelLocked&&modelChanged} skillsPath={`${base}/sessions/${sessionId}/skills`}/>:<p className="agent-readonly">You have view-only access to this conversation. Model and execution details are available in Settings.</p>}
     </div>
    </>:<div className="agent-no-session"><ErrorNotice message={action.error||session.error}/><Loading loading={!!sessionId&&session.loading}/>{sessionId&&!session.loading&&!session.error?<ErrorNotice message="This session is unavailable for this bot."/>:!sessionId&&<div className="empty"><div className="agent-welcome-mark" aria-hidden="true">✦</div><h1>Your agent, ready to help</h1><p>Choose a conversation or use New session in the sidebar to ask questions, plan changes, and work with your team.</p><p className="muted">New sessions use the workspace's default model. No provider key or compute setup is needed to create one.</p></div>}</div>}
   </section>

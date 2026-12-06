@@ -52,6 +52,17 @@ struct StubState {
     id_token: IdToken,
     expires_in: i64,
     refresh_refused: Option<&'static str>,
+    /// The account the stub signs ID tokens for (sign-ins and refreshes).
+    subject: String,
+    email: String,
+    /// How long a refresh takes.
+    refresh_delay_ms: u64,
+    /// The `scope` a refresh returns (omitted when `None`: the grant is retained).
+    refresh_scope: Option<String>,
+    /// The code exchange returns no ID token (incomplete credentials).
+    omit_id_token: bool,
+    /// The account's models endpoint lists nothing.
+    no_models: bool,
     respond: Respond,
     counter: u32,
     exchanges: Vec<HashMap<String, String>>,
@@ -80,6 +91,12 @@ impl Stub {
             id_token: IdToken::Valid,
             expires_in: 3600,
             refresh_refused: None,
+            subject: SUBJECT.into(),
+            email: EMAIL.into(),
+            refresh_delay_ms: 150,
+            refresh_scope: None,
+            omit_id_token: false,
+            no_models: false,
             respond: Respond::Complete,
             counter: 0,
             exchanges: Vec::new(),
@@ -121,8 +138,15 @@ impl Stub {
                 "/v1/models",
                 get(move |headers: HeaderMap| {
                     let auth = headers.get(header::AUTHORIZATION).map(|v| v.to_str().unwrap().to_owned()).unwrap_or_default();
-                    d.0.lock().unwrap().model_auth.push(auth);
-                    async {
+                    let no_models = {
+                        let mut state = d.0.lock().unwrap();
+                        state.model_auth.push(auth);
+                        state.no_models
+                    };
+                    async move {
+                        if no_models {
+                            return Json(json!({"models":[{"slug":"internal-preview","display_name":"Hidden","visibility":"hide"}]}));
+                        }
                         Json(json!({"models":[
                             {"slug":"gpt-6.2-sol","display_name":"GPT-6.2 Sol","visibility":"list"},
                             {"slug":"internal-preview","display_name":"Hidden","visibility":"hide"},
@@ -196,34 +220,39 @@ async fn token(stub: Stub, form: HashMap<String, String>) -> axum::response::Res
         let now = chrono::Utc::now().timestamp();
         let (audience, nonce) = match state.id_token {
             IdToken::WrongAudience => ("oaiapp_someone_else".to_owned(), state.nonce.clone()),
-            IdToken::WrongNonce => (CLIENT.to_owned(), "another-nonce".to_owned()),
-            _ => (CLIENT.to_owned(), state.nonce.clone()),
+            IdToken::WrongNonce => (form["client_id"].clone(), "another-nonce".to_owned()),
+            _ => (form["client_id"].clone(), state.nonce.clone()),
         };
-        let claims = json!({"iss":state.origin,"sub":SUBJECT,"aud":[audience],"nonce":nonce,"email":EMAIL,"email_verified":true,"name":"Plan Owner","iat":now,"exp":now+3600,"https://api.openai.com/auth":{"per_user_salt":"salt"}});
+        let claims = json!({"iss":state.origin,"sub":state.subject,"aud":[audience],"nonce":nonce,"email":state.email,"email_verified":true,"name":"Plan Owner","iat":now,"exp":now+3600,"https://api.openai.com/auth":{"per_user_salt":"salt"}});
         let mut id_token = jwt(&claims);
         if state.id_token == IdToken::BadSignature {
             let forged = URL_SAFE_NO_PAD.encode(json!({"iss":state.origin,"sub":"attacker","aud":[CLIENT],"nonce":state.nonce,"iat":now,"exp":now+3600}).to_string());
             let parts: Vec<&str> = id_token.split('.').collect();
             id_token = format!("{}.{forged}.{}", parts[0], parts[2]);
         }
-        let response = issue(&mut state, Some(id_token), true);
+        let omit = state.omit_id_token;
+        let response = issue(&mut state, (!omit).then_some(id_token), true);
         return Json(response).into_response();
     }
     assert_eq!(form["grant_type"], "refresh_token");
-    let refused = {
+    let (refused, delay) = {
         let mut state = stub.0.lock().unwrap();
         state.refreshes.push(form.clone());
-        state.refresh_refused
+        (state.refresh_refused, state.refresh_delay_ms)
     };
     // Slow enough that concurrent callers would race without single-flight.
-    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
     if let Some(code) = refused {
         return (StatusCode::BAD_REQUEST, Json(json!({"error":code}))).into_response();
     }
     let mut state = stub.0.lock().unwrap();
     let now = chrono::Utc::now().timestamp();
-    let id_token = jwt(&json!({"iss":state.origin,"sub":SUBJECT,"aud":CLIENT,"iat":now,"exp":now+3600}));
-    Json(issue(&mut state, Some(id_token), false)).into_response()
+    let id_token = jwt(&json!({"iss":state.origin,"sub":state.subject,"aud":form["client_id"],"iat":now,"exp":now+3600}));
+    let mut response = issue(&mut state, Some(id_token), false);
+    if let Some(scope) = &state.refresh_scope {
+        response["scope"] = json!(scope);
+    }
+    Json(response).into_response()
 }
 
 fn issue(state: &mut StubState, id_token: Option<String>, scope: bool) -> Value {
@@ -317,6 +346,36 @@ impl Plan {
     }
     async fn metadata(&self) -> Value {
         self.row().await.try_get("metadata").unwrap()
+    }
+    /// The live connection's stored refresh token.
+    async fn stored_refresh(&self) -> String {
+        let row = self.row().await;
+        let tokens: Value = serde_json::from_str(&integrations::decrypt_secret(&self.f.state, &row).unwrap()).unwrap();
+        tokens["refresh_token"].as_str().unwrap().to_owned()
+    }
+    /// The latest refresh token the stub issued.
+    fn issued_refresh(&self) -> String {
+        self.stub.with(|state| state.issued.iter().rev().find(|token| token.starts_with("rt-")).cloned().unwrap())
+    }
+    /// The tokens revoked at the stub, in order.
+    fn revoked(&self) -> Vec<String> {
+        self.stub.with(|state| state.revocations.iter().map(|form| form["token"].clone()).collect())
+    }
+    /// The live connection's access token is due for renewal.
+    async fn expire(&self) {
+        sqlx::query("UPDATE integrations SET metadata=json_set(metadata,'$.expires_at',$1) WHERE kind='chatgpt' AND revoked_at IS NULL")
+            .bind(json!(db::now()).as_str().unwrap().to_owned())
+            .execute(&self.f.state.db.writer)
+            .await
+            .unwrap();
+    }
+    /// Waits until the stub has received `count` refresh requests.
+    async fn refreshes_reach(&self, count: usize) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while self.stub.with(|state| state.refreshes.len()) < count {
+            assert!(std::time::Instant::now() < deadline, "the refresh never reached the token endpoint");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
     }
     /// Every issued token is absent from `text`.
     fn assert_no_tokens(&self, text: &str, what: &str) {
@@ -667,4 +726,187 @@ async fn a_usage_limit_fails_the_run_with_a_manage_usage_hint() {
     assert!(error.contains("subscription_sharing_usage_limit_exceeded") && error.contains("req_limit_1"), "{error}");
     assert!(!error.contains("limit for this user"), "server text is not echoed");
     assert_eq!(p.stub.with(|state| state.responses.len()), 1, "usage-limit errors are not retried");
+}
+
+#[tokio::test]
+async fn a_refresh_whose_caller_is_cancelled_still_stores_the_rotated_tokens() {
+    let p = Plan::new().await;
+    p.stub.with(|state| {
+        state.expires_in = 60;
+        state.refresh_delay_ms = 300;
+    });
+    let connection = p.connect().await;
+    p.stub.with(|state| state.expires_in = 3600);
+    let id = Uuid::parse_str(connection["id"].as_str().unwrap()).unwrap();
+    let signed_in = p.stored_refresh().await;
+    // The single writer is busy as well while the refresh is in flight.
+    let writer = p.f.state.db.write().await.unwrap();
+    let mut caller = Box::pin(chatgpt::access_token(&p.f.state, id, 1));
+    tokio::select! {
+        _ = &mut caller => panic!("the refresh finished before the caller was cancelled"),
+        () = p.refreshes_reach(1) => {}
+    }
+    // The run is stopped mid-refresh: OpenAI has already spent the signed-in token.
+    drop(caller);
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    drop(writer);
+    // The next caller gets the rotated tokens without refreshing again.
+    let renewed = chatgpt::access_token(&p.f.state, id, 1).await.unwrap();
+    assert_eq!(renewed, p.stub.with(|state| state.access.clone()));
+    assert_eq!(p.stub.with(|state| state.refreshes.len()), 1, "the cancelled refresh was completed, not repeated");
+    let rotated = p.stored_refresh().await;
+    assert_eq!(rotated, p.issued_refresh());
+    assert_ne!(rotated, signed_in);
+    // And the following refresh presents the rotated refresh token.
+    p.expire().await;
+    chatgpt::access_token(&p.f.state, id, 1).await.unwrap();
+    let second = p.stub.with(|state| state.refreshes[1].clone());
+    assert_eq!(second["refresh_token"], rotated);
+    assert_eq!(p.metadata().await["status"], "connected");
+}
+
+#[tokio::test]
+async fn discarded_plan_sessions_are_revoked_at_openai() {
+    let p = Plan::new().await;
+    // Replacing a connection ends the previous renewable session.
+    let first = p.connect().await;
+    let replaced = p.stored_refresh().await;
+    p.connect().await;
+    assert_eq!(p.revoked(), std::slice::from_ref(&replaced), "the replaced connection's refresh token is revoked");
+    assert_eq!(p.stub.with(|state| state.revocations[0]["client_id"].clone()), CLIENT);
+    assert!(chatgpt::access_token(&p.f.state, Uuid::parse_str(first["id"].as_str().unwrap()).unwrap(), 1).await.is_err());
+
+    // A refresh that no longer grants plan usage: the renewed session is ended.
+    p.stub.with(|state| state.refresh_scope = Some("email offline_access openid profile resource.invoke".into()));
+    p.expire().await;
+    let id = Uuid::parse_str(p.row().await.try_get::<String, _>("id").unwrap().as_str()).unwrap();
+    let error = chatgpt::access_token(&p.f.state, id, 1).await.unwrap_err();
+    assert!(error.2.contains("needs re-connection"), "{}", error.2);
+    assert_eq!(p.revoked().last(), Some(&p.issued_refresh()), "the still-valid renewed session is revoked");
+    p.stub.with(|state| state.refresh_scope = None);
+
+    // A renewed identity of another account: the session is ended.
+    let connection = p.connect().await;
+    let id = Uuid::parse_str(connection["id"].as_str().unwrap()).unwrap();
+    p.stub.with(|state| state.subject = "user-sub-intruder".into());
+    p.expire().await;
+    assert!(chatgpt::access_token(&p.f.state, id, 1).await.unwrap_err().2.contains("needs re-connection"));
+    assert_eq!(p.revoked().last(), Some(&p.issued_refresh()));
+    assert_eq!(p.metadata().await["status"], "needs_reconnect");
+    p.stub.with(|state| state.subject = SUBJECT.into());
+
+    // A refresh that races a replacement: its new tokens are revoked, never handed out.
+    let connection = p.connect().await;
+    let id = Uuid::parse_str(connection["id"].as_str().unwrap()).unwrap();
+    p.stub.with(|state| state.refresh_delay_ms = 300);
+    p.expire().await;
+    let before = p.stub.with(|state| state.refreshes.len());
+    let racing = tokio::spawn({
+        let state = p.f.state.clone();
+        async move { chatgpt::access_token(&state, id, 1).await }
+    });
+    p.refreshes_reach(before + 1).await;
+    sqlx::query("UPDATE integrations SET revoked_at=$2,version=version+1,secret_ciphertext='' WHERE id=$1")
+        .bind(db::id(id))
+        .bind(db::ts(db::now()))
+        .execute(&p.f.state.db.writer)
+        .await
+        .unwrap();
+    let error = racing.await.unwrap().unwrap_err();
+    assert!(error.2.contains("disconnected or replaced"), "{}", error.2);
+    assert_eq!(p.revoked().last(), Some(&p.issued_refresh()), "the just-obtained refresh token is revoked");
+    p.stub.with(|state| state.refresh_delay_ms = 150);
+
+    // A sign-in that returns incomplete credentials keeps nothing and ends the session.
+    p.stub.with(|state| state.omit_id_token = true);
+    let (_, callback) = p.approved(&p.admin).await;
+    let (status, body) = p.complete(&p.admin, &callback).await;
+    assert_eq!((status, body["error"]["code"].as_str()), (StatusCode::BAD_GATEWAY, Some("chatgpt_unavailable")), "{body}");
+    assert_eq!(p.revoked().last(), Some(&p.issued_refresh()));
+    assert_eq!(p.f.count("SELECT count(*) FROM integrations WHERE kind='chatgpt' AND revoked_at IS NULL").await, 0);
+}
+
+#[tokio::test]
+async fn re_connection_signs_in_with_the_live_connections_registration() {
+    let p = Plan::new().await;
+    p.connect().await;
+    // "Use a different ChatGPT account": another account registers and declines plan
+    // usage. Its registration is now the newest one.
+    let (status, started) = p.start(&p.admin, json!({"new_account":true})).await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    let params = p.stub.approve(started["authorize_url"].as_str().unwrap());
+    assert_eq!(params["client_id"], "dynamic_agent_client");
+    p.stub.with(|state| {
+        state.subject = "user-sub-0002".into();
+        state.email = "other@example.com".into();
+        state.scope = "email offline_access openid profile resource.invoke".into();
+    });
+    let callback = format!("{}?code=code-1&state={}&client_id=oaiapp_other_client", chatgpt::REDIRECT_URI, url_escape(&params["state"]));
+    let (status, body) = p.complete(&p.admin, &callback).await;
+    assert_eq!((status, body["error"]["code"].as_str()), (StatusCode::BAD_REQUEST, Some("chatgpt_plan_not_allowed")), "{body}");
+    p.stub.with(|state| {
+        state.subject = SUBJECT.into();
+        state.email = EMAIL.into();
+        state.scope = FULL_SCOPE.into();
+    });
+    assert_eq!(p.f.count("SELECT count(*) FROM chatgpt_registrations WHERE client_id='oaiapp_other_client' AND plan_declined").await, 1);
+
+    // Signing in again (connected, or after it needs re-connection) uses the live
+    // connection's registration and account.
+    for status in ["connected", "needs_reconnect"] {
+        sqlx::query("UPDATE integrations SET metadata=json_set(metadata,'$.status',$1) WHERE kind='chatgpt' AND revoked_at IS NULL")
+            .bind(status)
+            .execute(&p.f.state.db.writer)
+            .await
+            .unwrap();
+        let (params, _) = p.approved(&p.admin).await;
+        assert_eq!((params["client_id"].as_str(), params.get("login_hint").map(String::as_str)), (CLIENT, Some(EMAIL)), "{status}");
+        assert!(!params.contains_key("prompt"), "{status}: the live registration did not decline");
+    }
+    let reconnected = p.connect().await;
+    assert_eq!((&reconnected["metadata"]["client_id"], &reconnected["metadata"]["status"]), (&json!(CLIENT), &json!("connected")));
+}
+
+#[tokio::test]
+async fn the_catalog_always_lists_the_plan_and_says_why_it_cannot_be_used() {
+    let p = Plan::new().await;
+    let plan = |catalog: &Value| catalog["providers"].as_array().unwrap().iter().find(|entry| entry["id"] == "chatgpt").cloned().unwrap();
+    let (_, _, catalog) = p.f.call("GET", "/api/v3/models", Auth::Browser(&p.admin), None).await;
+    assert_eq!(
+        plan(&catalog),
+        json!({"id":"chatgpt","name":"ChatGPT plan","configured":false,"models":[],
+            "notice":"Not connected: an admin can use Continue with ChatGPT in Admin → Connections."})
+    );
+    assert_eq!(catalog["default_provider"], "openai");
+
+    // A session pinned to the plan explains how to connect it.
+    let (_, _, bot) = p.f.call("POST", "/api/v3/bots", Auth::Browser(&p.admin), Some(json!({"name":"Planner","color":"#336699"}))).await;
+    let sessions = format!("/api/v3/bots/{}/sessions", bot["id"].as_str().unwrap());
+    let (status, _, session) = p.f.call("POST", &sessions, Auth::Browser(&p.admin), Some(json!({"provider":"chatgpt","model":"gpt-6-luna"}))).await;
+    assert_eq!(status, StatusCode::CREATED, "{session}");
+    let messages = format!("{sessions}/{}/messages", session["id"].as_str().unwrap());
+    let (status, _, body) = p.f.call("POST", &messages, Auth::Browser(&p.admin), Some(json!({"message":"hello"}))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["message"], "The ChatGPT plan isn't connected; an admin can connect it in Admin → Connections");
+
+    // A connected plan that offers no models cannot be chosen either.
+    p.stub.with(|state| state.no_models = true);
+    let connection = p.connect().await;
+    assert_eq!(connection["metadata"]["models"], json!([]));
+    let (_, _, catalog) = p.f.call("GET", "/api/v3/models", Auth::Browser(&p.admin), None).await;
+    assert_eq!(
+        plan(&catalog),
+        json!({"id":"chatgpt","name":"ChatGPT plan","configured":false,"models":[],"notice":"Your ChatGPT plan offers no models to this app."})
+    );
+    assert_eq!(catalog["default_provider"], "openai");
+
+    // Waiting for re-connection.
+    sqlx::query("UPDATE integrations SET metadata=json_set(metadata,'$.status','needs_reconnect') WHERE kind='chatgpt' AND revoked_at IS NULL")
+        .execute(&p.f.state.db.writer)
+        .await
+        .unwrap();
+    let (_, _, catalog) = p.f.call("GET", "/api/v3/models", Auth::Browser(&p.admin), None).await;
+    let entry = plan(&catalog);
+    assert_eq!(entry["configured"], false);
+    assert!(entry["notice"].as_str().unwrap().contains("needs re-connection"), "{entry}");
 }

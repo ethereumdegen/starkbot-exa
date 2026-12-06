@@ -100,7 +100,12 @@ export function useResource<T>(path:string|null,schema:z.ZodType<T,z.ZodTypeDef,
           }
           if(live)setHasMore(!!pagination&&more);
           if (live) { setData(value); setLoadedPath(path); setError(''); if(first){first=false;subscription?.ready(streamCursor);} }
-        } catch (reason) { if (live && !abort.signal.aborted) { if(first){first=false;subscription?.ready(undefined);} setErrorPath(path); setError(errorText(reason)); if(reason instanceof ApiError&&[401,403,404].includes(reason.status))setData(undefined); throw reason; } }
+        } catch (reason) { if (live && !abort.signal.aborted) {
+          // A refused snapshot (4xx) won't heal by retrying: subscribe from 0. A server or network
+          // failure stays "first" so the stream subscribes from the cursor of the next success.
+          const refused=reason instanceof ApiError&&reason.status<500;
+          if(first){if(refused){first=false;subscription?.ready(null);}else subscription?.ready(undefined);}
+          setErrorPath(path); setError(errorText(reason)); if(reason instanceof ApiError&&[401,403,404].includes(reason.status))setData(undefined); throw reason; } }
         finally { if (live) setLoading(false); }
       });
       return chain;

@@ -122,8 +122,10 @@ fn redact_values(text: &str, config: &Config) -> String {
     out
 }
 pub fn redact_text(text: &str, config: &Config) -> String {
-    let mut out = redact_values(text, config);
-    // Control/Buildr keys and common provider keys must not survive traces even when not server-held.
+    redact_patterns(redact_values(text, config))
+}
+/// Control/Buildr keys and common provider keys must not survive traces even when not server-held.
+fn redact_patterns(mut out: String) -> String {
     for prefix in ["sbe_", "bsk_", "sk-", "sk-ant-"] {
         let mut offset = 0;
         while let Some(found) = out[offset..].find(prefix) {
@@ -140,24 +142,14 @@ pub fn redact_text(text: &str, config: &Config) -> String {
             }
         }
     }
-    // JWTs (`eyJ<header>.<payload>.<signature>`), such as the ChatGPT plan's access token,
-    // which rotates during a run and so cannot all be listed in `config.secrets`.
-    let mut offset = 0;
-    while let Some(found) = out[offset..].find("eyJ") {
-        let start = offset + found;
-        let token_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.');
-        let end = out[start..].find(|c: char| !token_char(c)).map(|n| start + n).unwrap_or(out.len());
-        let candidate = out[start..end].trim_end_matches('.');
-        let parts: Vec<&str> = candidate.split('.').collect();
-        if parts.len() == 3 && parts[..2].iter().all(|part| part.len() >= 8) && candidate.len() >= 40 {
-            let end = start + candidate.len();
-            out.replace_range(start..end, "[REDACTED]");
-            offset = start + 10;
-        } else {
-            offset = start + 3;
-        }
-    }
     out
+}
+/// Whether tool-call arguments hold protected credential data: a `config.secrets` value
+/// (server-held keys and the Secrets Store values this run injected) or a key-shaped
+/// token. Secret values merely granted to the bot (`config.named_secrets` only) are
+/// redaction-only, so an argument that mentions one is not refused.
+pub fn holds_credential(text: &str, config: &Config) -> bool {
+    config.secrets.iter().any(|secret| !secret.is_empty() && text.contains(secret.as_str())) || redact_patterns(text.to_owned()) != text
 }
 pub fn sanitize(value: &Value, config: &Config) -> Value {
     fn inner(value: &Value, config: &Config, depth: usize) -> Value {

@@ -28,7 +28,7 @@ flowchart LR
 
 ## Run it locally
 
-You need Rust 1.91 (pinned by `rust-toolchain.toml`), Node 22.12+, and a futureauth project secret key (`vx_sec_…`) to send sign-in codes.
+You need Rust 1.91 (pinned by `rust-toolchain.toml`), Node 20.19+ or 22.12+ (Vite 7's minimum; CI and the Dockerfile use Node 22), and a futureauth project secret key (`vx_sec_…`) to send sign-in codes.
 
 ```sh
 npm --prefix web ci && npm --prefix web run build      # build the web app once
@@ -92,7 +92,8 @@ Only three settings are required. `.env.example` lists all of them.
 | `FUTUREAUTH_SECRET_KEY` | yes | futureauth project secret that delivers sign-in codes |
 | `ADMIN_EMAILS` | yes | Comma-separated admin emails |
 | `ALLOWED_EMAIL_DOMAINS` | no | Domains whose users may join as members without an invitation |
-| `TRUST_PROXY_HEADERS` | no | Number of trusted proxies appending `X-Forwarded-For` (Render `2`, Fly and Caddy `1`): rate limits take the client IP that many entries from the right. Unset: the peer address |
+| `CLIENT_IP_HEADER` | no | Header a trusted edge sets to the client IP (Render: `cf-connecting-ip`); takes precedence over `TRUST_PROXY_HEADERS`. See [security](docs/security.md#rate-limits) |
+| `TRUST_PROXY_HEADERS` | no | Number of trusted proxies appending `X-Forwarded-For` (Fly and Caddy `1`): rate limits take the client IP that many entries from the right. Unset: the peer address |
 | `DATA_DIR` | no | Where the database, keys and backups live (`/data` in the image) |
 | `INTEGRATION_ENCRYPTION_KEY`, `SECRET_STORE_ENCRYPTION_KEY` | no | Generated into `DATA_DIR/keys.json` on first start unless set. Required when using Litestream |
 | `LITESTREAM_REPLICA_URL` and `LITESTREAM_*` | no | Continuous backup of the database to S3, DigitalOcean Spaces or R2 |

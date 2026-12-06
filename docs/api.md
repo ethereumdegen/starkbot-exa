@@ -3,7 +3,7 @@
 Everything the web app, CLI, desktop shell and eval harness do goes through one JSON API under **`/api/v3`**. Paths carry no tenant segment: the instance is the team.
 
 - **Contract:** `GET /api/v3/openapi.json` (OpenAPI 3.1) documents every mounted route, method and body; a test fails the build when a mounted route is undocumented or a documented one is not mounted. `GET /docs` is a short HTML page pointing at it. Both are public.
-- **Errors:** `{"error": {"code", "message", ...}}` with the HTTP status. A rejected body, path or query (400/422 `invalid_request`) keeps the parser's detail in `message`, e.g. the missing or mistyped field and the expected type. Once the instance's monthly token budget is exhausted, sending, queueing, steering, resolving an approval, and reconciling or resolving a paused run return 403 `budget_exhausted`; a run that hits the budget mid-run ends `failed` (`budget_exhausted: …`) and queued inputs are rejected (`session.input_rejected`, reason `budget_exhausted`).
+- **Errors:** `{"error": {"code", "message", ...}}` with the HTTP status. A rejected body, path or query (400/422 `invalid_request`) keeps the parser's detail in `message`, e.g. the missing or mistyped field and the expected type. Once the instance's monthly token budget is exhausted, sending, queueing, steering, resolving an approval, and reconciling or resolving a paused run return 403 `budget_exhausted`; a run that hits the budget mid-run ends `failed` (`budget_exhausted: …`), queued inputs are rejected (`session.input_rejected`, reason `budget_exhausted`), and its pending steering is consumed and rejected (run event `steering_rejected`, and `session.input_rejected` `{steering_ids, reason: "budget_exhausted"}`).
 - **Body size:** 96 KiB per request (eval uploads up to 4 MiB).
 
 ## Authentication
@@ -27,7 +27,7 @@ The required role is the minimum instance role (`viewer` < `member` < `admin`). 
 | You | `/api/v3/me` | |
 | Device login | `/api/v3/device/start`, `/device/poll` (public), `/device/approve` (browser) | |
 | Team | `/api/v3/members[/{user_id}]`, `/invitations[/{id}]`, `/keys[/{id}]` | Members list for everyone; changes admin, browser-only; keys are your own (admins see all) |
-| Connections and settings | `/api/v3/integrations[/{id}]`, `/integrations/chatgpt/start`, `/integrations/chatgpt/complete`, `/models`, `/settings`, `/budget`, `/policy`, `/usage` | Read: viewer. Change: admin; connecting the ChatGPT plan is admin, browser-only ([agent.md](agent.md#chatgpt-plan)) |
+| Connections and settings | `/api/v3/integrations[/{id}]`, `/integrations/chatgpt/start`, `/integrations/chatgpt/complete`, `/models`, `/settings`, `/budget`, `/policy`, `/usage` | Read: viewer. Change: admin; creating, replacing and deleting connections (including connecting and disconnecting the ChatGPT plan) is admin, browser-only ([agent.md](agent.md#chatgpt-plan)) |
 | Bots and Secrets Store | `/api/v3/bots[/{bot}]`, `/secrets[/{id}]`, `/bots/{bot}/secrets/grant` | Secrets and grants browser-only |
 | Skills | `/api/v3/skills[/{id}]`, `/bots/{bot}/skills[/{skill_id}]`, `/bots/{bot}/sessions/{session}/skills` | Library and toggles browser-only |
 | Agent Chat | `/api/v3/bots/{bot}/sessions/...`, `/bots/{bot}/runs/{run}/...`, `/bots/{bot}/approvals/{id}/resolve`, `/bots/{bot}/workspace` | Read: viewer. Act: member. Another bot's id gets 404. |

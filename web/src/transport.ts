@@ -103,7 +103,7 @@ type Handler = {reload: () => Promise<void>; relevant?: (event: Envelope) => boo
 /** `cursor`: last position applied by every handler. `seen`: last position received. Until
  * `active`, the subscription waits for its `waiting` initial snapshots and then subscribes
  * from the lowest stream cursor they reported (`floor`), or from 0 if one had none. */
-type Subscription = {stream: Stream; id: string; cursor: string; seen: string; active: boolean; waiting: number; floor: bigint | null; unknown: boolean; handlers: Set<Handler>; batch: Envelope[]; timer?: number; running: boolean; failures: number};
+type Subscription = {stream: Stream; id: string; cursor: string; seen: string; active: boolean; waiting: number; floor: bigint | null; unknown: boolean; handlers: Set<Handler>; batch: Envelope[]; timer?: number; running: boolean; failures: number; /** Handlers retrying a failed first snapshot. */ retrying: number};
 /** Events on one stream within this window reload each affected resource once (trailing edge). */
 export const COALESCE_MS = 250;
 let nativeClosing:Promise<unknown>=Promise.resolve();
@@ -137,6 +137,8 @@ export class Realtime {
   private setConnection(state: string) { this.connection = state; this.show(); }
   /** How long an error frame shows before the pill returns to the connection state. */
   static noticeMs = 5000;
+  /** First retry delay of a failed first snapshot (doubles per attempt, up to 30 s). */
+  static snapshotRetryMs = 1000;
   private flash(message: string) { this.notice = message; this.show(); clearTimeout(this.noticeTimer); this.noticeTimer = window.setTimeout(() => { this.notice = ''; this.show(); }, Realtime.noticeMs); }
   private async connect() {
     if (this.stopped) return;
@@ -206,7 +208,7 @@ export class Realtime {
       await Promise.all([...sub.handlers].filter(handler => !handler.relevant || events.some(handler.relevant)).map(handler => handler.reload()));
       const target = events[events.length - 1].position;
       if (position(target) > position(sub.cursor)) sub.cursor = target;
-      sub.failures = 0; if (this.failing.delete(sub)) this.show();
+      sub.failures = 0; if (!sub.retrying && this.failing.delete(sub)) this.show();
     } catch {
       sub.batch = [...events, ...sub.batch]; sub.failures++; this.failing.add(sub); this.show();
       delay = Math.min(30000, 1000 * 2 ** Math.min(sub.failures, 5));
@@ -221,7 +223,7 @@ export class Realtime {
     try {
       await Promise.all([...sub.handlers].map(handler => handler.reload()));
       if (!this.live(sub)) return;
-      sub.cursor = head; sub.seen = head; sub.failures = 0; if (this.failing.delete(sub)) this.show();
+      sub.cursor = head; sub.seen = head; sub.failures = 0; if (!sub.retrying && this.failing.delete(sub)) this.show();
       this.send({type:'subscribe',stream:sub.stream,resource_id:sub.id,after:sub.cursor});
     } catch {
       if (!this.live(sub)) return;
@@ -241,29 +243,56 @@ export class Realtime {
   }
   /** Adds `reload` for events on (`stream`, `id`). Call `ready` with the stream cursor of the
    * first snapshot (`null`: it reported none; `undefined`: it failed); the stream is
-   * subscribed once every pending first snapshot is ready. */
+   * subscribed once every pending first snapshot is ready. A failed first snapshot shows
+   * Sync failed and is retried with `reload`: a later `ready(cursor)` subscribes from that
+   * cursor; if the retry fails too (or reports no cursor), the stream subscribes from 0. */
   subscribe(stream: Stream, id: string, reload: () => Promise<void>, relevant?: (event: Envelope) => boolean) {
     const key = `${stream}:${id}`;
     let sub = this.subscriptions.get(key);
-    if (!sub) { sub = {stream,id,cursor:'0',seen:'0',active:false,waiting:0,floor:null,unknown:false,handlers:new Set(),batch:[],running:false,failures:0}; this.subscriptions.set(key,sub); }
+    if (!sub) { sub = {stream,id,cursor:'0',seen:'0',active:false,waiting:0,floor:null,unknown:false,handlers:new Set(),batch:[],running:false,failures:0,retrying:0}; this.subscriptions.set(key,sub); }
     const current = sub;
     const handler: Handler = {reload, relevant};
     current.handlers.add(handler);
     let pending = !current.active; if (pending) current.waiting++;
+    let retry: number | undefined;
     const offer = (cursor: string | null | undefined) => {
       if (cursor === null) current.unknown = true;
       else if (cursor !== undefined && /^\d+$/.test(cursor)) { const value = BigInt(cursor); if (current.floor === null || value < current.floor) current.floor = value; }
       else if (cursor !== undefined) current.unknown = true;
     };
+    const settle = () => {
+      if (pending) { pending = false; current.waiting--; if (current.waiting === 0 && !current.active && this.live(current)) this.activate(current); }
+    };
+    const stopRetry = () => {
+      if (retry === undefined) return;
+      clearTimeout(retry); retry = undefined; current.retrying--;
+      if (!current.retrying && !current.failures && this.failing.delete(current)) this.show();
+    };
+    const scheduleRetry = (attempt: number) => {
+      retry = window.setTimeout(() => void (async () => {
+        let ok = true;
+        try { await reload(); } catch { ok = false; }
+        if (retry === undefined || !this.live(current) || !current.handlers.has(handler)) return;
+        // Still no cursor after a retry: replay the stream from 0 so its events heal the view.
+        if (pending) { current.unknown = true; settle(); }
+        if (ok) stopRetry(); else scheduleRetry(attempt + 1);
+      })(), Math.min(30000, Realtime.snapshotRetryMs * 2 ** Math.min(attempt, 5)));
+    };
     return {
       ready: (cursor: string | null | undefined) => {
-        if (!this.live(current) || current.active) { pending = false; return; }
+        if (!this.live(current)) { pending = false; return; }
+        if (cursor === undefined) {
+          if (retry === undefined) { current.retrying++; this.failing.add(current); this.show(); scheduleRetry(0); }
+          return;
+        }
+        stopRetry();
+        if (current.active) { pending = false; return; }
         if (pending) { pending = false; current.waiting--; offer(cursor); }
         else if (current.waiting === 0) offer(cursor);
         if (current.waiting === 0) this.activate(current);
       },
       close: () => {
-        current.handlers.delete(handler);
+        current.handlers.delete(handler); stopRetry();
         if (!current.handlers.size) {
           clearTimeout(current.timer); current.timer = undefined;
           if (this.subscriptions.get(key) === current) this.subscriptions.delete(key);

@@ -49,9 +49,14 @@ pub struct Config {
     /// at run start or request time ([`crate::secret_use::bot_values`]), empty here.
     pub named_secrets: Vec<(String, String)>,
     /// `TRUST_PROXY_HEADERS=N` (N trusted proxies append to `X-Forwarded-For`): the client
-    /// IP for rate limits is the Nth entry from the right (`1`/`true`: the rightmost;
-    /// Render, whose Cloudflare edge and proxy both append, needs `2`). `0`/unset: the peer.
+    /// IP for rate limits is the Nth entry from the right (`1`/`true`: the rightmost).
+    /// `0`/unset: the peer. Ignored when [`Self::client_ip_header`] is set.
     pub trusted_proxy_hops: usize,
+    /// `CLIENT_IP_HEADER` (lowercased header name, e.g. `cf-connecting-ip` on Render, whose
+    /// Cloudflare edge sets it and refuses a client-sent one): the client IP for rate
+    /// limits is that header's value when it parses as an IP, else the peer. Takes
+    /// precedence over `TRUST_PROXY_HEADERS`.
+    pub client_ip_header: Option<String>,
 }
 /// Default model turns per run (`STARKBOT_MAX_TURNS`, 1..=`starkbot_agent::MAX_TURNS`).
 pub const DEFAULT_MAX_TURNS: usize = 100;
@@ -243,6 +248,14 @@ impl Config {
                     .filter(|hops| (1..=8).contains(hops))
                     .ok_or_else(|| anyhow::anyhow!("TRUST_PROXY_HEADERS must be 0-8 (trusted proxy hops), true or false"))?,
             },
+            client_ip_header: optional("CLIENT_IP_HEADER")
+                .map(|value| {
+                    let name = value.trim().to_ascii_lowercase();
+                    axum::http::HeaderName::from_bytes(name.as_bytes())
+                        .map(|_| name)
+                        .map_err(|_| anyhow::anyhow!("CLIENT_IP_HEADER must be an HTTP header name, such as cf-connecting-ip"))
+                })
+                .transpose()?,
         })
     }
     /// The API-key provider configuration (`openai`, `anthropic`); the ChatGPT plan is

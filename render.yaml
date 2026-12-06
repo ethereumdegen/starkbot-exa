@@ -5,8 +5,8 @@
 # $0.25/GB/month (1 GB here, growable later, never shrinkable): about $7.25/month plus
 # any workspace plan fee (render.com/pricing, checked 2026-12).
 # One instance only: SQLite has a single writer, and a service with a disk cannot scale
-# out. Deploys stop the old instance before starting the new one (a few seconds of
-# downtime), because a disk attaches to one instance at a time.
+# out. Deploys stop the old instance before starting the new one (15-25 s of downtime,
+# measured), because a disk attaches to one instance at a time.
 # The image does not redeploy by itself when a new tag is pushed: deploy manually, from a
 # deploy hook, or pin `image.url` to an immutable sha-<sha10> tag and edit it.
 # A deploy that brings new migrations first snapshots the database to
@@ -14,8 +14,10 @@
 # (docs/hosting.md, "Upgrades and rollback").
 #
 # The other supported shape builds the Dockerfile from the repository instead of pulling
-# the image (the live starkbot-exa service was created that way, through the API). Same
-# disk, plan, health check and environment; replace `runtime` and `image` with:
+# the image (the live starkbot-exa service was created that way, through the API, and
+# deploys a push to main once CI passes). A dashboard Rollback turns its auto-deploy off
+# until re-enabled. Same disk, plan, health check and environment; replace `runtime` and
+# `image` with:
 #     runtime: docker
 #     repo: https://github.com/ethereumdegen/starkbot-exa
 #     branch: main
@@ -55,10 +57,11 @@ services:
         generateValue: true
       - key: DATA_DIR
         value: /data
-      # Cloudflare then Render's proxy append X-Forwarded-For ("<client>, <edge>"): two
-      # trusted hops, so rate limits use the real client IP.
-      - key: TRUST_PROXY_HEADERS
-        value: "2"
+      # Render's edge is Cloudflare, which sets CF-Connecting-IP to the connecting
+      # address and rejects requests that send their own, so rate limits key on it.
+      # (X-Forwarded-For here carries a variable number of internal hops.)
+      - key: CLIENT_IP_HEADER
+        value: cf-connecting-ip
       - key: RUST_LOG
         value: info
       - key: BUILDR_BASE_URL

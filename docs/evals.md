@@ -121,7 +121,7 @@ Suites are trusted local configuration: `setup` and `reference` commands run on 
 | --- | --- |
 | `name`, `description` | Suite name (in session titles and on the Evals page) and what it tests |
 | `target` | Optional fallback target: `url` (instance origin), `bot` (UUID or exact name), `api_key_env` (default `STARKBOT_API_KEY`). Leave `url` and `bot` out of shared suites. |
-| `defaults` | `provider` (`openai`\|`anthropic`), `model`, `timeout_seconds` (300; 10..3600), `consensus` `{runs, required}` (1/1), `permissions` `{provision, write, shell, publish, public_preview}` (all false), `approvals` (`deny`), `archive_sessions` (true), `concurrency` (1; 1..8) |
+| `defaults` | `provider` (`openai`\|`anthropic`\|`chatgpt`), `model`, `timeout_seconds` (300; 10..3600), `consensus` `{runs, required}` (1/1), `permissions` `{provision, write, shell, publish, public_preview}` (all false), `approvals` (`deny`), `archive_sessions` (true), `concurrency` (1; 1..8) |
 | `jev` | `model`, `endpoint`, `api_key_env` (`TYPESAFE_API_KEY`), `max_transcript_chars` (12000), `questions` asked for every case |
 | `cases[]` | `id` (a-z, 0-9, `-`, `_`), `description`, `prompt`, `follow_ups`, `tags`, per-case `provider`, `model`, `timeout_seconds`, `consensus`, `permissions`, `approvals`; `mode`, `expect`, `judge` (case questions), `suite_questions` (true), `reference`, `setup` |
 | `mode` | `default` or `plan`. In `plan` the session starts in plan mode; the attempt ends when the agent calls `propose_plan`, whose plan becomes the final text, and the run is cancelled. |
@@ -176,7 +176,17 @@ Clients may set `running`, `passed`, `failed` or `error`; only the server sets `
 
 ### CI
 
-The `live` job in `.github/workflows/ci.yml` runs one suite on manual dispatch (`live: true`, `suite: evals/suites/chat-basics.json` by default) in the `live-evals` environment. Configure that environment with required reviewers, the secrets `STARKBOT_API_KEY`, `TYPESAFE_API_KEY` and (for suites that use `gh`) `EVAL_GH_TOKEN`, and the variables `STARKBOT_URL`, `STARKBOT_BOT_ID` and, for the sandbox suites, `STARKBOT_EVAL_FIXTURE_OWNER`.
+The `live` job in `.github/workflows/ci.yml` runs one suite on manual dispatch (`live: true`, `suite: evals/suites/chat-basics.json` by default) in the `live-evals` environment. Its first step fails with a message naming whichever of `STARKBOT_URL`, `STARKBOT_BOT_ID` and `STARKBOT_API_KEY` is empty, before anything is built.
+
+The environment must exist before the first dispatch: otherwise GitHub creates it on the fly **without required reviewers**, and the job runs unapproved (then fails on the empty variables). Create it once:
+
+1. **Settings → Environments → New environment**, name `live-evals`.
+2. **Required reviewers**: add the people who may approve billed runs (with **Prevent self-review** if you want a second person). Under **Deployment branches and tags**, limit it to `main`.
+3. **Environment secrets**: `STARKBOT_API_KEY` (a control-scope key minted on the target instance; keys from another instance or an older database do not work), `TYPESAFE_API_KEY`, and `EVAL_GH_TOKEN` for suites that run `gh`.
+4. **Environment variables**: `STARKBOT_URL` (e.g. `https://starkbot-exa.onrender.com`), `STARKBOT_BOT_ID` (a bot on that instance, UUID or exact name), and as the suite needs them `STARKBOT_EVAL_FIXTURE_OWNER` (sandbox suites), `STARKBOT_EVAL_LATEST_COMMIT_REPO` (`examples/latest-commit.json`), `STARKBOT_EVAL_LESSONS_REPO` (`examples/add-lessons.json`).
+5. On the target instance, connect Buildr and a model provider (Admin → Connections).
+
+The same can be done with `gh api -X PUT repos/<owner>/<repo>/environments/live-evals` (reviewers in the body) and `gh secret set --env live-evals` / `gh variable set --env live-evals`.
 
 ## Other commands
 

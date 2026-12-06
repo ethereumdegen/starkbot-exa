@@ -1,5 +1,7 @@
 # starkbot-exa — project-only architecture
 
+> **Superseded:** describes the former multi-tenant Postgres design (projects, Google sign-in, Postgres/Redis). The current single-tenant SQLite design is in `README.md`, `docs/` and `SINGLE_TENANT_PLAN.md`.
+
 ## 1. Product and implementation status
 
 Project is the only membership and authorization boundary, and every project is a bot's agent context: creating a bot (or `POST /api/v2/projects {name}`) creates exactly one project, and its creator is admin. There are no child projects and no repository is pinned to a project or session. No parent organization, imported-board container, owner role or compatibility route remains.
@@ -129,7 +131,7 @@ The user authorized resetting the dedicated local app database and its Redis, in
 
 Fresh setup: install the one schema as owner, provision a restricted runtime role, build static assets and run the web process with genuine Google configuration, private Postgres/Redis and stable encryption key. Commands read process environment, not `.env` automatically. Register the exact `PUBLIC_URL/auth/google/callback`; localhost and 127.0.0.1 are distinct origins.
 
-`/health/live` proves process liveness; readiness proves schema and required configuration presence, not authenticated external capacity. Render's Blueprint/image remain small-instance targets with auto-deploy disabled. Builds run in CI/image stages. Existing production resources were not reset/deployed by this work; do not apply the fresh baseline to existing data expecting conversion. New paid infrastructure, remote jobs or production destruction require separate authorization.
+`/health/live` proves process liveness; readiness proves schema and required configuration presence, not authenticated external capacity. Render's Blueprint/image remained small-instance targets. (Superseded: the live Render service now builds from the Dockerfile and auto-deploys pushes to `main` after CI checks pass; see `docs/hosting.md`.) Builds run in CI/image stages. Existing production resources were not reset/deployed by this work; do not apply the fresh baseline to existing data expecting conversion. New paid infrastructure, remote jobs or production destruction require separate authorization.
 
 ## 10. Verification and remaining acceptance
 

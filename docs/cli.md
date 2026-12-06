@@ -73,7 +73,7 @@ Bots are created in the browser at `/bots`.
 
 | Command | Does |
 | --- | --- |
-| `session new [--title T] [--task-id NOTE] [--provider P --model M] [--no-provision] [--no-write] [--no-shell] [--no-publish] [--no-public-preview]` | Create a session. It requests all five execution permissions unless you opt out; without provider/model it uses the default (OpenAI `gpt-6-luna`). |
+| `session new [--title T] [--task-id NOTE] [--provider P --model M] [--no-provision] [--no-write] [--no-shell] [--no-publish] [--no-public-preview]` | Create a session. It requests all five execution permissions unless you opt out; without provider/model the server picks the default: the ChatGPT plan's first model while a ChatGPT plan is connected and usable, otherwise OpenAI `gpt-6-luna`. |
 | `session list [--limit N] [--after SESSION]` | Sessions, newest first; a full page prints `Next cursor: ID (use --after)` on stderr |
 | `session show SESSION` | One session |
 | `session runs SESSION` | All runs, newest first (paged through with `x-next-cursor`) |

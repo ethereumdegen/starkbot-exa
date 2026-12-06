@@ -210,14 +210,20 @@ pub(crate) fn request_body(
         // The ChatGPT plan route rejects system messages (instructions or developer
         // messages instead) and accepts function tools only inside a namespace.
         let chatgpt = config.provider == "chatgpt";
+        // Encrypted reasoning is replayed only to the account that produced it (a
+        // replaced ChatGPT plan connection may be another account).
+        let account = config.bearer.as_ref().and_then(|source| source.account());
         let mut input = Vec::new();
         for message in messages {
             match message.role.as_str() {
                 "system" if chatgpt => input.push(json!({"role":"developer","content":[{"type":"input_text","text":message.text}]})),
                 "user" | "system" => input.push(json!({"role":message.role,"content":[{"type":"input_text","text":message.text}]})),
                 "assistant" => {
-                    if let Some(items) = message.provider_data.as_ref().filter(|v| v["provider"] == "openai").and_then(|v| v["reasoning"].as_array()) {
-                        input.extend(items.iter().cloned());
+                    if let Some(data) = message.provider_data.as_ref().filter(|v| v["provider"] == "openai") {
+                        let same_account = data["account"].as_str() == account.as_deref();
+                        if let Some(items) = data["reasoning"].as_array() {
+                            input.extend(items.iter().filter(|item| same_account || item.get("encrypted_content").is_none()).cloned());
+                        }
                     }
                     if !message.text.is_empty() {
                         input.push(json!({"role":"assistant","content":[{"type":"output_text","text":message.text}]}));
@@ -313,6 +319,7 @@ pub(crate) async fn generate(
     } else {
         Parser::Openai(Responses {
             chatgpt: config.provider == "chatgpt",
+            account: config.bearer.as_ref().and_then(|source| source.account()),
             ..Responses::default()
         })
     };
@@ -535,7 +542,7 @@ fn append_bounded(target: &mut String, delta: &str) -> Result<()> {
     target.push_str(delta);
     Ok(())
 }
-fn responses_message(output: &[Value]) -> Result<Message> {
+fn responses_message(output: &[Value], account: Option<&str>) -> Result<Message> {
     if output.len() > MAX_ITEMS {
         bail!("Provider returned too many output items");
     }
@@ -577,7 +584,11 @@ fn responses_message(output: &[Value]) -> Result<Message> {
     }
     unique_calls(&message.tool_calls)?;
     if !reasoning.is_empty() {
-        message.provider_data = Some(json!({"provider":"openai","reasoning":reasoning}));
+        let mut data = json!({"provider":"openai","reasoning":reasoning});
+        if let Some(account) = account {
+            data["account"] = json!(account);
+        }
+        message.provider_data = Some(data);
     }
     if serialized_size(&message)? > MAX_OUTPUT_BYTES {
         bail!("Provider output exceeds the byte limit");
@@ -696,6 +707,8 @@ struct Responses {
     terminal: bool,
     /// ChatGPT plan stream: failures carry plan-specific recovery messages.
     chatgpt: bool,
+    /// The credential's account, tagged on the reasoning items this response returns.
+    account: Option<String>,
 }
 impl Default for Responses {
     fn default() -> Self {
@@ -706,6 +719,7 @@ impl Default for Responses {
             usage: Usage::default(),
             terminal: false,
             chatgpt: false,
+            account: None,
         }
     }
 }
@@ -793,7 +807,7 @@ impl Responses {
                 for (position, item) in output.iter().enumerate() {
                     self.set_item(position as u64, item, true)?;
                 }
-                self.message = responses_message(output)?;
+                self.message = responses_message(output, self.account.as_deref())?;
                 if !self.message.text.starts_with(&self.text) {
                     bail!("Provider completed text disagrees with streamed text");
                 }
@@ -1147,6 +1161,45 @@ mod tests {
         assert_eq!(body["input"][1]["encrypted_content"], "opaque");
         assert_eq!(body["input"][2]["call_id"], "a");
         assert_eq!(body["input"][4]["call_id"], "a");
+    }
+
+    struct Plan(&'static str);
+    #[async_trait::async_trait]
+    impl crate::BearerSource for Plan {
+        async fn bearer(&self) -> Result<String> {
+            Ok("token".into())
+        }
+        fn account(&self) -> Option<String> {
+            Some(self.0.into())
+        }
+    }
+
+    #[test]
+    fn encrypted_reasoning_is_replayed_only_to_the_account_that_produced_it() {
+        let plan = |account: &'static str| ProviderConfig { bearer: Some(std::sync::Arc::new(Plan(account))), ..config("chatgpt") };
+        let mut parser = Responses { chatgpt: true, account: Some("connection-a".into()), ..Responses::default() };
+        parser
+            .accept(event(json!({"type":"response.completed","response":{"status":"completed","output":[
+                {"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"opaque-a"},
+                {"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"done"}]}
+            ],"usage":{"input_tokens":1,"output_tokens":1}}})))
+            .unwrap();
+        assert_eq!(parser.message.provider_data.as_ref().unwrap()["account"], "connection-a");
+        let messages = [Message::text("user", "go"), parser.message, Message::text("user", "again")];
+        let replayed = |config: &ProviderConfig| {
+            let body = request_body(config, "policy", &messages, &[]).unwrap();
+            body["input"].as_array().unwrap().iter().filter(|item| item["type"] == "reasoning").count()
+        };
+        assert_eq!(replayed(&plan("connection-a")), 1, "the same account gets its reasoning back");
+        assert_eq!(replayed(&plan("connection-b")), 0, "another account never receives it");
+        assert_eq!(replayed(&config("openai")), 0, "nor does an API-key provider");
+        // Untagged (API-key) reasoning replays to the API key, not to a plan account.
+        let mut untagged = messages.clone();
+        untagged[1].provider_data.as_mut().unwrap().as_object_mut().unwrap().remove("account");
+        let count = |config: &ProviderConfig| {
+            request_body(config, "policy", &untagged, &[]).unwrap()["input"].as_array().unwrap().iter().filter(|item| item["type"] == "reasoning").count()
+        };
+        assert_eq!((count(&config("openai")), count(&plan("connection-a"))), (1, 0));
     }
 
     #[test]

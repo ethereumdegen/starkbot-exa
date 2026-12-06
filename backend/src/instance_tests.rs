@@ -44,6 +44,11 @@ async fn connections_are_verified_upstream_encrypted_pinned_per_run_and_budgeted
     let input = json!({"kind":"buildr","name":"Buildr","secret":secret});
     assert_eq!(call_as(&f, &member, "POST", "/api/v3/integrations", Some(input.clone())).await.0, StatusCode::FORBIDDEN);
     assert_eq!(call_as(&f, &admin, "POST", "/api/v3/integrations", Some(json!({"kind":"github","secret":"x"}))).await.0, StatusCode::BAD_REQUEST);
+    // Changing connections is browser-only: an admin-scoped API key gets 403.
+    let (_, _, key) = f.call("POST", "/api/v3/keys", Auth::Browser(&admin), Some(json!({"name":"admin key","scope":"admin"}))).await;
+    let admin_key = key["key"].as_str().unwrap().to_owned();
+    assert_eq!(f.call("POST", "/api/v3/integrations", Auth::Key(&admin_key), Some(input.clone())).await.0, StatusCode::FORBIDDEN);
+    assert!(fake.requests_to("GET", "/api/v1/whoami").is_empty(), "refused before upstream verification");
     let (status, created) = call_as(&f, &admin, "POST", "/api/v3/integrations", Some(input.clone())).await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
     let owner = fake.state.lock().unwrap().owner;
@@ -86,6 +91,15 @@ async fn connections_are_verified_upstream_encrypted_pinned_per_run_and_budgeted
     // Revoking the Buildr connection stops the run instead of switching its funding.
     let id = created["id"].as_str().unwrap();
     assert_eq!(call_as(&f, &member, "DELETE", &format!("/api/v3/integrations/{id}"), None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(f.call("DELETE", &format!("/api/v3/integrations/{id}"), Auth::Key(&admin_key), None).await.0, StatusCode::FORBIDDEN);
+    // Including disconnecting a ChatGPT plan.
+    let plan = Uuid::new_v4();
+    sqlx::query("INSERT INTO integrations(id,kind,name,secret_ciphertext,metadata,created_at) VALUES($1,'chatgpt','ChatGPT','v1:x','{}',$2)")
+        .bind(db::id(plan)).bind(&now).execute(&f.state.db.writer).await.unwrap();
+    assert_eq!(f.call("DELETE", &format!("/api/v3/integrations/{plan}"), Auth::Key(&admin_key), None).await.0, StatusCode::FORBIDDEN);
+    let live: i64 = sqlx::query_scalar("SELECT count(*) FROM integrations WHERE id=$1 AND revoked_at IS NULL").bind(db::id(plan)).fetch_one(&f.state.db.reader).await.unwrap();
+    assert_eq!(live, 1, "the plan stays connected");
+    sqlx::query("DELETE FROM integrations WHERE id=$1").bind(db::id(plan)).execute(&f.state.db.writer).await.unwrap();
     assert_eq!(call_as(&f, &admin, "DELETE", &format!("/api/v3/integrations/{id}"), None).await.0, StatusCode::NO_CONTENT);
     assert_eq!(call_as(&f, &admin, "DELETE", &format!("/api/v3/integrations/{id}"), None).await.0, StatusCode::NOT_FOUND);
     let mut connection = f.state.db.reader.acquire().await.unwrap();

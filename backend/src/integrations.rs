@@ -108,7 +108,7 @@ fn encryption_cipher(state: &AppState) -> ApiResult<Aes256Gcm> {
 
 /// Binds a ciphertext to its connection row: a ciphertext copied to another row (or kind
 /// or version) does not decrypt.
-fn associated_data(id: Uuid, kind: &str, version: i64) -> String {
+pub(crate) fn associated_data(id: Uuid, kind: &str, version: i64) -> String {
     format!("starkbot:integration:v1:{id}:{kind}:{version}")
 }
 
@@ -254,7 +254,7 @@ async fn provider_metadata(kind: &str, secret: &str) -> ApiResult<Value> {
 #[utoipa::path(
     get, path="/api/v3/models",
     responses(
-        (status=200,description="Curated tool-capable models, plus the connected ChatGPT plan's models (`chatgpt`, listed by OpenAI's models endpoint for that account). Configured means a usable live instance connection, not model entitlement. The default is the ChatGPT plan while it is connected and usable.",body=crate::model_catalog::ModelCatalog),
+        (status=200,description="Curated tool-capable models, plus the ChatGPT plan (`chatgpt`, always listed first; its models come from OpenAI's models endpoint for the connected account). Configured means a usable live instance connection, not model entitlement; the ChatGPT plan is not configured when it is not connected, needs re-connection or offers no models, and `notice` says why. The default is the ChatGPT plan while it is connected, usable and offers a model.",body=crate::model_catalog::ModelCatalog),
         (status=401,description="Authentication required")
     ),
     tag="Integrations"
@@ -300,7 +300,7 @@ async fn list_integrations(State(state): State<AppState>, principal: Principal) 
     responses(
         (status=201,description="Metadata only: id, kind, name, metadata, version, created_at. Never includes the supplied secret.",body=Value),
         (status=400,description="Invalid input or provider rejected credential verification"),
-        (status=403,description="Current administrator authority required"),
+        (status=403,description="Current administrator authority from a signed-in browser required (API keys get 403)"),
         (status=409,description="A live connection of this kind already exists"),
         (status=502,description="Upstream verification failed"),
         (status=503,description="Approved origin or encryption configuration unavailable")
@@ -313,6 +313,7 @@ async fn create_integration(
     Json(input): Json<ConnectionInput>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     principal.admin()?;
+    principal.browser()?;
     if input.kind == crate::chatgpt::KIND {
         return Err(ApiError::bad(
             "connect a ChatGPT plan with Continue with ChatGPT (POST /api/v3/integrations/chatgpt/start), not a pasted secret",
@@ -370,7 +371,7 @@ async fn create_integration(
     responses(
         (status=200,description="ChatGPT plan disconnected locally, remote revocation unconfirmed: `{remote_revocation:\"unconfirmed\", message}`",body=Value),
         (status=204,description="Connection revoked"),
-        (status=403,description="Current administrator authority required"),
+        (status=403,description="Current administrator authority from a signed-in browser required (API keys get 403)"),
         (status=404,description="Live connection not found")
     ),
     tag="Integrations"
@@ -378,6 +379,7 @@ async fn create_integration(
 async fn revoke_integration(State(state): State<AppState>, principal: Principal, Path(id): Path<Uuid>) -> ApiResult<axum::response::Response> {
     use axum::response::IntoResponse;
     principal.admin()?;
+    principal.browser()?;
     let kind: Option<String> = sqlx::query_scalar("SELECT kind FROM integrations WHERE id=$1 AND revoked_at IS NULL")
         .bind(db::id(id))
         .fetch_optional(&state.db.reader)
@@ -646,7 +648,11 @@ async fn resolve_session_state(
                     .fetch_optional(&mut *tx)
                     .await?
                     .ok_or_else(|| {
-                        ApiError::precondition("provider connection is missing; an administrator must connect a provider key")
+                        ApiError::precondition(if session.provider.as_deref() == Some(crate::chatgpt::KIND) {
+                            "The ChatGPT plan isn't connected; an admin can connect it in Admin → Connections"
+                        } else {
+                            "provider connection is missing; an administrator must connect a provider key"
+                        })
                     })?,
             )
         } else {
@@ -663,9 +669,10 @@ async fn resolve_session_state(
     let mut scoped = scoped_connections(state, session.provider.as_deref(), buildr.as_ref(), provider.as_ref())?;
     // Every Secrets Store value granted to the bot, or ever injected by one of its runs,
     // joins the redaction set: a value left in the workspace by an earlier run is scrubbed
-    // from this run's results and from API output alike.
+    // from this run's results and from API output alike. Only the values this run itself
+    // injected (a resumed run) also make a tool call naming them refused.
     let mut tx = state.db.read().await?;
-    let values = crate::secret_use::bot_values(state, &mut tx, session.bot_id).await.map_err(|e| ApiError::unavailable(e.to_string()))?;
+    let values = crate::secret_use::bot_values(state, &mut tx, session.bot_id, run_id).await.map_err(|e| ApiError::unavailable(e.to_string()))?;
     tx.commit().await?;
     scoped.config = crate::secret_use::with_values(&scoped.config, values);
     Ok(scoped)

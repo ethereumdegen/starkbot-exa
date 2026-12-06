@@ -27,8 +27,13 @@ const WRITE_ACQUIRE: Duration = Duration::from_secs(30);
 const READ_CONNECTIONS: u32 = 8;
 /// The WAL is truncated to this size after a checkpoint (`PRAGMA journal_size_limit`).
 pub const JOURNAL_SIZE_LIMIT: u64 = 64 * 1024 * 1024;
-/// Pre-migration snapshots kept in `${DATA_DIR}/backups`.
-pub const PRE_MIGRATE_KEEP: usize = 3;
+/// Pre-migration snapshots kept in `${DATA_DIR}/backups`, counting a new one.
+pub const PRE_MIGRATE_KEEP: usize = 2;
+/// `backups/replaced-<time>` directories (databases a restore drop replaced) kept.
+pub const REPLACED_KEEP: usize = 2;
+/// Free space a pre-migration snapshot needs, as a percentage of the database and WAL
+/// size: the copy itself plus room for the migration to grow the live database.
+const PRE_MIGRATE_HEADROOM_PERCENT: u64 = 120;
 
 pub type Tx = Transaction<'static, Sqlite>;
 
@@ -55,6 +60,9 @@ impl Db {
         std::fs::create_dir_all(data_dir)
             .with_context(|| format!("creating DATA_DIR {}", data_dir.display()))?;
         let path = data_dir.join(DATABASE_FILE);
+        if let Err(error) = prune_replaced(&data_dir.join(crate::backup::BACKUPS_DIR), REPLACED_KEEP) {
+            tracing::warn!(error=%format!("{error:#}"), "could not prune old replaced-* restore directories");
+        }
         migrate(data_dir, &path).await?;
         let writer = SqlitePoolOptions::new()
             .max_connections(1)
@@ -108,7 +116,8 @@ fn writer_usable(connection: &mut SqliteConnection) -> bool {
 /// migration may rebuild a referenced table), then requires `PRAGMA foreign_key_check`
 /// to be clean. Refuses a database migrated by a newer build. Before migrating a
 /// database that already has data, snapshots it to
-/// `${DATA_DIR}/backups/pre-migrate-<from>-to-<to>-<time>.db` when the disk has room.
+/// `${DATA_DIR}/backups/pre-migrate-<from>-to-<to>-<time>.db` when the disk has room
+/// ([`pre_migrate_snapshot`]).
 async fn migrate(data_dir: &Path, path: &Path) -> anyhow::Result<()> {
     let mut connection = SqliteConnection::connect_with(&options(path).create_if_missing(true).foreign_keys(false))
         .await
@@ -151,19 +160,24 @@ async fn migrate_on(connection: &mut SqliteConnection, data_dir: &Path) -> anyho
     Ok(())
 }
 
-/// Best effort: a failed or skipped snapshot is logged and migration continues.
+/// Best effort: a failed or skipped snapshot is logged and migration continues. Older
+/// snapshots are pruned first (keeping [`PRE_MIGRATE_KEEP`] including the new one); the
+/// snapshot is then taken only when the disk still has
+/// [`PRE_MIGRATE_HEADROOM_PERCENT`] % of the database and WAL size free.
 async fn pre_migrate_snapshot(connection: &mut SqliteConnection, data_dir: &Path, from: i64, to: i64) {
     let dir = data_dir.join(crate::backup::BACKUPS_DIR);
     let result = async {
         crate::backup::create_private_dir(&dir)?;
-        let (room, need, free) = crate::storage::room_for_snapshot(data_dir, &dir)?;
-        if !room {
+        prune_pre_migrate(&dir, PRE_MIGRATE_KEEP - 1)?;
+        let (database, wal) = crate::storage::database_bytes(data_dir);
+        let need = u64::try_from(u128::from(database + wal) * u128::from(PRE_MIGRATE_HEADROOM_PERCENT) / 100).unwrap_or(u64::MAX);
+        let free = crate::storage::disk(&dir)?.free;
+        if free < need {
             tracing::warn!(need_bytes = need, free_bytes = free, "not enough free disk space for a pre-migration snapshot; migrating without one");
             return Ok(None);
         }
         let dest = dir.join(format!("pre-migrate-{from}-to-{to}-{}.db", Utc::now().format("%Y%m%dT%H%M%S%.3fZ")));
         crate::backup::snapshot(&mut *connection, &dest).await?;
-        prune_pre_migrate(&dir, PRE_MIGRATE_KEEP)?;
         Ok::<_, anyhow::Error>(Some(dest))
     }
     .await;
@@ -188,6 +202,31 @@ fn prune_pre_migrate(dir: &Path, keep: usize) -> anyhow::Result<()> {
     let excess = snapshots.len().saturating_sub(keep);
     for (_, path) in snapshots.into_iter().take(excess) {
         std::fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// Keeps the newest `keep` `replaced-<UTC time>` directories the entrypoint's restore drop
+/// leaves in `dir` (their names sort by time). Absent `dir`: nothing to do.
+fn prune_replaced(dir: &Path, keep: usize) -> anyhow::Result<()> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut replaced: Vec<(String, std::path::PathBuf)> = entries
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            name.starts_with("replaced-").then(|| (name, entry.path()))
+        })
+        .collect();
+    replaced.sort();
+    let excess = replaced.len().saturating_sub(keep);
+    for (_, path) in replaced.into_iter().take(excess) {
+        std::fs::remove_dir_all(&path).with_context(|| format!("removing {}", path.display()))?;
+        tracing::info!(removed=%path.display(), "pruned an old restore-replaced database directory");
     }
     Ok(())
 }
@@ -526,7 +565,7 @@ pub(crate) mod tests {
         let db = Db::open(&dir.0).await.unwrap();
         let snapshots = pre_migrate_files(&dir.0);
         assert_eq!(snapshots.len(), PRE_MIGRATE_KEEP, "{snapshots:?}");
-        assert!(!snapshots.iter().any(|n| n.contains("20200101")), "the oldest is removed: {snapshots:?}");
+        assert!(snapshots[0].contains("20220101"), "older snapshots are pruned first, the newest old one kept: {snapshots:?}");
         let taken = snapshots.iter().find(|n| n.starts_with("pre-migrate-3-to-")).expect("a snapshot of the old database");
         let snapshot = SqlitePoolOptions::new()
             .connect_with(SqliteConnectOptions::new().filename(backups.join(taken)).read_only(true))
@@ -565,6 +604,59 @@ pub(crate) mod tests {
         let fresh = TempDir::new();
         Db::open(&fresh.0).await.unwrap();
         assert!(pre_migrate_files(&fresh.0).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_pre_migrate_snapshot_needs_headroom_after_pruning_and_old_restore_copies_are_pruned() {
+        let stamps = ["20200101T000000.000Z", "20210101T000000.000Z", "20220101T000000.000Z"];
+        let old_snapshots = |dir: &Path| {
+            let backups = dir.join(crate::backup::BACKUPS_DIR);
+            std::fs::create_dir_all(&backups).unwrap();
+            for stamp in stamps {
+                std::fs::write(backups.join(format!("pre-migrate-1-to-2-{stamp}.db")), b"old").unwrap();
+            }
+        };
+        // 1.15× the database free: enough for the old 1.1× check, not for 1.2×. The older
+        // snapshots are still pruned (one kept), and no new one is taken.
+        let tight = TempDir::new();
+        database_at(&tight.0, 3).await.close().await;
+        old_snapshots(&tight.0);
+        let (database, wal) = crate::storage::database_bytes(&tight.0);
+        crate::storage::tests::set_disk(&tight.0, crate::storage::Disk { free: (database + wal) * 115 / 100, total: 1 << 30 });
+        let db = Db::open(&tight.0).await.unwrap();
+        assert_eq!(pre_migrate_files(&tight.0), [format!("pre-migrate-1-to-2-{}.db", stamps[2])], "skipped with a warning");
+        let applied: i64 = sqlx::query_scalar("SELECT max(version) FROM _sqlx_migrations").fetch_one(&db.reader).await.unwrap();
+        assert_eq!(applied, MIGRATOR.iter().map(|m| m.version).max().unwrap(), "the migration still runs");
+        db.close().await;
+
+        // 1.25× free: the snapshot is taken, two in total.
+        let roomy = TempDir::new();
+        database_at(&roomy.0, 3).await.close().await;
+        old_snapshots(&roomy.0);
+        let (database, wal) = crate::storage::database_bytes(&roomy.0);
+        crate::storage::tests::set_disk(&roomy.0, crate::storage::Disk { free: (database + wal) * 125 / 100, total: 1 << 30 });
+        let db = Db::open(&roomy.0).await.unwrap();
+        let snapshots = pre_migrate_files(&roomy.0);
+        assert_eq!(snapshots.len(), PRE_MIGRATE_KEEP, "{snapshots:?}");
+        assert!(snapshots[0].contains(stamps[2]) && snapshots[1].starts_with("pre-migrate-3-to-"), "{snapshots:?}");
+        db.close().await;
+
+        // Restore drops' replaced-<time> directories: the newest two are kept at boot.
+        let backups = roomy.0.join(crate::backup::BACKUPS_DIR);
+        for stamp in ["20250101T000000Z", "20260101T000000Z", "20261201T000000Z"] {
+            let replaced = backups.join(format!("replaced-{stamp}"));
+            std::fs::create_dir_all(&replaced).unwrap();
+            std::fs::write(replaced.join(DATABASE_FILE), b"old").unwrap();
+        }
+        Db::open(&roomy.0).await.unwrap().close().await;
+        let mut replaced: Vec<String> = std::fs::read_dir(&backups)
+            .unwrap()
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .filter(|n| n.starts_with("replaced-"))
+            .collect();
+        replaced.sort();
+        assert_eq!(replaced, ["replaced-20260101T000000Z", "replaced-20261201T000000Z"]);
+        assert_eq!(pre_migrate_files(&roomy.0), snapshots, "pre-migrate snapshots are untouched without a migration");
     }
 
     #[tokio::test]

@@ -2,17 +2,17 @@ import { useEffect, useId, useState, type CSSProperties } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { z } from 'zod';
 import { api, INSTANCE, native } from './transport';
-import { botListSchema, botSchema, integrationSchema, botWorkspaceSchema, leaseReleaseSchema, secretGrantSchema, type BotWorkspace } from './models';
+import { botListSchema, botSchema, botWorkspaceSchema, leaseReleaseSchema, modelCatalogSchema, secretGrantSchema, type BotWorkspace } from './models';
+import { usableProvider } from './providerStatus';
 import { API, ErrorNotice, instanceEvents, Loading, useAction, useBotScope, useResource, useWorkspace } from './state';
 import './Bots.css';
-
-const integrationListSchema = z.array(integrationSchema);
 
 export function BotPicker() {
   const { canWrite, admin } = useWorkspace();
   const bots = useResource(`${API}/bots`, botListSchema, 'instance', INSTANCE, undefined, instanceEvents.bots);
-  const integrations = useResource(admin ? `${API}/integrations` : null, integrationListSchema, 'instance', INSTANCE, undefined, instanceEvents.integrations);
-  const modelMissing = !!integrations.data && !integrations.data.some(item => item.kind === 'openai' || item.kind === 'anthropic' || (item.kind === 'chatgpt' && item.metadata.status === 'connected'));
+  // Stays until a provider can actually start turns (connected and offering models).
+  const catalog = useResource(admin ? `${API}/models` : null, modelCatalogSchema, 'instance', INSTANCE, undefined, instanceEvents.integrations);
+  const modelMissing = !!catalog.data && !catalog.data.providers.some(usableProvider);
   const [name, setName] = useState('');
   const [color, setColor] = useState('#7c9cff');
   const action = useAction();

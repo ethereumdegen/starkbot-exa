@@ -19,12 +19,16 @@
 //!   256-GCM, `Config::encryption_key`, AAD = id, kind, version) holds the access and
 //!   refresh tokens; `metadata` holds the account (email, name, subject), the issued
 //!   client id, granted scopes, expiry, status and the last model list. A new sign-in
-//!   replaces the live row (the old one is revoked, which bumps its version).
-//! - **Tokens:** refreshed before expiry, one refresh at a time per process; rotated
+//!   replaces the live row (the old one is revoked, which bumps its version, and its
+//!   renewable session is revoked at OpenAI). Re-connection signs in with the live
+//!   connection's registration; only "Use a different ChatGPT account" registers anew.
+//! - **Tokens:** refreshed before expiry, one refresh at a time per process, in a
+//!   detached task so a cancelled caller never loses the rotated refresh token; rotated
 //!   tokens are re-encrypted in place at the unchanged version, so runs pinned to the
 //!   connection keep going. A refresh refused for good (`invalid_grant`, …) marks the
-//!   connection `needs_reconnect` (tokens cleared, row kept). Disconnecting revokes the
-//!   renewable session at OpenAI first. Tokens never reach the model, logs or API output.
+//!   connection `needs_reconnect` (tokens cleared, row kept); a still-valid session
+//!   being discarded is revoked at OpenAI first. Disconnecting revokes the renewable
+//!   session at OpenAI first. Tokens never reach the model, logs or API output.
 use crate::{
     AppState,
     auth::{ApiError, ApiResult, Principal},
@@ -88,8 +92,11 @@ const REAUTH_CODES: [&str; 6] = [
     "refresh_token_reused",
 ];
 
-/// One refresh (or disconnect) at a time: a rotating refresh token is never raced.
+/// One refresh (or disconnect, or replacement) at a time: a rotating refresh token is
+/// never raced.
 static REFRESH: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(|| tokio::sync::Mutex::new(()));
+/// Attempts to store rotated tokens (each waits up to the writer's acquire timeout).
+const STORE_ATTEMPTS: u32 = 3;
 /// The last plan model list per `(connection id, version)`.
 static MODELS: LazyLock<std::sync::Mutex<Option<(Uuid, i64, Instant, Vec<ModelChoice>)>>> =
     LazyLock::new(|| std::sync::Mutex::new(None));
@@ -268,14 +275,21 @@ async fn start(State(state): State<AppState>, principal: Principal, Json(input):
         .bind(db::ts(now - Span::days(1)))
         .execute(&mut *tx)
         .await?;
-    // A returning sign-in reuses the latest registration (the live connection's, or one
-    // whose exchange failed after its client id was issued).
+    // A returning sign-in reuses the live (or needs-reconnect) connection's registration,
+    // so a declined or failed "different account" attempt never redirects re-connection
+    // to another account. Without a connection: the latest registration (one whose
+    // exchange failed after its client id was issued included).
     let registration = if input.new_account {
         None
     } else {
-        sqlx::query("SELECT client_id,email,plan_declined FROM chatgpt_registrations ORDER BY updated_at DESC,client_id LIMIT 1")
-            .fetch_optional(&mut *tx)
-            .await?
+        sqlx::query(
+            "SELECT client_id,email,plan_declined FROM chatgpt_registrations
+             ORDER BY client_id IS (SELECT json_extract(metadata,'$.client_id') FROM integrations WHERE kind='chatgpt' AND revoked_at IS NULL) DESC,
+                      updated_at DESC,client_id
+             LIMIT 1",
+        )
+        .fetch_optional(&mut *tx)
+        .await?
     };
     let client_id: Option<String> = registration.as_ref().map(|row| row.try_get("client_id")).transpose()?;
     sqlx::query(
@@ -476,6 +490,20 @@ async fn revoke_remote(state: &AppState, client_id: &str, refresh_token: &str) -
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
     false
+}
+
+/// Revokes discarded refresh tokens `(client_id, refresh_token)` in a detached task, so a
+/// cancelled request still ends them at OpenAI.
+async fn revoke_discarded(state: &AppState, discarded: Vec<(String, String)>) {
+    let state = state.clone();
+    let revoked = tokio::spawn(async move {
+        for (client_id, refresh_token) in discarded {
+            if !revoke_remote(&state, &client_id, &refresh_token).await {
+                tracing::warn!("a discarded ChatGPT plan session was not confirmed revoked at OpenAI");
+            }
+        }
+    });
+    let _ = revoked.await;
 }
 
 struct Identity {
@@ -723,8 +751,14 @@ async fn complete(
         TokenFailure::Unavailable => unavailable("ChatGPT could not be reached to finish signing in; start again shortly"),
     })?;
     let invalid_response = || unavailable("ChatGPT returned incomplete credentials; start again");
-    let grant = grant(&response, None).ok_or_else(invalid_response)?;
-    let id_token = grant.id_token.clone().ok_or_else(invalid_response)?;
+    let Some((grant, id_token)) = grant(&response, None).and_then(|grant| grant.id_token.clone().map(|id_token| (grant, id_token)))
+    else {
+        // Nothing is kept: end whatever renewable session was issued.
+        if let Some(refresh_token) = response["refresh_token"].as_str().filter(|token| !token.is_empty()) {
+            revoke_remote(&state, &client_id, refresh_token).await;
+        }
+        return Err(invalid_response());
+    };
     let identity = match verify_id_token(&provider, &id_token, &client_id, Some(&nonce_hash), db::now()).await {
         Ok(identity) => identity,
         Err(failure) => {
@@ -784,18 +818,29 @@ async fn complete(
         "models": models,
         "manage_usage_url": starkbot_agent::CHATGPT_MANAGE_USAGE_URL,
     });
-    // The administrator's authority is re-checked inside the write transaction.
+    // The administrator's authority is re-checked inside the write transaction. The
+    // refresh lock keeps a refresh from rotating the replaced connection's tokens.
+    let single_flight = REFRESH.lock().await;
     let mut tx = principal.write(&state).await?;
     record_identity(&mut tx, &client_id, &identity, false).await?;
-    let replaced: Vec<String> = sqlx::query_scalar("SELECT id FROM integrations WHERE kind='chatgpt' AND revoked_at IS NULL")
-        .fetch_all(&mut *tx)
-        .await?;
+    let replaced = sqlx::query("SELECT * FROM integrations WHERE kind='chatgpt' AND revoked_at IS NULL").fetch_all(&mut *tx).await?;
+    let mut discarded = Vec::new();
+    for previous in &replaced {
+        let client_id = previous.try_get::<Value, _>("metadata")?["client_id"].as_str().unwrap_or_default().to_owned();
+        let tokens: Tokens = integrations::decrypt_secret(&state, previous)
+            .ok()
+            .and_then(|secret| serde_json::from_str(&secret).ok())
+            .unwrap_or_default();
+        if !client_id.is_empty() && !tokens.refresh_token.is_empty() {
+            discarded.push((client_id, tokens.refresh_token));
+        }
+    }
     sqlx::query("UPDATE integrations SET revoked_at=$1,version=version+1,secret_ciphertext='' WHERE kind='chatgpt' AND revoked_at IS NULL")
         .bind(db::ts(db::now()))
         .execute(&mut *tx)
         .await?;
-    for previous in replaced {
-        integrations::emit_instance(&mut tx, "integration.revoked", json!({"id":previous})).await?;
+    for previous in &replaced {
+        integrations::emit_instance(&mut tx, "integration.revoked", json!({"id":previous.try_get::<String, _>("id")?})).await?;
     }
     let row = sqlx::query(&format!(
         "INSERT INTO integrations(id,kind,name,secret_ciphertext,metadata,created_by,created_at) VALUES($1,$2,'ChatGPT plan',$3,$4,$5,$6) RETURNING {}",
@@ -812,6 +857,9 @@ async fn complete(
     let view = integrations::connection_view(&row)?;
     integrations::emit_instance(&mut tx, "integration.created", view.clone()).await?;
     tx.commit().await?;
+    drop(single_flight);
+    // The replaced connection's renewable session is ended at OpenAI as well.
+    revoke_discarded(&state, discarded).await;
     Ok((StatusCode::CREATED, Json(view)))
 }
 
@@ -882,37 +930,64 @@ pub(crate) fn usable_tokens(row: &SqliteRow, secret: &str) -> ApiResult<Vec<Stri
         .collect())
 }
 
+fn replaced() -> ApiError {
+    ApiError::precondition("the ChatGPT plan connection was disconnected or replaced; runs never switch to another connection")
+}
+
 async fn live_row(state: &AppState, id: Uuid, version: i64) -> ApiResult<SqliteRow> {
     sqlx::query("SELECT * FROM integrations WHERE id=$1 AND version=$2 AND kind='chatgpt' AND revoked_at IS NULL")
         .bind(db::id(id))
         .bind(version)
         .fetch_optional(&state.db.reader)
         .await?
-        .ok_or_else(|| ApiError::precondition("the ChatGPT plan connection was disconnected or replaced; runs never switch to another connection"))
+        .ok_or_else(replaced)
 }
 
 /// Re-encrypts the connection's tokens at its unchanged version (pinned runs continue).
-async fn store_tokens(state: &AppState, id: Uuid, version: i64, tokens: &Tokens, fields: &[(&str, Value)]) -> ApiResult<()> {
+/// Waits for the single writer with its own bounded retry: rotated tokens are the only
+/// valid ones. `false` when the connection was disconnected or replaced meanwhile.
+async fn store_tokens(state: &AppState, id: Uuid, version: i64, tokens: &Tokens, fields: &[(&str, Value)]) -> ApiResult<bool> {
     let ciphertext = integrations::encrypt_secret_at(state, id, KIND, version, &serde_json::to_string(tokens)?)?;
     let mut metadata = String::from("metadata");
     for (index, _) in fields.iter().enumerate() {
         metadata = format!("json_set({metadata},${},json(${}))", 4 + index * 2, 5 + index * 2);
     }
     let sql = format!("UPDATE integrations SET secret_ciphertext=$3,metadata={metadata} WHERE id=$1 AND version=$2 AND revoked_at IS NULL");
-    let mut query = sqlx::query(&sql).bind(db::id(id)).bind(version).bind(ciphertext);
-    for (field, value) in fields {
-        query = query.bind(format!("$.{field}")).bind(value.to_string());
+    let mut attempt = 1;
+    loop {
+        let stored = async {
+            let mut query = sqlx::query(&sql).bind(db::id(id)).bind(version).bind(&ciphertext);
+            for (field, value) in fields {
+                query = query.bind(format!("$.{field}")).bind(value.to_string());
+            }
+            let mut tx = state.db.write().await?;
+            let changed = query.execute(&mut *tx).await?.rows_affected();
+            tx.commit().await?;
+            Ok::<_, sqlx::Error>(changed > 0)
+        }
+        .await;
+        match stored {
+            Ok(stored) => return Ok(stored),
+            Err(error) if attempt < STORE_ATTEMPTS => {
+                tracing::warn!(connection = %id, attempt, %error, "storing ChatGPT plan tokens failed; retrying");
+                tokio::time::sleep(Duration::from_millis(250 * u64::from(attempt))).await;
+                attempt += 1;
+            }
+            Err(error) => return Err(error.into()),
+        }
     }
-    let mut tx = state.db.write().await?;
-    query.execute(&mut *tx).await?;
-    tx.commit().await?;
-    Ok(())
 }
 
 /// Marks the connection as needing re-connection: its unusable tokens are cleared, the
-/// row (client id, account) stays, and admins see the status.
-async fn mark_needs_reconnect(state: &AppState, id: Uuid, version: i64, reason: &str) -> ApiResult<()> {
-    store_tokens(
+/// row (client id, account) stays, and admins see the status. A still-valid renewable
+/// session being discarded (`(client_id, refresh_token)`) is revoked at OpenAI first.
+async fn mark_needs_reconnect(state: &AppState, id: Uuid, version: i64, reason: &str, discarded: Option<(&str, &str)>) -> ApiResult<()> {
+    if let Some((client_id, refresh_token)) = discarded.filter(|(_, token)| !token.is_empty())
+        && !revoke_remote(state, client_id, refresh_token).await
+    {
+        tracing::warn!(connection = %id, "a discarded ChatGPT plan session was not confirmed revoked at OpenAI");
+    }
+    let marked = store_tokens(
         state,
         id,
         version,
@@ -920,6 +995,9 @@ async fn mark_needs_reconnect(state: &AppState, id: Uuid, version: i64, reason: 
         &[("status", json!("needs_reconnect")), ("status_reason", json!(reason)), ("status_changed_at", json!(db::now()))],
     )
     .await?;
+    if !marked {
+        return Ok(());
+    }
     let mut tx = state.db.write().await?;
     if let Some(row) = sqlx::query(&format!("SELECT {} FROM integrations WHERE id=$1", integrations::CONNECTION_COLUMNS))
         .bind(db::id(id))
@@ -935,7 +1013,19 @@ async fn mark_needs_reconnect(state: &AppState, id: Uuid, version: i64, reason: 
 
 /// A current access token of connection `(id, version)`, refreshed when it expires within
 /// two minutes. One refresh at a time; the rotated tokens are stored before use.
+///
+/// The work runs in a detached task: a refresh that started finishes and stores the
+/// rotated tokens even when every caller is cancelled (a stopped run, a closed request),
+/// since OpenAI has already spent the previous refresh token. Concurrent callers queue on
+/// the refresh lock and then read the stored result, so they share one refresh.
 pub async fn access_token(state: &AppState, id: Uuid, version: i64) -> ApiResult<String> {
+    let state = state.clone();
+    tokio::spawn(async move { current_token(&state, id, version).await })
+        .await
+        .map_err(|_| ApiError::unavailable("the ChatGPT plan connection could not be renewed; try again shortly"))?
+}
+
+async fn current_token(state: &AppState, id: Uuid, version: i64) -> ApiResult<String> {
     let _single_flight = REFRESH.lock().await;
     let row = live_row(state, id, version).await?;
     let metadata: Value = row.try_get("metadata")?;
@@ -945,9 +1035,12 @@ pub async fn access_token(state: &AppState, id: Uuid, version: i64) -> ApiResult
     let subject = metadata["subject"].as_str().unwrap_or_default().to_owned();
     if let Some(pending) = tokens.pending_id_token.clone() {
         let received = metadata["refreshed_at"].as_str().and_then(|t| DateTime::parse_from_rfc3339(t).ok()).map(|t| t.with_timezone(&Utc));
-        check_refreshed_identity(state, id, version, &pending, &client_id, &subject, received.unwrap_or_else(db::now)).await?;
+        let refresh_token = tokens.refresh_token.clone();
+        check_refreshed_identity(state, id, version, &pending, &client_id, &subject, &refresh_token, received.unwrap_or_else(db::now)).await?;
         tokens.pending_id_token = None;
-        store_tokens(state, id, version, &tokens, &[]).await?;
+        if !store_tokens(state, id, version, &tokens, &[]).await? {
+            return Err(replaced());
+        }
     }
     let time = |field: &str| metadata[field].as_str().and_then(|t| DateTime::parse_from_rfc3339(t).ok()).map(|t| t.with_timezone(&Utc));
     let expires_at = time("expires_at").unwrap_or_else(db::now);
@@ -976,8 +1069,9 @@ pub async fn access_token(state: &AppState, id: Uuid, version: i64) -> ApiResult
     .await;
     let response = match response {
         Ok(response) => response,
+        // The refresh token is already unusable: nothing to revoke.
         Err(TokenFailure::Refused(code)) if REAUTH_CODES.contains(&code.as_str()) || code == "invalid_client" => {
-            mark_needs_reconnect(state, id, version, &format!("refresh refused ({code})")).await?;
+            mark_needs_reconnect(state, id, version, &format!("refresh refused ({code})"), None).await?;
             return Err(needs_reconnect());
         }
         Err(TokenFailure::Refused(code)) => {
@@ -988,7 +1082,9 @@ pub async fn access_token(state: &AppState, id: Uuid, version: i64) -> ApiResult
         Err(TokenFailure::Unavailable) => return Err(ApiError::unavailable("ChatGPT could not be reached to renew the plan connection; try again shortly")),
     };
     let Some(grant) = grant(&response, Some(&previous)) else {
-        mark_needs_reconnect(state, id, version, "refresh returned incomplete credentials").await?;
+        // End the session: the returned refresh token when there is one, else the old.
+        let discarded = response["refresh_token"].as_str().filter(|token| !token.is_empty()).unwrap_or(&tokens.refresh_token);
+        mark_needs_reconnect(state, id, version, "refresh returned incomplete credentials", Some((&client_id, discarded))).await?;
         return Err(needs_reconnect());
     };
     let refreshed = Tokens {
@@ -998,7 +1094,7 @@ pub async fn access_token(state: &AppState, id: Uuid, version: i64) -> ApiResult
     };
     let received = db::now();
     // Stored before anything else can fail: the old refresh token is now spent.
-    store_tokens(
+    let stored = store_tokens(
         state,
         id,
         version,
@@ -1011,18 +1107,27 @@ pub async fn access_token(state: &AppState, id: Uuid, version: i64) -> ApiResult
         ],
     )
     .await?;
+    if !stored {
+        // Disconnected or replaced meanwhile: the new tokens are never handed out.
+        revoke_remote(state, &client_id, &refreshed.refresh_token).await;
+        return Err(replaced());
+    }
     if !grant.scopes.iter().any(|scope| scope == PLAN_SCOPE) {
-        mark_needs_reconnect(state, id, version, "plan usage is no longer granted").await?;
+        mark_needs_reconnect(state, id, version, "plan usage is no longer granted", Some((&client_id, &refreshed.refresh_token))).await?;
         return Err(needs_reconnect());
     }
     if let Some(id_token) = grant.id_token {
-        check_refreshed_identity(state, id, version, &id_token, &client_id, &subject, received).await?;
-        store_tokens(state, id, version, &Tokens { pending_id_token: None, ..refreshed }, &[]).await?;
+        check_refreshed_identity(state, id, version, &id_token, &client_id, &subject, &refreshed.refresh_token, received).await?;
+        if !store_tokens(state, id, version, &Tokens { pending_id_token: None, ..refreshed }, &[]).await? {
+            return Err(replaced());
+        }
     }
     Ok(grant.access_token)
 }
 
-/// A refreshed ID token must verify and name the connection's account.
+/// A refreshed ID token must verify and name the connection's account; otherwise the
+/// connection's renewable session (`refresh_token`) is ended and it needs re-connection.
+#[allow(clippy::too_many_arguments)]
 async fn check_refreshed_identity(
     state: &AppState,
     id: Uuid,
@@ -1030,17 +1135,18 @@ async fn check_refreshed_identity(
     id_token: &str,
     client_id: &str,
     subject: &str,
+    refresh_token: &str,
     received: DateTime<Utc>,
 ) -> ApiResult<()> {
     let provider = discovery(state).await?;
     match verify_id_token(&provider, id_token, client_id, None, received).await {
         Ok(identity) if identity.subject == subject => Ok(()),
         Ok(_) => {
-            mark_needs_reconnect(state, id, version, "the renewed identity is a different ChatGPT account").await?;
+            mark_needs_reconnect(state, id, version, "the renewed identity is a different ChatGPT account", Some((client_id, refresh_token))).await?;
             Err(needs_reconnect())
         }
         Err(IdentityFailure::Invalid) => {
-            mark_needs_reconnect(state, id, version, "the renewed identity could not be verified").await?;
+            mark_needs_reconnect(state, id, version, "the renewed identity could not be verified", Some((client_id, refresh_token))).await?;
             Err(needs_reconnect())
         }
         Err(IdentityFailure::Unavailable) => {
@@ -1095,14 +1201,21 @@ pub async fn disconnect(state: &AppState, principal: &Principal, id: Uuid) -> Ap
     }
 }
 
-/// The ChatGPT plan's catalog entry: its account's model list (cached five minutes; the
-/// last list seen when it cannot be fetched), or `None` without a live connection.
-pub async fn catalog_entry(state: &AppState) -> ApiResult<Option<PlanModels>> {
+const NOT_CONNECTED: &str = "Not connected: an admin can use Continue with ChatGPT in Admin → Connections.";
+const NEEDS_RECONNECT: &str = "The ChatGPT plan connection needs re-connection. An admin must use Continue with ChatGPT again.";
+const NO_MODELS: &str = "Your ChatGPT plan offers no models to this app.";
+
+/// The ChatGPT plan's catalog entry, always listed: its account's model list (cached five
+/// minutes; the last list seen when it cannot be fetched). Not usable (`configured:
+/// false`, with a notice) when not connected, waiting for re-connection, or offering no
+/// models.
+pub async fn catalog_entry(state: &AppState) -> ApiResult<PlanModels> {
+    let unusable = |models: Vec<ModelChoice>, notice: &str| PlanModels { configured: false, models, notice: Some(notice.into()) };
     let Some(row) = sqlx::query("SELECT id,version,metadata FROM integrations WHERE kind='chatgpt' AND revoked_at IS NULL")
         .fetch_optional(&state.db.reader)
         .await?
     else {
-        return Ok(None);
+        return Ok(unusable(Vec::new(), NOT_CONNECTED));
     };
     let (id, version): (Uuid, i64) = (row.uuid("id")?, row.try_get("version")?);
     let metadata: Value = row.try_get("metadata")?;
@@ -1116,12 +1229,11 @@ pub async fn catalog_entry(state: &AppState) -> ApiResult<Option<PlanModels>> {
         })
         .unwrap_or_default();
     if ensure_usable(&metadata).is_err() {
-        return Ok(Some(PlanModels {
-            configured: false,
-            models: snapshot,
-            notice: Some("The ChatGPT plan connection needs re-connection. An admin must use Continue with ChatGPT again.".into()),
-        }));
+        return Ok(unusable(snapshot, NEEDS_RECONNECT));
     }
+    let listed = |models: Vec<ModelChoice>| {
+        if models.is_empty() { unusable(models, NO_MODELS) } else { PlanModels { configured: true, models, notice: None } }
+    };
     let cached = MODELS
         .lock()
         .expect("model cache lock")
@@ -1129,7 +1241,7 @@ pub async fn catalog_entry(state: &AppState) -> ApiResult<Option<PlanModels>> {
         .filter(|(cid, cversion, at, _)| *cid == id && *cversion == version && at.elapsed() < MODELS_TTL)
         .map(|(_, _, _, models)| models.clone());
     if let Some(models) = cached {
-        return Ok(Some(PlanModels { configured: true, models, notice: None }));
+        return Ok(listed(models));
     }
     let fetched = match access_token(state, id, version).await {
         Ok(token) => fetch_models(state, &token).await,
@@ -1148,7 +1260,7 @@ pub async fn catalog_entry(state: &AppState) -> ApiResult<Option<PlanModels>> {
                     .await?;
                 tx.commit().await?;
             }
-            Ok(Some(PlanModels { configured: true, models, notice: None }))
+            Ok(listed(models))
         }
         Err(notice) => {
             let usable = sqlx::query_scalar::<_, Value>("SELECT metadata FROM integrations WHERE id=$1 AND version=$2 AND revoked_at IS NULL")
@@ -1157,7 +1269,7 @@ pub async fn catalog_entry(state: &AppState) -> ApiResult<Option<PlanModels>> {
                 .fetch_optional(&state.db.reader)
                 .await?
                 .is_some_and(|metadata| ensure_usable(&metadata).is_ok());
-            Ok(Some(PlanModels { configured: usable, models: snapshot, notice: Some(notice) }))
+            Ok(PlanModels { configured: usable && !snapshot.is_empty(), models: snapshot, notice: Some(notice) })
         }
     }
 }
@@ -1199,5 +1311,9 @@ struct RunToken {
 impl starkbot_agent::BearerSource for RunToken {
     async fn bearer(&self) -> anyhow::Result<String> {
         access_token(&self.state, self.connection.0, self.connection.1).await.map_err(|error| anyhow::anyhow!(error.2))
+    }
+    /// Reasoning is replayed only to the connection that produced it.
+    fn account(&self) -> Option<String> {
+        Some(self.connection.0.to_string())
     }
 }

@@ -212,25 +212,59 @@ pub(crate) async fn approver_owns(tx: &mut SqliteConnection, principal: &Princip
     Ok(())
 }
 
-/// The bot's redaction set: `(name, current value)` of every entry whose vault is granted
-/// to `bot_id` now, or that any run of the bot ever injected (`secret_access_audit`),
-/// including revoked entries while their ciphertext remains. An entry that can no longer
-/// be decrypted is skipped with a warning. A value overwritten by a replace, or an entry
-/// whose row is gone, is no longer known and cannot be redacted.
-pub(crate) async fn bot_values(state: &AppState, tx: &mut SqliteConnection, bot_id: Uuid) -> Result<Vec<(String, String)>> {
+/// Adds `owner: {user_id, name, email}` (or `null` when the entry no longer resolves) to
+/// each of `binding.secrets`, so a reviewer sees who must approve. Response-only: the
+/// stored binding, and so the approval digest, never holds it.
+pub(crate) async fn name_owners(tx: &mut SqliteConnection, binding: &mut Value) -> ApiResult<()> {
+    let Some(secrets) = binding.get_mut("secrets").and_then(Value::as_array_mut) else {
+        return Ok(());
+    };
+    for secret in secrets.iter_mut().filter(|secret| secret.is_object()) {
+        let owner = match secret["secret_id"].as_str() {
+            Some(id) => sqlx::query(
+                "SELECT u.id,u.display_name,u.email FROM secret_entries e JOIN secret_vaults v ON v.id=e.vault_id JOIN users u ON u.id=v.owner_user_id WHERE e.id=$1",
+            )
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .map(|row| -> Result<Value, sqlx::Error> {
+                Ok(json!({"user_id":row.uuid("id")?,"name":row.try_get::<Option<String>, _>("display_name")?,"email":row.try_get::<String, _>("email")?}))
+            })
+            .transpose()?
+            .unwrap_or(Value::Null),
+            None => Value::Null,
+        };
+        secret["owner"] = owner;
+    }
+    Ok(())
+}
+
+/// The bot's redaction set: `(name, current value, injected by run_id)` of every entry
+/// whose vault is granted to `bot_id` now, or that any run of the bot ever injected
+/// (`secret_access_audit`), including revoked entries while their ciphertext remains.
+/// Values shorter than [`starkbot_buildr::env::MIN_VALUE_BYTES`] are left out: a short
+/// value (`main`, `3000`) would mask ordinary text, and none was ever injected (injection
+/// refuses them). An entry that can no longer be decrypted is skipped with a warning. A
+/// value overwritten by a replace, or an entry whose row is gone, is no longer known and
+/// cannot be redacted.
+pub(crate) async fn bot_values(state: &AppState, tx: &mut SqliteConnection, bot_id: Uuid, run_id: Option<Uuid>) -> Result<Vec<(String, String, bool)>> {
     let rows = sqlx::query(
-        "SELECT e.id,e.vault_id,e.name,e.ciphertext FROM secret_entries e
+        "SELECT e.id,e.vault_id,e.name,e.ciphertext,
+                e.id IN (SELECT secret_id FROM secret_access_audit WHERE run_id=$2 AND operation='use') AS injected
+           FROM secret_entries e
           WHERE e.vault_id IN (SELECT vault_id FROM bot_secret_grants WHERE bot_id=$1 AND revoked_at IS NULL)
              OR e.id IN (SELECT secret_id FROM secret_access_audit WHERE bot_id=$1 AND operation='use')",
     )
     .bind(db::id(bot_id))
+    .bind(run_id.map(db::id))
     .fetch_all(&mut *tx)
     .await?;
     let mut values = Vec::with_capacity(rows.len());
     for row in rows {
         let name: String = row.try_get("name")?;
         match decrypt_value(state, row.uuid("vault_id")?, row.uuid("id")?, &name, &row.try_get::<String, _>("ciphertext")?) {
-            Ok(value) => values.push((name, value)),
+            Ok(value) if value.len() < starkbot_buildr::env::MIN_VALUE_BYTES => {}
+            Ok(value) => values.push((name, value, row.try_get::<bool, _>("injected")?)),
             Err(error) => tracing::warn!(%bot_id, secret = %name, "a secret cannot join the bot's redaction set: {error}"),
         }
     }
@@ -241,19 +275,31 @@ pub(crate) async fn bot_values(state: &AppState, tx: &mut SqliteConnection, bot_
 /// API output of the bot's sessions and workspace.
 pub(crate) async fn bot_redaction(state: &AppState, bot_id: Uuid) -> ApiResult<std::sync::Arc<crate::config::Config>> {
     let mut tx = state.db.read().await?;
-    let values = bot_values(state, &mut tx, bot_id).await.map_err(|e| ApiError::unavailable(e.to_string()))?;
+    let values = bot_values(state, &mut tx, bot_id, None).await.map_err(|e| ApiError::unavailable(e.to_string()))?;
     tx.commit().await?;
     Ok(with_values(&state.config, values))
 }
 
-/// `config` plus `values` in its named redaction set (deduplicated).
-pub(crate) fn with_values(config: &std::sync::Arc<crate::config::Config>, values: Vec<(String, String)>) -> std::sync::Arc<crate::config::Config> {
+/// `config` plus `values` in its named redaction set (deduplicated). A value marked
+/// injected (by the run this configuration belongs to) also joins `config.secrets`, so a
+/// tool call naming it is refused ([`crate::store::holds_credential`]); the others are
+/// redaction-only.
+pub(crate) fn with_values(
+    config: &std::sync::Arc<crate::config::Config>,
+    values: Vec<(String, String, bool)>,
+) -> std::sync::Arc<crate::config::Config> {
     if values.is_empty() {
         return config.clone();
     }
     let mut next = (**config).clone();
-    for (name, value) in values {
-        if !value.is_empty() && !next.named_secrets.iter().any(|(_, known)| *known == value) {
+    for (name, value, injected) in values {
+        if value.is_empty() {
+            continue;
+        }
+        if injected && !next.secrets.contains(&value) {
+            next.secrets.push(value.clone());
+        }
+        if !next.named_secrets.iter().any(|(_, known)| *known == value) {
             next.named_secrets.push((name, value));
         }
     }

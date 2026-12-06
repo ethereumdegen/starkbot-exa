@@ -153,6 +153,25 @@ async fn an_exhausted_budget_fails_the_run_rejects_queued_inputs_and_refuses_req
 }
 
 #[tokio::test]
+async fn an_exhausted_budget_rejects_the_steering_a_finished_run_would_have_continued_with() {
+    let x = Exec::new().await;
+    let session = x.session(Policy::requested()).await;
+    let (runtime, run) = x.runtime(session).await;
+    // Steering arrived while the run finished: it would be requeued to consume it.
+    x.exec("INSERT INTO steering(run_id,message,created_at) VALUES($1,'one more thing',$2)", &[run.to_string().as_str(), db::ts(db::now()).as_str()]).await;
+    exhaust_budget(&x, run).await;
+    let outcome = Ok(RunOutcome { status: RunStatus::Succeeded, final_text: "done".into(), error: None });
+    scheduler::finish(&x.f.state, session, &runtime.fence, outcome, false).await.unwrap();
+    assert_eq!(run_row(&x, run).await.0, "failed");
+    assert_eq!(end_reason(&x, run).await.as_deref(), Some("budget_exhausted"));
+    assert_eq!(x.count("SELECT count(*) FROM steering WHERE run_id=$1 AND NOT consumed", run).await, 0, "no steering is left pending");
+    assert_eq!(x.count("SELECT count(*) FROM events WHERE run_id=$1 AND kind='steering_rejected' AND json_extract(data,'$.reason')='budget_exhausted'", run).await, 1);
+    let notices: i64 = sqlx::query_scalar("SELECT count(*) FROM realtime_events WHERE kind='session.input_rejected' AND json_extract(data,'$.steering_ids[0]') IS NOT NULL")
+        .fetch_one(&x.f.state.db.reader).await.unwrap();
+    assert_eq!(notices, 2, "bot and session streams");
+}
+
+#[tokio::test]
 async fn retention_prunes_expired_and_old_rows_and_keeps_audit() {
     let x = Exec::new().await;
     let now = db::now();

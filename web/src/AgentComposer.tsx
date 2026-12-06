@@ -19,8 +19,10 @@ export interface AgentComposerProps {
  compositionActive: RefObject<boolean>;
  mobile: boolean;
  error: string;
- /** Name of the selected provider when it lacks an API key and a new turn is selected. */
- unconfiguredProvider?: string;
+ /** Why the selected provider can't start a new turn (shown when a new turn is selected). */
+ providerIssue?: string;
+ /** Before the first run: switch this session to a usable provider in one click. */
+ switchProvider?: {name: string; run: () => void};
  settingsPath: string;
  /** Selected model ID, shown under the input. */
  model: string;
@@ -31,7 +33,7 @@ export interface AgentComposerProps {
  skillsPath: string;
 }
 
-export function AgentComposer({message, change, mode, setMode, runActive, planMode, sending, busy, sendDisabled, submit, textarea, compositionActive, mobile, error, unconfiguredProvider, settingsPath, model, modelSaveHint, planUsage, skillsPath}: AgentComposerProps) {
+export function AgentComposer({message, change, mode, setMode, runActive, planMode, sending, busy, sendDisabled, submit, textarea, compositionActive, mobile, error, providerIssue, switchProvider, settingsPath, model, modelSaveHint, planUsage, skillsPath}: AgentComposerProps) {
  const [caret, setCaret] = useState<number | null>(null);
  const [focused, setFocused] = useState(false), [composing, setComposing] = useState(false);
  const [dismissed, setDismissed] = useState<string | null>(null), [activeIndex, setActiveIndex] = useState(0);
@@ -84,7 +86,7 @@ export function AgentComposer({message, change, mode, setMode, runActive, planMo
  const placeholder = mode === 'steer' ? 'Guide the current run…' : mode === 'queue' ? 'Add a message for the next turn…' : planMode ? 'Describe what to plan…' : 'Message your agent…';
  return <form className="agent-composer" onSubmit={event => { event.preventDefault(); submit(); }}>
   <ErrorNotice message={error}/>
-  {unconfiguredProvider && <p className="agent-composer-guidance">{planUsage ? 'The ChatGPT plan needs an admin to connect or reconnect it before starting a turn.' : `${unconfiguredProvider} needs an API key before starting a turn.`} <Link to={settingsPath}>Open session settings</Link></p>}
+  {providerIssue && <p className="agent-composer-guidance" role="status">{providerIssue} {switchProvider && <button type="button" className="primary" disabled={busy || sending} onClick={switchProvider.run}>Switch to {switchProvider.name}</button>} <Link to={settingsPath}>Open session settings</Link></p>}
   <div className="agent-composer-box">
    <label className="sr-only" htmlFor="agent-input">Message the agent</label>
    <div className="agent-composer-input">

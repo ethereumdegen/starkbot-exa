@@ -5,7 +5,10 @@
 #      (with its -wal/-shm) moves to ${DATA_DIR}/backups/replaced-<UTC time>/ and the
 #      restore file takes its place; ${DATA_DIR}/restore/keys.json, when present,
 #      replaces keys.json the same way. This is the restore path on hosts without file
-#      access to a stopped service (Render); see docs/hosting.md ("Restoring").
+#      access to a stopped service (Render); see docs/hosting.md ("Restoring"). A drop
+#      that is not a SQLite database (no "SQLite format 3\0" header, or a failed
+#      PRAGMA integrity_check when sqlite3 is installed) is renamed
+#      ${DATA_DIR}/starkbot.db.rejected-<UTC time> and nothing moves.
 #   2. When LITESTREAM_REPLICA_URL is set, the server runs under Litestream:
 #      a. INTEGRATION_ENCRYPTION_KEY and SECRET_STORE_ENCRYPTION_KEY must be set in the
 #         environment (Litestream replicates only the database; see docs/hosting.md)
@@ -53,6 +56,33 @@ fail() {
 
 # ── Restore drop ─────────────────────────────────────────────────────────────
 restore_dir="$data_dir/restore"
+
+# Why the file $1 is not a SQLite database, or nothing when it is one: the 16-byte
+# header "SQLite format 3\0", then (when sqlite3 is installed; the image has none)
+# PRAGMA integrity_check.
+not_sqlite() {
+    # LC_ALL=C: tr treats the bytes as bytes; a literal "@" maps away so only NUL matches.
+    header=$(head -c 16 "$1" | LC_ALL=C tr '\000@' '@#')
+    if [ "$header" != "SQLite format 3@" ]; then
+        echo "it does not start with the SQLite header (the admin download's tar not unpacked, a .gz, an HTML error page?)"
+        return
+    fi
+    if command -v sqlite3 >/dev/null 2>&1; then
+        check=$(sqlite3 -readonly "$1" 'PRAGMA integrity_check' 2>&1 || true)
+        if [ "$check" != ok ]; then
+            echo "PRAGMA integrity_check failed: $(printf '%s' "$check" | head -n 3 | tr '\n' ' ')"
+        fi
+    fi
+}
+
+if [ -f "$restore_dir/starkbot.db" ]; then
+    reason=$(not_sqlite "$restore_dir/starkbot.db")
+    if [ -n "$reason" ]; then
+        rejected="$data_dir/starkbot.db.rejected-$(date -u +%Y%m%dT%H%M%SZ)"
+        mv "$restore_dir/starkbot.db" "$rejected" || fail "cannot move the invalid restore drop to $rejected"
+        log "rejected $restore_dir/starkbot.db: $reason; moved it to $rejected; nothing was restored and the existing database boots"
+    fi
+fi
 if [ -f "$restore_dir/starkbot.db" ]; then
     # Checked before anything moves: the server must own (and so be able to chmod and
     # write) the files it will open.

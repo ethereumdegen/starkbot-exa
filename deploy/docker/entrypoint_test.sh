@@ -20,7 +20,25 @@ cat >"$work/bin/litestream" <<'EOF'
 echo "litestream $*" >"$STUB_LOG"
 echo "status_url=${LITESTREAM_STATUS_URL:-}" >>"$STUB_LOG"
 EOF
-chmod +x "$work/bin/web" "$work/bin/litestream"
+# sqlite3 stub (called as `sqlite3 -readonly FILE SQL`): integrity_check fails for files
+# containing "corrupt". The image has no sqlite3; the stub also keeps a host sqlite3
+# from judging the test's fake databases.
+cat >"$work/bin/sqlite3" <<'EOF'
+#!/bin/sh
+if grep -aq corrupt "$2"; then echo "*** in database main ***"; exit 1; fi
+echo ok
+EOF
+chmod +x "$work/bin/web" "$work/bin/litestream" "$work/bin/sqlite3"
+
+# Writes a fake database: the SQLite header followed by $2.
+fake_db() {
+    printf 'SQLite format 3\000%s' "$2" >"$1"
+}
+
+# The fake database's payload (after the 16-byte header).
+payload() {
+    tail -c +17 "$1"
+}
 
 failures=0
 check() {
@@ -67,13 +85,13 @@ absent() {
 # 1. Restore drop with keys: the old database, its sidecars, Litestream state and keys
 #    move aside; the restore files take their place.
 setup drop
-echo new-db >"$work/drop/data/restore/starkbot.db"
+fake_db "$work/drop/data/restore/starkbot.db" new-db
 echo '{"INTEGRATION_ENCRYPTION_KEY": "new-i", "SECRET_STORE_ENCRYPTION_KEY": "new-s"}' >"$work/drop/data/restore/keys.json"
 run drop
 replaced=$(ls -d "$work"/drop/data/backups/replaced-* 2>/dev/null || true)
 check "restore drop: the server starts" [ "$status" -eq 0 ]
 check "restore drop: the server ran" grep -q '^web *$' "$work/drop/stub.log"
-check "restore drop: new database installed" [ "$(cat "$work/drop/data/starkbot.db")" = new-db ]
+check "restore drop: new database installed" [ "$(payload "$work/drop/data/starkbot.db")" = new-db ]
 check "restore drop: database mode 600" [ "$(mode "$work/drop/data/starkbot.db")" = 600 ]
 check "restore drop: no wal/shm next to the restored database" absent "$work/drop/data/starkbot.db-wal" "$work/drop/data/starkbot.db-shm"
 check "restore drop: old Litestream state moved" [ ! -e "$work/drop/data/.starkbot.db-litestream" ]
@@ -88,10 +106,10 @@ check "restore drop: logged" grep -q "installed $work/drop/data/restore/starkbot
 
 # 2. Restore drop without keys: keys.json stays.
 setup nokeys
-echo new-db >"$work/nokeys/data/restore/starkbot.db"
+fake_db "$work/nokeys/data/restore/starkbot.db" new-db
 run nokeys
 check "restore drop without keys: keys.json unchanged" grep -q old-i "$work/nokeys/data/keys.json"
-check "restore drop without keys: database installed" [ "$(cat "$work/nokeys/data/starkbot.db")" = new-db ]
+check "restore drop without keys: database installed" [ "$(payload "$work/nokeys/data/starkbot.db")" = new-db ]
 
 # 3. No restore drop: nothing moves.
 setup none
@@ -103,7 +121,7 @@ check "no restore drop: no backups directory" [ ! -e "$work/none/data/backups" ]
 
 # 4. Other commands (web backup) never consume a restore drop.
 setup backup
-echo new-db >"$work/backup/data/restore/starkbot.db"
+fake_db "$work/backup/data/restore/starkbot.db" new-db
 STUB_LOG="$work/backup/stub.log" PATH="$work/bin:$PATH" DATA_DIR="$work/backup/data" sh "$entrypoint" web backup >/dev/null 2>&1
 check "web backup: restore drop left alone" [ "$(cat "$work/backup/data/starkbot.db")" = old-db ]
 
@@ -130,7 +148,7 @@ check "no litestream: no LITESTREAM_STATUS_URL" grep -q '^status_url=$' "$work/n
 # 8. A drop not owned by the server's uid is refused before anything moves (a stub `id`
 #    plays a server uid that does not own the test's files).
 setup owner
-echo new-db >"$work/owner/data/restore/starkbot.db"
+fake_db "$work/owner/data/restore/starkbot.db" new-db
 mkdir "$work/owner/bin"
 printf '#!/bin/sh\necho 4242\n' >"$work/owner/bin/id"
 chmod +x "$work/owner/bin/id"
@@ -139,6 +157,36 @@ check "foreign owner: refused" [ "$status" -ne 0 ]
 check "foreign owner: explained" grep -q "is not owned by uid 4242; nothing was restored" "$work/owner/out"
 check "foreign owner: nothing moved" [ "$(cat "$work/owner/data/starkbot.db")" = old-db ]
 check "foreign owner: drop kept" [ -e "$work/owner/data/restore/starkbot.db" ]
+
+# 9. A drop that is not a SQLite database (an unpacked admin tar, a .gz, an HTML error
+#    body, or a file failing integrity_check) is renamed starkbot.db.rejected-<time>
+#    and the existing database boots; nothing moves.
+reject_case() {
+    name=$1
+    setup "$name"
+    cp "$work/$name.input" "$work/$name/data/restore/starkbot.db"
+    run "$name"
+    rejected=$(ls "$work/$name"/data/starkbot.db.rejected-* 2>/dev/null || true)
+    check "$name drop: the server starts" [ "$status" -eq 0 ]
+    check "$name drop: the server ran" grep -q '^web *$' "$work/$name/stub.log"
+    check "$name drop: existing database untouched" [ "$(cat "$work/$name/data/starkbot.db")" = old-db ]
+    check "$name drop: wal untouched" [ "$(cat "$work/$name/data/starkbot.db-wal")" = old-wal ]
+    check "$name drop: keys untouched" grep -q old-i "$work/$name/data/keys.json"
+    check "$name drop: no replaced-<time> directory" [ ! -e "$work/$name/data/backups" ]
+    check "$name drop: renamed to starkbot.db.rejected-<time>" cmp -s "${rejected:-/nonexistent}" "$work/$name.input"
+    check "$name drop: consumed" absent "$work/$name/data/restore/starkbot.db"
+    check "$name drop: logged" grep -q "rejected $work/$name/data/restore/starkbot.db: $2" "$work/$name/out"
+}
+mkdir "$work/tarsrc"
+fake_db "$work/tarsrc/starkbot.db" new-db
+tar -cf "$work/tar.input" -C "$work/tarsrc" starkbot.db
+reject_case tar "it does not start with the SQLite header"
+gzip -c "$work/tarsrc/starkbot.db" >"$work/gzip.input"
+reject_case gzip "it does not start with the SQLite header"
+echo '<!doctype html><title>502 Bad Gateway</title>' >"$work/html.input"
+reject_case html "it does not start with the SQLite header"
+fake_db "$work/corrupt.input" corrupt
+reject_case corrupt "PRAGMA integrity_check failed"
 
 if [ "$failures" -ne 0 ]; then
     echo "$failures check(s) failed" >&2

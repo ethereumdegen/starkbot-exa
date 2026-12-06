@@ -1,6 +1,6 @@
 # Agent abilities plan: todo v2, plan mode, skills, subagent UI
 
-**Status: implemented.** Deviations from the text below, decided during implementation: the UI todo list is backend process memory (`GET/PUT /sessions/{id}/todo` with a revision), not a `sessions.todo` column; `propose_plan` stays offered on a resumed run while its approved plan approval is unconsumed; migration 0005 also adds `invoke_skill` to `steering`/`pending_inputs` and the `starkbot_bot_skill_conflict` helper. Current behavior is documented in `PLAN.md` §6 and `README.md`.
+**Status: implemented.** Deviations from the text below, decided during implementation: the UI todo list is backend process memory (`GET/PUT /sessions/{id}/todo` with a revision), not a `sessions.todo` column; `propose_plan` stays offered on a resumed run while its approved plan approval is unconsumed; migration 0005 also adds `invoke_skill` to `steering`/`pending_inputs` and the `starkbot_bot_skill_conflict` helper. Current behavior is documented in `docs/agent.md` and `README.md` (`PLAN.md` describes the superseded Postgres design; the single-tenant SQLite port is in `SINGLE_TENANT_PLAN.md`).
 
 Goal: give starkbot-exa the omp-style abilities — a structured `todo` tool the UI shows live, a read-only **plan mode** with in-app plan review/approval, and **skills** (SKILL.md packs: listed in the prompt, loaded on demand, invokable via `/skill:<name>`) — and make all of it visible in the Agent Chat UI.
 
@@ -231,7 +231,7 @@ flowchart LR
 | Web | `npm run build` (typecheck); browser smoke on the dev server: todo HUD/panel updates live during a run, plan review approve and request-changes paths, account Skills CRUD + per-bot toggles, bot Skills page (member vs admin vs viewer), `/skill:` autocomplete, mobile viewport dialogs |
 | Desktop | Tauri bundle uses `web/dist` unchanged; smoke one plan approval through `invoke('starkbot_api')` |
 
-Commands: `cargo test --locked -p starkbot-agent`, `TEST_DATABASE_URL=… cargo test --locked -p starkbot-backend -- --ignored`, `npm --prefix web run build`.
+Commands (at the time, on Postgres): `cargo test --locked -p starkbot-agent`, the backend's ignored Postgres integration tests, `npm --prefix web run build`. Today all of it runs without external services: `cargo test --workspace`, `npm --prefix web run build`.
 
 Docs at completion: README (Agent Chat section: plan mode, todo panel (process memory, lost on restart), skills, `/skill:`), PLAN.md architecture (sessions.mode, in-memory todo, account_skills/bot_skills, approval kinds), CHANGELOG.
 

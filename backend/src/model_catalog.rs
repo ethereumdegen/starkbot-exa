@@ -31,13 +31,15 @@ pub struct ModelCatalog {
     pub providers: Vec<ModelProvider>,
 }
 
-/// The live ChatGPT plan connection's catalog entry.
+/// The ChatGPT plan's catalog entry (always listed; not configured without a usable
+/// connection offering models).
 pub struct PlanModels {
-    /// Connected and not waiting for re-connection.
+    /// Connected, not waiting for re-connection, and offering at least one model.
     pub configured: bool,
     /// From OpenAI's models endpoint for the connected account (`visibility: "list"`, in
     /// the server's order), or the last list seen when it cannot be fetched now.
     pub models: Vec<ModelChoice>,
+    /// Why it cannot be used (not connected, needs re-connection, no models) or listed now.
     pub notice: Option<String>,
 }
 
@@ -57,22 +59,21 @@ fn choices(models: &[(&str, &str)]) -> Vec<ModelChoice> {
 }
 
 /// The catalog. A usable ChatGPT plan connection with at least one model is the default
-/// (listed first); otherwise the default is OpenAI's curated default model.
-pub fn catalog(openai_configured: bool, anthropic_configured: bool, chatgpt: Option<PlanModels>) -> ModelCatalog {
+/// (listed first); otherwise the default is OpenAI's curated default model. The plan is
+/// always listed, so a session pinned to it shows why it cannot run.
+pub fn catalog(openai_configured: bool, anthropic_configured: bool, chatgpt: PlanModels) -> ModelCatalog {
     let mut providers = Vec::with_capacity(3);
     let mut default = (DEFAULT_PROVIDER.to_owned(), DEFAULT_MODEL.to_owned());
-    if let Some(plan) = chatgpt {
-        if let Some(first) = plan.models.first().filter(|_| plan.configured) {
-            default = (crate::chatgpt::KIND.into(), first.id.clone());
-        }
-        providers.push(ModelProvider {
-            id: crate::chatgpt::KIND,
-            name: "ChatGPT plan",
-            configured: plan.configured,
-            models: plan.models,
-            notice: plan.notice,
-        });
+    if let Some(first) = chatgpt.models.first().filter(|_| chatgpt.configured) {
+        default = (crate::chatgpt::KIND.into(), first.id.clone());
     }
+    providers.push(ModelProvider {
+        id: crate::chatgpt::KIND,
+        name: "ChatGPT plan",
+        configured: chatgpt.configured,
+        models: chatgpt.models,
+        notice: chatgpt.notice,
+    });
     providers.push(ModelProvider {
         id: DEFAULT_PROVIDER,
         name: "OpenAI",

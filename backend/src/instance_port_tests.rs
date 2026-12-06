@@ -180,6 +180,8 @@ async fn the_model_catalog_is_secret_free_follows_live_connections_and_funds_not
         "default_provider":"openai",
         "default_model":"gpt-6-luna",
         "providers":[
+            {"id":"chatgpt","name":"ChatGPT plan","configured":false,"models":[],
+                "notice":"Not connected: an admin can use Continue with ChatGPT in Admin → Connections."},
             {"id":"openai","name":"OpenAI","configured":true,"models":[
                 {"id":"gpt-6-luna","name":"GPT-6 Luna"},{"id":"gpt-6.2-sol","name":"GPT-6.2 Sol"},{"id":"gpt-6.2-astra","name":"GPT-6.2 Astra"}]},
             {"id":"anthropic","name":"Anthropic","configured":false,"models":[
@@ -197,7 +199,7 @@ async fn the_model_catalog_is_secret_free_follows_live_connections_and_funds_not
     sqlx::query("INSERT INTO integrations(id,kind,name,secret_ciphertext,metadata,created_by,created_at) VALUES($1,'anthropic','Private connection',$2,$3,$4,$5)")
         .bind(db::id(connection)).bind(&ciphertext).bind(json!({"private_marker":"not_catalog_metadata"})).bind(db::id(x.principal.user_id)).bind(db::ts(db::now()))
         .execute(&x.f.state.db.writer).await.unwrap();
-    expected["providers"][1]["configured"] = json!(true);
+    expected["providers"][2]["configured"] = json!(true);
     let catalog = x.ok("GET", "/api/v3/models", Auth::Browser(&viewer), None, StatusCode::OK).await;
     assert_eq!(catalog, expected);
     for private in [secret, ciphertext.as_str(), "Private connection", "not_catalog_metadata"] {
@@ -205,7 +207,7 @@ async fn the_model_catalog_is_secret_free_follows_live_connections_and_funds_not
     }
     // Revoking the OpenAI connection unconfigures it, and nothing else funds its runs.
     x.ok("DELETE", &format!("/api/v3/integrations/{}", x.provider), Auth::Browser(&x.admin), None, StatusCode::NO_CONTENT).await;
-    expected["providers"][0]["configured"] = json!(false);
+    expected["providers"][1]["configured"] = json!(false);
     assert_eq!(x.ok("GET", "/api/v3/models", Auth::Key(&read_key), None, StatusCode::OK).await, expected);
     let session = x.ok("POST", &format!("/api/v3/bots/{}/sessions", x.bot), Auth::Browser(&x.admin), Some(json!({})), StatusCode::CREATED).await;
     let (status, body) = x.api("POST", &format!("/api/v3/bots/{}/sessions/{}/messages", x.bot, id(&session, "id")), Auth::Browser(&x.admin), Some(json!({"message":"no connection funds this"}))).await;
@@ -281,12 +283,12 @@ async fn a_bots_active_skills_follow_their_owners_authority() {
 
     // Disabled, the owner's skill leaves the bot; re-enabled, it returns. Downgraded to
     // viewer it leaves again; promoted back to member it returns.
-    change_member(&x, alice.user_id, json!({"disabled":true})).await;
+    change_member(x, alice.user_id, json!({"disabled":true})).await;
     assert_eq!(active().await, ["admin-skill"]);
-    change_member(&x, alice.user_id, json!({"disabled":false})).await;
+    change_member(x, alice.user_id, json!({"disabled":false})).await;
     assert_eq!(active().await, ["review", "admin-skill"]);
-    change_member(&x, alice.user_id, json!({"role":"viewer"})).await;
+    change_member(x, alice.user_id, json!({"role":"viewer"})).await;
     assert_eq!(active().await, ["admin-skill"]);
-    change_member(&x, alice.user_id, json!({"role":"member"})).await;
+    change_member(x, alice.user_id, json!({"role":"member"})).await;
     assert_eq!(active().await, ["review", "admin-skill"]);
 }

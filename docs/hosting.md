@@ -47,13 +47,14 @@ docker buildx build --platform linux/amd64,linux/arm64 -t <registry>/starkbot-ex
 | --- | --- |
 | `PUBLIC_URL` | The exact external origin, e.g. `https://bot.example.com`. On Render it falls back to `RENDER_EXTERNAL_URL`. |
 | `FUTUREAUTH_SECRET_KEY` | The futureauth project secret (`vx_sec_…`) that delivers sign-in codes and magic links. |
-| `ADMIN_EMAILS` | Comma-separated emails that become admins on first sign-in. Everyone else needs an invitation or an `ALLOWED_EMAIL_DOMAINS` domain. |
+| `ADMIN_EMAILS` | Comma-separated emails that are made admins on every sign-in. Everyone else needs an invitation or an `ALLOWED_EMAIL_DOMAINS` domain. |
 
 `GET /health/ready` answers 200 once these are set and the database answers reads and a write (`BEGIN IMMEDIATE; ROLLBACK` on the single writer within 3 s, reported as `writer`), 503 naming what is missing otherwise; `GET /health/live` only reports that the process runs. It also reports `database_bytes`, `wal_bytes`, `disk_free_bytes`, `disk_total_bytes` and `disk_low` (under 10 % free; still 200), the same figures as the admin `GET /api/v3/admin/storage`. Every hour the server deletes expired sign-in sessions and codes, command receipts older than 30 days and finished runs' streamed text deltas older than 7 days (messages keep the text; audit logs are kept), then checkpoints and truncates the WAL while no run executes.
 
 | Optional | Purpose |
 | --- | --- |
-| `TRUST_PROXY_HEADERS` | The number of trusted proxies that append `X-Forwarded-For` in front of the app: Render `2` (Cloudflare, then Render's proxy), Fly.io `1`, Caddy `1`. Sign-in and device rate limits then take the client IP that many entries from the right instead of the proxy's address (`1`/`true` = the rightmost; unset or `0` = the TCP peer; at most 8). `render.yaml`, `fly.toml` and the Droplet script set it; with Compose set `1` in `.env` when Caddy (or your own appending proxy) fronts the app. Never set it when clients reach the app directly: they could choose their own IP. |
+| `CLIENT_IP_HEADER` | A header that a trusted edge sets to the client's IP; it takes precedence over `TRUST_PROXY_HEADERS` (a missing or unparsable value falls back to the peer address). **Render: `cf-connecting-ip`** (`render.yaml` sets it): Render's edge is Cloudflare, which sets `CF-Connecting-IP` itself and rejects requests that send their own (verified 2026-12-06), so it cannot be forged. Never name a header that clients can send through to the app. Details: [security.md](security.md#rate-limits). |
+| `TRUST_PROXY_HEADERS` | The number of trusted proxies that append `X-Forwarded-For` in front of the app: Fly.io `1`, Caddy `1`. Sign-in and device rate limits then take the client IP that many entries from the right instead of the proxy's address (`1`/`true` = the rightmost; unset or `0` = the TCP peer; at most 8). `fly.toml` and the Droplet script set it; with Compose set `1` in `.env` when Caddy (or your own appending proxy) fronts the app. Not used on Render (its `X-Forwarded-For` carries a variable number of internal hops; use `CLIENT_IP_HEADER`). Never set it when clients reach the app directly: they could choose their own IP. |
 
 ### futureauth
 
@@ -61,7 +62,7 @@ Create a project in the futureauth dashboard and copy its secret key into `FUTUR
 
 ### Encryption keys
 
-Connection secrets (Buildr, OpenAI, Anthropic) and Secrets Store values are encrypted with `INTEGRATION_ENCRYPTION_KEY` and `SECRET_STORE_ENCRYPTION_KEY` (base64 of 32 bytes). When they are not set in the environment, the server generates them once into `/data/keys.json`; environment values win. **Losing the keys makes those secrets unreadable** (everything else survives; connections and secrets would have to be entered again). Never change them once set. The database records a check value of each key on first boot (an HMAC, not the key); a later boot whose key differs (a new environment value, a regenerated or missing `keys.json`) refuses to start and names the key: restore its previous value.
+Connection secrets (Buildr, OpenAI, Anthropic) and Secrets Store values are encrypted with `INTEGRATION_ENCRYPTION_KEY` and `SECRET_STORE_ENCRYPTION_KEY` (base64 of 32 bytes). When they are not set in the environment, the server generates them once into `/data/keys.json`; environment values win. **Losing the keys makes those secrets unreadable** (everything else survives; connections and secrets would have to be entered again). Never change them once set. The database records a check value of each key on first boot (an HMAC, not the key); a later boot whose key differs (a new environment value, a regenerated or missing `keys.json`) refuses to start and names the key: restore its previous value. Before the check value is first stored, a database that already holds encrypted connections or Secrets Store entries (for example one restored without its keys) must be decryptable with the active key, otherwise the boot refuses with the same "does not match" message.
 
 - With a persistent disk only (Compose, Droplet, Fly volume, Render disk), `keys.json` on the disk is enough; include it in backups (`web backup --include-keys`).
 - **With Litestream, the keys must be set in the environment.** Litestream replicates only the database, so after a disk loss the restored database would come back without `keys.json`. The entrypoint refuses to start replication when either key is missing from the environment, or differs from an existing `/data/keys.json` (whose values encrypted the existing secrets). For an instance that already ran, copy both values out of `/data/keys.json`; for a new one, `openssl rand -base64 32` twice. Render's blueprint generates both keys in the environment for you.
@@ -78,6 +79,10 @@ Two service shapes are supported; both have one instance, a persistent disk moun
 
 For the Dockerfile shape set **Settings → Build & Deploy → Auto-Deploy: After CI Checks Pass** (`autoDeployTrigger: checksPass` in a Blueprint). The default deploys every push to the branch even when CI fails, and every deploy migrates the production database. Check also, in the dashboard, that the disk's mount path is `/data` (Render may suggest another path; the database is then on the container's throwaway filesystem and lost on each deploy: `df -h /data` in the Shell must show the disk), and that the health check path is `/health/ready` rather than the default TCP probe.
 
+The live `starkbot-exa` service is the Dockerfile shape, with Auto-Deploy set to **After CI Checks Pass**. Its upgrade path: push (or merge) to `main` → CI runs → once every check passes, Render builds the Dockerfile from that commit and deploys it (pre-migrate snapshot, migrations, then the server). A push whose CI fails is never deployed. Render builds its own image from source; the GHCR image CI smoke-tests is built from the same commit but is not the one that runs.
+
+**A dashboard Rollback turns auto-deploy off** (Render disables it so the next push does not undo the rollback). Later pushes then silently stop deploying until you re-enable it under **Settings → Build & Deploy → Auto-Deploy** (choose After CI Checks Pass again).
+
 Moving an existing service from one shape to the other keeps the disk, but **not generated keys**: the Blueprint's `generateValue` keys would differ from the `/data/keys.json` the service has been using, and stored connection secrets would become unreadable. Before applying the Blueprint to an existing service, set `INTEGRATION_ENCRYPTION_KEY` and `SECRET_STORE_ENCRYPTION_KEY` to the values in `/data/keys.json` (read them in the Shell).
 
 A deploy that brings new migrations first writes a [pre-migrate snapshot](#upgrades-and-rollback) to `/data/backups`; Render's **Rollback** cannot cross a migration. Restores go through the [restore drop](#restore-drop-render-flyio-any-host).
@@ -93,7 +98,7 @@ Cost: a disk needs a paid instance. The blueprint uses `0.5c-512mb` ($7/month) a
 
 Notes:
 
-- `numInstances: 1`. A service with a disk cannot scale out, and deploys stop the old instance before starting the new one (a short downtime on each deploy).
+- `numInstances: 1`. A service with a disk cannot scale out, and deploys stop the old instance before starting the new one: **expect 15–25 s of downtime per deploy** (measured on the live service, December 2026: 14–22 s across four deploys). Every deploy costs this, docs-only pushes included.
 - An image-backed service does not redeploy when a new tag is pushed. Deploy from the dashboard (**Manual Deploy**, which pulls the tag again), from a deploy hook, or pin `image.url` to `sha-<sha10>` and change it to upgrade.
 - If the GHCR package is private, add registry credentials in Render and reference them under `image.creds`.
 
@@ -152,6 +157,15 @@ docker compose up -d
 
 ## Backups and restore
 
+### Keep a copy off the disk
+
+Everything under `/data` (the database, `keys.json`, `web backup` files, pre-migrate snapshots, `replaced-*` directories) lives on **one disk**. Losing the disk, deleting the service (on Render that deletes its disk and its snapshots too) or corrupting the database loses all of it; platform disk snapshots are a [last resort](#platform-snapshots). A production instance needs at least one of:
+
+- **[Litestream](#litestream)** to S3-compatible storage (DigitalOcean Spaces, Cloudflare R2, AWS S3): continuous, restored automatically onto an empty disk. Recommended.
+- **Regular [admin downloads](#admin-download)** (or `web backup` files copied off the host), e.g. daily from a machine you control with an admin-scoped API key, kept somewhere else.
+
+**Keys set in the environment must be saved separately.** Backups never contain `INTEGRATION_ENCRYPTION_KEY` / `SECRET_STORE_ENCRYPTION_KEY` when they come from the environment (as on Render, where the Blueprint generates them): `?include_keys=true` and `--include-keys` only copy `keys.json`. If the platform's environment is the only copy, deleting the service or editing a variable by mistake makes every stored connection secret unreadable. Copy both values into your password manager (Render: **Environment**, reveal and copy) when the service is created.
+
 ### `web backup`
 
 `web backup` writes a consistent snapshot of the live database while the server keeps running: SQLite `VACUUM INTO` over a read-only connection, i.e. one read transaction in WAL mode. The copy is exactly the last committed state when it started, compacted into a single file (no `-wal` needed). It never creates, migrates or locks the database for writers.
@@ -160,7 +174,7 @@ docker compose up -d
 web backup [--output DIR] [--include-keys]
 ```
 
-It writes `starkbot-<UTC time>.db` (0600) into `DIR` (default `${DATA_DIR}/backups`, created 0700), with `--include-keys` also `keys-<UTC time>.json` (a copy of `keys.json`), and prints the written paths. It warns on stderr when the files do not carry both encryption keys (`--include-keys` not given, or keys set in the environment, which it never writes out).
+It writes `starkbot-<UTC time>.db` (0600) into `DIR` (default `${DATA_DIR}/backups`, created 0700), with `--include-keys` also `keys-<UTC time>.json` (a copy of `keys.json`), and prints the written paths. It warns on stderr when the files do not carry both encryption keys (`--include-keys` not given, or keys set in the environment, which it never writes out); it writes no notice file.
 
 It is a subcommand of the server binary rather than a separate binary: the image ships one executable instead of two that would each statically link SQLite, sqlx and tokio, every install of the server has the backup command, and it reuses the server's `DATA_DIR` default and key handling. `web` with no subcommand (or `web serve`) runs the server.
 
@@ -234,11 +248,15 @@ With Litestream enabled, also point `LITESTREAM_REPLICA_URL` at a new path (e.g.
 
 Render and Fly.io give no file access to a stopped service's disk. Instead, place the backup at `/data/restore/starkbot.db` while the server runs; the image's entrypoint installs it at the **next start**, before the server opens the database:
 
-- the current `starkbot.db`, its `-wal`/`-shm` and Litestream's local state (`.starkbot.db-litestream`) move to `/data/backups/replaced-<UTC time>/` (kept, never deleted);
+- the current `starkbot.db`, its `-wal`/`-shm` and Litestream's local state (`.starkbot.db-litestream`) move to `/data/backups/replaced-<UTC time>/` (the server keeps the newest 2 such directories, deleting older ones at its next start);
 - `/data/restore/starkbot.db` becomes `/data/starkbot.db` (mode 0600); `/data/restore/keys.json`, when present, replaces `keys.json` the same way (the old one goes to the same `replaced-*` directory);
 - the log says `starkbot-entrypoint: installed /data/restore/starkbot.db as /data/starkbot.db; the replaced database is in …`.
 
-Only the server start consumes a drop (`web backup` and other commands ignore it). The files must be owned by uid 10001 (the server's user); the entrypoint refuses to start otherwise and moves nothing. Upload to a temporary name and rename it, keys before the database, so a broken or half-finished upload is never installed. On Render, over [SSH](https://render.com/docs/ssh) (`render ssh srv-…`, or the dashboard's **Connect → SSH** command):
+Only the server start consumes a drop (`web backup` and other commands ignore it). The files must be owned by uid 10001 (the server's user); the entrypoint refuses to start otherwise and moves nothing. Upload to a temporary name and rename it, keys before the database, so a broken or half-finished upload is never installed.
+
+The drop must be a SQLite database: the entrypoint checks its 16-byte header (`SQLite format 3\0`, plus `PRAGMA integrity_check` when `sqlite3` is installed; the image has none) **before anything moves**. Anything else (an admin download's tar that was not unpacked, a `.gz`, an HTML error page saved by `curl -o`) is renamed `/data/starkbot.db.rejected-<UTC time>`, the log says `starkbot-entrypoint: rejected /data/restore/starkbot.db: <why>; …`, and the existing database boots unchanged (a `restore/keys.json` stays where it is; remove it or retry with a correct database). Delete the rejected file once you have looked at it.
+
+On Render, over [SSH](https://render.com/docs/ssh) (`render ssh srv-…`, or the dashboard's **Connect → SSH** command):
 
 ```sh
 # keys first, only if the backup has them:
@@ -300,12 +318,12 @@ Then restore `restored.db` as a [snapshot](#restoring-a-snapshot).
 
 ## Upgrades and rollback
 
-Migrations run at boot and only move forward. Before applying new migrations to a database that already has some, the server writes a pre-migrate snapshot, `/data/backups/pre-migrate-<from>-to-<to>-<UTC time>.db` (0600, the database only, no keys; the newest 3 are kept; skipped with a warning when the disk lacks room for it). Still take your own backup (`web backup --include-keys`) and copy it off the disk before upgrading.
+Migrations run at boot and only move forward. Before applying new migrations to a database that already has some, the server writes a pre-migrate snapshot, `/data/backups/pre-migrate-<from>-to-<to>-<UTC time>.db` (0600, the database only, no keys). It first prunes older pre-migrate snapshots to the newest 1, so at most 2 remain with the new one, then requires free space of at least 1.2× the database plus its WAL; otherwise the snapshot is skipped with a warning. Still take your own backup (`web backup --include-keys`) and copy it off the disk before upgrading.
 
 **A rollback cannot cross a migration.** An older image fails at boot on a database migrated by a newer one (images from December 2026 on say "this database was upgraded by a newer starkbot-exa (migration N); restore the pre-migrate snapshot or run a newer image"; older ones fail with "migration N was previously applied but is missing"). So Render's **Rollback** button (or redeploying an older tag anywhere) works only when the deploy being undone added no migration; on a service with a disk the old instance has already stopped, so a failed rollback is downtime. To go back across one:
 
 1. While the newer version still runs, stage the pre-migrate snapshot as a [restore drop](#restore-drop-render-flyio-any-host): `cp /data/backups/pre-migrate-<…>.db /data/restore/.upload && mv /data/restore/.upload /data/restore/starkbot.db` (Render Shell or SSH; Fly `fly ssh console -u starkbot`; Compose `docker compose exec starkbot sh -c '…'`).
-2. Roll back (Render **Rollback**, or deploy the older tag). The older image's entrypoint installs the snapshot before its server starts. Everything written after the upgrade is lost; the newer database is kept under `/data/backups/replaced-<time>/`.
+2. Roll back (Render **Rollback**, or deploy the older tag). The older image's entrypoint installs the snapshot before its server starts. Everything written after the upgrade is lost; the newer database is kept under `/data/backups/replaced-<time>/`. A Render Rollback turns auto-deploy off: re-enable it once `main` is fixed ([Render](#render)).
 
 The older image must have the restore drop itself (images built from this repository since December 2026). For anything older, stop the service and restore by hand where the host allows it ([Restoring a snapshot](#restoring-a-snapshot)).
 
@@ -314,9 +332,10 @@ The older image must have the restore drop itself (images built from this reposi
 | Compose | `docker compose pull && docker compose up -d` (or change `STARKBOT_IMAGE` first) |
 | Droplet | re-run `deploy/digitalocean/deploy.sh` with the same arguments (optionally `--image`) |
 | Fly.io | `fly deploy --ha=false` (or `fly deploy --ha=false --image ghcr.io/ethereumdegen/starkbot-exa:sha-<sha10>`) |
-| Render | **Manual Deploy** (pulls the tag again), or change `image.url` |
+| Render (live service, Dockerfile shape) | push to `main`; Render deploys it once CI passes (Auto-Deploy: After CI Checks Pass) |
+| Render (image shape) | **Manual Deploy** (pulls the tag again), or change `image.url` |
 
-Each upgrade restarts the single instance: expect a few seconds of downtime. The server stops gracefully on SIGTERM (the run worker releases its lease and running work stays recoverable); the Compose file and `fly.toml` allow 60 seconds for it.
+Each upgrade restarts the single instance: expect 15–25 s of downtime on Render (measured), a few seconds on Compose, the Droplet and Fly.io. The server stops gracefully on SIGTERM (the run worker releases its lease and running work stays recoverable); the Compose file and `fly.toml` allow 60 seconds for it, Render a fixed 30 seconds.
 
 ## Why not DigitalOcean App Platform
 

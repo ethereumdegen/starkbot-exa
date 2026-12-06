@@ -26,6 +26,9 @@ pub fn check_value(key: &str) -> anyhow::Result<String> {
 
 /// Compares the active keys with the checks stored in the database; stores any missing
 /// check (fresh or older databases). A mismatch is an error naming the key and the fix.
+/// Before a missing check is stored, a database that already holds ciphertext under that
+/// key (integrations, or Secrets Store entries) must have one of them decrypt with the
+/// active key: otherwise a wrong key would be recorded as the right one.
 pub async fn verify_checks(db: &crate::db::Db, integration: &str, secret_store: &str) -> anyhow::Result<()> {
     let mut tx = db.write().await?;
     let mut mismatched = Vec::new();
@@ -39,6 +42,7 @@ pub async fn verify_checks(db: &crate::db::Db, integration: &str, secret_store: 
         match stored {
             Some(stored) if stored == expected => {}
             Some(_) => mismatched.push(name),
+            None if !opens_existing(&mut tx, name, key).await? => mismatched.push(name),
             None => {
                 sqlx::query("INSERT INTO instance_meta(name,value,updated_at) VALUES($1,$2,$3)")
                     .bind(&row)
@@ -62,6 +66,45 @@ pub async fn verify_checks(db: &crate::db::Db, integration: &str, secret_store: 
     }
     tx.commit().await?;
     Ok(())
+}
+
+/// Whether `key` (the key named `name`) decrypts at least one ciphertext stored under it,
+/// or none is stored yet.
+async fn opens_existing(tx: &mut sqlx::SqliteConnection, name: &str, key: &str) -> anyhow::Result<bool> {
+    use sqlx::Row;
+    let sample: Vec<(String, String)> = if name == "INTEGRATION_ENCRYPTION_KEY" {
+        sqlx::query("SELECT id,kind,version,secret_ciphertext FROM integrations WHERE secret_ciphertext LIKE 'v1:%' ORDER BY created_at DESC LIMIT 16")
+            .fetch_all(&mut *tx)
+            .await?
+            .iter()
+            .map(|row| -> anyhow::Result<_> {
+                let id = uuid::Uuid::parse_str(&row.try_get::<String, _>("id")?)?;
+                Ok((crate::integrations::associated_data(id, &row.try_get::<String, _>("kind")?, row.try_get("version")?), row.try_get("secret_ciphertext")?))
+            })
+            .collect::<anyhow::Result<_>>()?
+    } else {
+        sqlx::query("SELECT id,vault_id,name,ciphertext FROM secret_entries WHERE ciphertext LIKE 'v1:%' ORDER BY created_at DESC LIMIT 16")
+            .fetch_all(&mut *tx)
+            .await?
+            .iter()
+            .map(|row| -> anyhow::Result<_> {
+                let id = uuid::Uuid::parse_str(&row.try_get::<String, _>("id")?)?;
+                let vault = uuid::Uuid::parse_str(&row.try_get::<String, _>("vault_id")?)?;
+                Ok((crate::bots::secret_aad(vault, id, &row.try_get::<String, _>("name")?), row.try_get("ciphertext")?))
+            })
+            .collect::<anyhow::Result<_>>()?
+    };
+    if sample.is_empty() {
+        return Ok(true);
+    }
+    use aes_gcm::{Aes256Gcm, KeyInit, Nonce, aead::{Aead, Payload}};
+    let cipher = Aes256Gcm::new_from_slice(&STANDARD.decode(key.trim())?).context("key length")?;
+    Ok(sample.iter().any(|(aad, ciphertext)| {
+        let Some(bytes) = ciphertext.strip_prefix("v1:").and_then(|encoded| STANDARD.decode(encoded).ok()) else {
+            return false;
+        };
+        bytes.len() >= 28 && cipher.decrypt(Nonce::from_slice(&bytes[..12]), Payload { msg: &bytes[12..], aad: aad.as_bytes() }).is_ok()
+    }))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -260,5 +303,53 @@ mod tests {
         let f = crate::auth_tests::Fixture::new(&[]).await;
         let checks: i64 = sqlx::query_scalar("SELECT count(*) FROM instance_meta WHERE name LIKE 'key_check.%'").fetch_one(&f.state.db.reader).await.unwrap();
         assert_eq!(checks, 2);
+    }
+
+    fn seal(key: &str, aad: &str, plaintext: &str) -> String {
+        use aes_gcm::{Aes256Gcm, KeyInit, Nonce, aead::{Aead, Payload}};
+        let cipher = Aes256Gcm::new_from_slice(&STANDARD.decode(key).unwrap()).unwrap();
+        let nonce = [5u8; 12];
+        let mut bytes = nonce.to_vec();
+        bytes.extend(cipher.encrypt(Nonce::from_slice(&nonce), Payload { msg: plaintext.as_bytes(), aad: aad.as_bytes() }).unwrap());
+        format!("v1:{}", STANDARD.encode(bytes))
+    }
+
+    #[tokio::test]
+    async fn the_first_key_check_is_stored_only_for_a_key_that_opens_existing_ciphertext() {
+        let dir = TempDir::new();
+        let db = crate::db::Db::open(&dir.0).await.unwrap();
+        let (integration, secret_store) = (STANDARD.encode([1u8; 32]), STANDARD.encode([2u8; 32]));
+        let wrong = STANDARD.encode([8u8; 32]);
+        // A database from before key checks that already holds ciphertext under both keys.
+        sqlx::query("PRAGMA foreign_keys=OFF").execute(&db.writer).await.unwrap();
+        let (connection, vault, secret) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        let now = crate::db::ts(crate::db::now());
+        sqlx::query("INSERT INTO integrations(id,kind,name,secret_ciphertext,created_at) VALUES($1,'buildr','Buildr',$2,$3)")
+            .bind(crate::db::id(connection))
+            .bind(seal(&integration, &crate::integrations::associated_data(connection, "buildr", 1), "bsk_live"))
+            .bind(&now)
+            .execute(&db.writer)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO secret_entries(id,vault_id,name,ciphertext,created_by,created_at,updated_at) VALUES($1,$2,'TOKEN',$3,$4,$5,$5)")
+            .bind(crate::db::id(secret))
+            .bind(crate::db::id(vault))
+            .bind(seal(&secret_store, &crate::bots::secret_aad(vault, secret, "TOKEN"), "value-123456"))
+            .bind(crate::db::id(uuid::Uuid::new_v4()))
+            .bind(&now)
+            .execute(&db.writer)
+            .await
+            .unwrap();
+        let checks = || async { sqlx::query_scalar::<_, i64>("SELECT count(*) FROM instance_meta WHERE name LIKE 'key_check.%'").fetch_one(&db.reader).await.unwrap() };
+        // A wrong key is refused with the usual message, and no check is recorded for it.
+        let error = verify_checks(&db, &wrong, &secret_store).await.unwrap_err().to_string();
+        assert!(error.starts_with("INTEGRATION_ENCRYPTION_KEY does not match"), "{error}");
+        let error = verify_checks(&db, &integration, &wrong).await.unwrap_err().to_string();
+        assert!(error.starts_with("SECRET_STORE_ENCRYPTION_KEY does not match"), "{error}");
+        assert_eq!(checks().await, 0);
+        // The operator restores the right keys: they are accepted and recorded.
+        verify_checks(&db, &integration, &secret_store).await.unwrap();
+        assert_eq!(checks().await, 2);
+        verify_checks(&db, &integration, &secret_store).await.unwrap();
     }
 }

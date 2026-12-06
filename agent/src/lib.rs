@@ -38,6 +38,11 @@ use tokio_util::sync::CancellationToken;
 #[async_trait]
 pub trait BearerSource: Send + Sync {
     async fn bearer(&self) -> Result<String>;
+    /// The account (connection) the credential belongs to. Reasoning items it produced
+    /// are tagged with it, and encrypted reasoning from another account is not replayed.
+    fn account(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Where ChatGPT plan usage limits are reviewed and changed.

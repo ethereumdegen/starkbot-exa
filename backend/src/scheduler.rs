@@ -374,6 +374,7 @@ pub async fn finish(
             status = RunStatus::Failed;
             error = Some(format!("{BUDGET_EXHAUSTED}: the instance monthly token budget is exhausted and the run was stopped. An admin can raise the budget; then send a new message to continue."));
             reason = Some(BUDGET_EXHAUSTED);
+            reject_steering_over_budget(&mut tx, session_id, fence.run_id).await?;
         }
     }
     let text = store::truncate(&store::redact_text(&text, &state.config), 196_608);
@@ -513,6 +514,27 @@ async fn reject_pending_over_budget(tx: &mut SqliteConnection) -> Result<()> {
         crate::outbox::emit(tx, "session", session_id, "session.input_rejected",
             json!({"input_id":input_id,"reason":BUDGET_EXHAUSTED})).await?;
     }
+    Ok(())
+}
+
+/// Marks the run's unconsumed steering consumed when the exhausted budget ends the run
+/// that would have continued with it, and reports each message as rejected (the run's
+/// `steering_rejected` event and `session.input_rejected` on the bot and session streams).
+async fn reject_steering_over_budget(tx: &mut SqliteConnection, session_id: Uuid, run_id: Uuid) -> Result<()> {
+    let rejected: Vec<i64> = sqlx::query_scalar("UPDATE steering SET consumed=1 WHERE run_id=$1 AND NOT consumed RETURNING id")
+        .bind(db::id(run_id))
+        .fetch_all(&mut *tx)
+        .await?;
+    if rejected.is_empty() {
+        return Ok(());
+    }
+    let bot_id: String = sqlx::query_scalar("SELECT bot_id FROM sessions WHERE id=$1").bind(db::id(session_id)).fetch_one(&mut *tx).await?;
+    let bot_id = Uuid::parse_str(&bot_id)?;
+    store::append_event(tx, run_id, "steering_rejected", json!({"steering_ids":rejected,"reason":BUDGET_EXHAUSTED})).await?;
+    crate::outbox::emit(tx, "bot", bot_id, "session.input_rejected",
+        json!({"session_id":session_id,"run_id":run_id,"steering_ids":rejected,"reason":BUDGET_EXHAUSTED})).await?;
+    crate::outbox::emit(tx, "session", session_id, "session.input_rejected",
+        json!({"run_id":run_id,"steering_ids":rejected,"reason":BUDGET_EXHAUSTED})).await?;
     Ok(())
 }
 

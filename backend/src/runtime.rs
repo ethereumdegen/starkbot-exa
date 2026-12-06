@@ -200,10 +200,11 @@ impl RunRuntime {
     pub fn config(&self) -> Arc<crate::config::Config> {
         self.config.read().expect("redaction config lock").clone()
     }
-    /// Adds injected secret `(name, value)` pairs to the run's redaction set.
+    /// Adds `(name, value)` pairs this run injected to its redaction set; a later tool
+    /// call naming one of them is refused.
     fn redact_also(&self, values: &BTreeMap<String, String>) {
         let mut current = self.config.write().expect("redaction config lock");
-        *current = crate::secret_use::with_values(&current, values.iter().map(|(name, value)| (name.clone(), value.clone())).collect());
+        *current = crate::secret_use::with_values(&current, values.iter().map(|(name, value)| (name.clone(), value.clone(), true)).collect());
     }
     pub async fn flush_text(&self) -> Result<()> {
         let text = {
@@ -828,7 +829,7 @@ impl Runtime for RunRuntime {
             return Ok(ToolAction::Completed(ToolResult::error("tool call exceeds input bound")));
         }
         let arguments = serde_json::to_string(&call.arguments)?;
-        if store::redact_text(&arguments, &self.config()) != arguments {
+        if store::holds_credential(&arguments, &self.config()) {
             return Ok(ToolAction::Completed(ToolResult::error(
                 "Protected credential data in tool arguments was refused before approval or dispatch",
             )));
@@ -1095,14 +1096,16 @@ impl Runtime for RunRuntime {
                     }
                 };
             }
-            self.redact_also(&values);
-            let env = match SecretEnv::new(values) {
+            // Validated first (8..=16 KiB, no NUL): a value too short to redact safely is
+            // never injected, so it never joins the run's refusal set.
+            let env = match SecretEnv::new(values.clone()) {
                 Ok(env) => env,
                 Err(error) => {
                     tx.commit().await?;
                     return self.complete(call, refused(format!("{error}."))).await;
                 }
             };
+            self.redact_also(&values);
             crate::secret_use::audit(&mut tx, &entries, self.session.bot_id, self.fence.run_id, &call.id, approval).await?;
             env
         };

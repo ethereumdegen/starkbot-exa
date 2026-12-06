@@ -6,9 +6,21 @@
 
 - **Continue with ChatGPT** in **Admin → Connections** connects the instance to an admin's ChatGPT plan through OpenAI's Sign in with ChatGPT plan usage for open-source, self-hosted apps (`POST /api/v3/integrations/chatgpt/start`, then paste the `http://127.0.0.1:1455/auth/callback?…` address the browser can't open into `…/chatgpt/complete`). Admin browser sessions only; the sign-in is single use, expires after 10 minutes and belongs to the session that started it.
 - Follows OpenAI's parameters: `client_id=dynamic_agent_client` for the first registration (the issued client id is saved before the code exchange and reused), `agent_name_hint=starkbot`, the instance's own `ext_agent_host_id` (`urn:uuid:`, generated once), scopes `openid profile email offline_access resource.invoke chatgpt.tokens.use.direct`, `resource=https://api.openai.com/v1`, PKCE S256, state and nonce. The ID token is verified against OpenAI's JWKS (issuer, audience, expiry, nonce) and the granted `chatgpt.tokens.use.direct` scope is required; declined consent or a missing plan permission connects nothing and says so.
-- New connection kind `chatgpt` and session provider `chatgpt` (**ChatGPT plan**). Its access and refresh tokens are encrypted like other connection secrets, renewed before expiry one renewal at a time, and never returned, logged or shown to the model (JWT-shaped strings are also redacted). A refused renewal marks the connection **Needs re-connection** without deleting it. Disconnect revokes the session at OpenAI. Migration `0005_chatgpt_plan.sql`.
+- New connection kind `chatgpt` and session provider `chatgpt` (**ChatGPT plan**). Its access and refresh tokens are encrypted like other connection secrets, renewed before expiry one renewal at a time, and never returned, logged or shown to the model (the run's tokens are redacted by exact value; renewed tokens never leave the `Authorization` header). A refused renewal marks the connection **Needs re-connection** without deleting it. Disconnect revokes the session at OpenAI. Migration `0005_chatgpt_plan.sql`.
 - Runs on the plan stream the Responses API with the bearer access token, `store:false`, `stream:true`, tools grouped in one namespace and no unsupported fields; they pin the connection like an API key. Usage-limit errors fail the run with "ChatGPT plan usage limit reached … Manage usage: https://chatgpt.com/settings/usage" and a **Manage usage** button. The model picker lists the connected account's own models; new sessions default to the plan while it is connected. Sessions on `openai` keep using the API key.
 - `OPENAI_AUTH_BASE_URL` (and a loopback `OPENAI_BASE_URL` for plan calls) can point at local stubs for tests; only http loopback origins are accepted.
+- Fixes from the second review: a token renewal now finishes and stores the rotated tokens even when the run or request that started it is stopped (it runs detached, and retries a busy database), so stopping a run can no longer lose the only valid refresh token. Replacing the connection, marking it for re-connection while its session still works, and a sign-in with incomplete credentials now revoke the discarded session at OpenAI; tokens renewed for a connection replaced meanwhile are revoked instead of used. Signing in again uses the live connection's app registration and account, even after a declined "Use a different ChatGPT account" attempt. Encrypted reasoning is replayed only to the connection that produced it. `GET /api/v3/models` always lists the ChatGPT plan, with `configured:false` and a `notice` when it is not connected, needs re-connection or offers no models; sending on a plan session without a connection says "The ChatGPT plan isn't connected; an admin can connect it in Admin → Connections".
+
+### Server: second-review fixes
+
+- Secret redaction: a Secrets Store value granted to a bot is redacted only when it is at least 8 bytes, so a short value such as `DEFAULT_BRANCH=main` no longer rewrites `function main()` in what the bot reads. A tool call naming a secret value is refused only when that run injected the value (or it is a server-held key or `sbe_`/`bsk_`/`sk-` token); merely granted values are redaction-only. The JWT-shaped (`eyJ…`) redaction rule is gone: it refused JWT fixtures, rewrote files holding them and scanned quadratically. ChatGPT plan tokens stay covered by exact-value redaction.
+- Run event streams recompute the bot's redaction set for each batch, so a secret granted after a viewer connected is masked.
+- Rate limits: `CLIENT_IP_HEADER` (Render: `cf-connecting-ip`) names a header holding the client IP and takes precedence over `TRUST_PROXY_HEADERS`; IPv6 clients are keyed by their /64. Sign-in sends are limited per canonical email (lowercased, `+tag` removed) to 10 per hour plus 5 per hour from one client IP, so one sender cannot use up an address alone. A refused request creates no bucket, the bucket map holds at most 20,000 entries and idle buckets are pruned once a minute instead of on every call.
+- Creating, replacing and deleting connections, including disconnecting the ChatGPT plan, needs an admin browser session; API keys get 403.
+- The first key check of a database that already holds encrypted connections or secrets is stored only when the active key decrypts one of them; a wrong key is refused at boot instead of being recorded.
+- When an exhausted token budget ends a run that had pending steering, the steering is marked consumed and reported (`steering_rejected` run event, `session.input_rejected` with `steering_ids`).
+- Pre-migrate snapshots: older ones are pruned first (2 kept, counting the new one) and a snapshot needs free space of 1.2× the database, else it is skipped with a warning. The server keeps the newest 2 `backups/replaced-*` restore directories.
+- The approvals list names the owner (`binding.secrets[].owner`: id, name, email) who must approve each secret's use.
 
 ### Web: realtime replay, ended sessions, CSRF and sign-in fixes
 
@@ -21,6 +33,12 @@
 - Desktop: the connect screen no longer claims the OS keychain (the key stays in memory for the app session); Bot Settings is read-only there.
 - `/bots` tells an admin with no model connection to connect a provider and Buildr in Admin → Connections.
 - `npm --prefix web test` runs the web transport tests (Node test runner, esbuild bundle; no new dependencies).
+- Second-review web fixes:
+  - A session whose provider is disconnected, missing from the catalog or offers no models shows the reason in the composer and Settings and disables Send (no more "Loading models…" forever). Before the first run the composer offers **Switch to <provider>** for a usable provider, and the `/bots` setup notice stays until a provider can start turns.
+  - A stream whose first snapshot failed shows Sync failed, retries it, and subscribes from the retried snapshot's cursor (or from 0 if the retry fails too) instead of never receiving live updates.
+  - A secret approval names each secret's owner; a member who doesn't own every secret sees "Waiting for <owner> to approve use of <secret>" instead of Approve/Deny.
+  - A failed **Finish connecting** closes the used paste form and offers a fresh start, with the error scrolled into view on mobile. The ChatGPT welcome dialog traps focus, closes on Escape and makes the page behind it inert.
+  - `/sign-in?next=` accepts only same-origin paths (also after decoding), so `/%5Cevil.com` no longer crashes the app.
 
 ### Clients: CLI, evals harness and desktop fixes
 
@@ -45,7 +63,14 @@
 - Migration `0004`: a revoked Secrets Store name can be created again (unique among live entries only).
 - 400/422 request errors keep the parser's detail (field and expected type), e.g. "Unprocessable Entity: Failed to deserialize the JSON body into the target type: missing field `color`…".
 
-### Single-tenant on SQLite, phase A: database, configuration, sign-in (in progress on `single-tenant-sqlite`)
+### Operations: restore drop validation, Render client IP, live evals
+
+- The entrypoint installs a restore drop only when it starts with the SQLite header (`SQLite format 3\0`; also `PRAGMA integrity_check` when `sqlite3` is installed). Anything else (an admin tar that was not unpacked, a `.gz`, an HTML error page) is renamed `${DATA_DIR}/starkbot.db.rejected-<time>` before anything moves, the reason is logged, and the existing database boots. Previously such a drop replaced the database and the server failed on every start.
+- `render.yaml` sets `CLIENT_IP_HEADER=cf-connecting-ip` instead of `TRUST_PROXY_HEADERS=2`.
+- The `live` evals job fails first, naming whichever of `STARKBOT_URL`, `STARKBOT_BOT_ID`, `STARKBOT_API_KEY` is empty; `docs/evals.md` describes creating the `live-evals` environment with required reviewers.
+- Docs: off-disk backups (Litestream or regular admin downloads; save environment keys separately), 15–25 s downtime per Render deploy, the live service's upgrade path (push to `main`, deployed after CI passes), and that a Render Rollback turns auto-deploy off.
+
+### Single-tenant on SQLite, phase A: database, configuration, sign-in (merged into `main`)
 
 - One SQLite database (`${DATA_DIR}/starkbot.db`, WAL, one `BEGIN IMMEDIATE` writer plus a read-only pool) with a fresh schema (`0001_single_tenant.sql`); the Postgres migrations, row-level security, SQL functions and roles are gone. Conventions (TEXT RFC 3339 microsecond `Z` timestamps, TEXT UUIDs, STRICT tables, FTS5 chat search) are in `SINGLE_TENANT_PLAN.md`.
 - `INTEGRATION_ENCRYPTION_KEY` and `SECRET_STORE_ENCRYPTION_KEY` are generated once into `${DATA_DIR}/keys.json` (0600) unless set in the environment. Required settings are now `PUBLIC_URL`, `FUTUREAUTH_SECRET_KEY` and `ADMIN_EMAILS`; `DATABASE_URL`, `MIGRATION_DATABASE_URL`, `GOOGLE_CLIENT_ID`/`SECRET` and `REDIS_URL` are removed.
@@ -57,7 +82,7 @@
 - Security: verifying a code or link while signed in as a different user returns 409 `session_exists` unless the request sets `replace_session: true`; the link stays usable. New `POST /api/v3/auth/magic-link/preview {token}` returns the link's email and the current session's without using it.
 - Security: `ALLOWED_EMAIL_DOMAINS` admission refuses an address whose canonical form (lowercase, `+tag` removed) matches a disabled user.
 - A missing or revoked provider or Buildr connection on send or queue is 409 `precondition_failed` (was 503). `GET /api/v3/bots/{unknown}/secrets/grant` is 404.
-- The store core and the scheduler lease (claim, fence, heartbeat, expiry, fair queue per bot) run on SQLite. The remaining modules are temporarily out of the build (see "Port status" in `SINGLE_TENANT_PLAN.md`).
+- The store core and the scheduler lease (claim, fence, heartbeat, expiry, fair queue per bot) run on SQLite; the remaining modules were ported in phase B (see "Port status" in `SINGLE_TENANT_PLAN.md`).
 
 ### Single-tenant on SQLite, phase B: Agent Chat, evals, team chat, task boards and realtime
 
@@ -78,7 +103,7 @@
 
 ### Single-tenant on SQLite, phase E: hosting, backups and CI
 
-- One stateless image for `linux/amd64` and `linux/arm64`, published to `ghcr.io/ethereumdegen/starkbot-exa` (`single-tenant-<sha10>` and `single-tenant` from `single-tenant-sqlite`; `latest`, `sha-<sha10>` and semver tags from `main` and `v*` tags). The Rust build cross-compiles on the build machine instead of the former amd64-only cross-compile setup. Everything durable is in the `/data` volume (uid 10001, `DATA_DIR=/data`); migrations run at boot and the `migrate` binary is gone. Server logs go to stderr.
+- One stateless image for `linux/amd64` and `linux/arm64`, published to `ghcr.io/ethereumdegen/starkbot-exa` (`latest`, `sha-<sha10>` and semver tags from `main` and `v*` tags; the `single-tenant[-<sha10>]` tags built from the branch before the merge are no longer updated). The Rust build cross-compiles on the build machine instead of the former amd64-only cross-compile setup. Everything durable is in the `/data` volume (uid 10001, `DATA_DIR=/data`); migrations run at boot and the `migrate` binary is gone. Server logs go to stderr.
 - `web backup [--output DIR] [--include-keys]` writes a consistent snapshot of the live database (`VACUUM INTO` over a read-only connection, the server keeps writing) to `${DATA_DIR}/backups`, optionally with a copy of `keys.json`, and prints the paths; `web` alone (or `web serve`) still runs the server. Admins download the same snapshot as a tar from `GET /api/v3/admin/backup` (`?include_keys=true` adds `keys.json`; a `BACKUP_NOTICE.txt` names any encryption key the archive lacks).
 - Optional Litestream (0.5.19, checksum-verified) replication to S3-compatible storage (`LITESTREAM_REPLICA_URL`, `LITESTREAM_ACCESS_KEY_ID`/`SECRET_ACCESS_KEY`, `LITESTREAM_ENDPOINT`, `LITESTREAM_REGION`): the entrypoint restores a missing database from the replica at boot, then runs the server under `litestream replicate`. It requires both encryption keys in the environment and refuses to start when they are missing or differ from `keys.json`.
 - Deploy targets: `render.yaml` (image + persistent disk, one instance, `/health/ready`), `deploy/digitalocean/deploy.sh` (Droplet + block storage volume + Docker + Caddy via `doctl` and cloud-init, re-run to upgrade), `fly.toml` (one Machine with a volume), `docker-compose.yml` (named volume, optional Caddy for HTTPS) and a rewritten `.env.example`. Operator guide, backups, restore and upgrades: `docs/hosting.md`. DigitalOcean App Platform is not supported (no volumes).

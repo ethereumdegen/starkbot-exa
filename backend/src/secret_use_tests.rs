@@ -140,6 +140,10 @@ async fn shell_with_secrets_needs_an_exact_approval_even_under_auto_mode_and_inj
     // The approvals API shows the names to the reviewer, never the value.
     let listed = x.ok("GET", &format!("/api/v3/bots/{}/runs/{run}/approvals", x.bot), Auth::Browser(&x.admin), None, StatusCode::OK).await;
     assert_eq!(listed[0]["binding"]["secrets"][0]["name"], "DEPLOY_TOKEN");
+    // …and who must approve: the vault owner's id, name and email (not in the digest).
+    let owner = &listed[0]["binding"]["secrets"][0]["owner"];
+    assert_eq!(owner["user_id"], json!(x.principal.user_id), "{owner}");
+    assert!(owner["email"].as_str().unwrap().contains('@') && owner.get("name").is_some(), "{owner}");
     assert!(!x.fake.dir("app").join("seen.txt").exists(), "nothing runs before approval");
 
     x.resolve(run, "with-secret", true, None, &x.principal).await;
@@ -324,4 +328,124 @@ async fn a_value_an_earlier_run_left_in_the_workspace_is_redacted_from_later_run
     assert!(!messages.to_string().contains(DEPLOY) && messages.to_string().contains("pasted [redacted:DEPLOY_TOKEN]"), "{messages}");
     x.exec("DELETE FROM messages WHERE json_extract(message,'$.text') LIKE 'pasted %'", &[]).await;
     assert_eq!(x.stored_anywhere(DEPLOY).await, Vec::<String>::new());
+}
+
+/// The public jwt.io sample token, assembled at runtime so the source holds no
+/// JWT-shaped literal for secret scanners.
+fn jwt() -> String {
+    ["eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9", "eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4ifQ", "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"].join(".")
+}
+
+/// Panics when `action` is the credential refusal (the call ran or awaits approval otherwise).
+fn not_refused(id: &str, action: ToolAction) {
+    if let ToolAction::Completed(result) = action {
+        assert!(!result.content.to_string().contains("Protected credential data"), "{id} was refused: {}", result.content);
+    }
+}
+
+#[tokio::test]
+async fn a_short_granted_value_neither_refuses_calls_nor_rewrites_reads_while_a_long_one_is_redacted() {
+    let x = Exec::new().await;
+    let session = x.bound_session().await;
+    x.store_secret(&x.admin, "DEFAULT_BRANCH", "main").await;
+    x.store_secret(&x.admin, "DEPLOY_TOKEN", DEPLOY).await;
+    x.grant(&x.admin, "metadata").await;
+    let (runtime, _) = x.runtime(session).await;
+    let config = runtime.config();
+    assert!(!config.named_secrets.iter().any(|(name, _)| name == "DEFAULT_BRANCH"), "a value under 8 bytes is not redacted");
+    assert!(config.named_secrets.iter().any(|(name, value)| name == "DEPLOY_TOKEN" && value == DEPLOY));
+    // Granted but never injected: mentioning a value is not refused, even the long one.
+    for (id, arguments) in [
+        ("log", json!({"repo":"app","cmd":"git log -1 --oneline main"})),
+        ("named", json!({"repo":"app","cmd":format!("echo {DEPLOY}")})),
+    ] {
+        not_refused(id, act(&runtime, &call(id, "bash", arguments)).await);
+    }
+    not_refused("domain", act(&runtime, &call("domain", "write", json!({"repo":"app","path":"domain.js","content":"main"}))).await);
+    assert_eq!(std::fs::read_to_string(x.fake.dir("app").join("domain.js")).unwrap(), "main");
+    // A read returns `main` as written, and the long value redacted.
+    std::fs::write(x.fake.dir("app").join("main.js"), format!("function main() {{}}\nconst token = '{DEPLOY}';\n")).unwrap();
+    let read = result(act(&runtime, &call("read-main", "read", json!({"repo":"app","path":"main.js"}))).await);
+    let text = read.content.to_string();
+    assert!(!read.is_error && text.contains("function main() {}"), "{text}");
+    assert!(text.contains("[redacted:DEPLOY_TOKEN]") && !text.contains(DEPLOY), "{text}");
+}
+
+#[tokio::test]
+async fn a_value_the_run_injected_refuses_later_calls_and_a_short_value_is_never_injected() {
+    let x = Exec::new().await;
+    let session = x.bound_session().await;
+    let (runtime, run) = x.runtime(session).await;
+    x.store_secret(&x.admin, "DEPLOY_TOKEN", DEPLOY).await;
+    x.store_secret(&x.admin, "SHORT", "abc").await;
+    x.grant(&x.admin, "use").await;
+    let short = call("short", "bash", json!({"repo":"app","cmd":"true","secrets":["SHORT"]}));
+    assert!(matches!(act(&runtime, &short).await, ToolAction::AwaitingInput(_)));
+    x.resolve(run, "short", true, None, &x.principal).await;
+    let refused = result(act(&runtime, &short).await);
+    assert!(refused.is_error && refused.content.to_string().contains("8..=16384"), "{}", refused.content);
+    assert!(!runtime.config().secrets.iter().any(|value| value == "abc"), "a refused value never joins the refusal set");
+    // Before injection the long value is redaction-only; once injected, naming it is refused.
+    assert!(!crate::store::holds_credential(DEPLOY, &runtime.config()));
+    let inject = call("inject", "bash", json!({"repo":"app","cmd":"true","secrets":["DEPLOY_TOKEN"]}));
+    assert!(matches!(act(&runtime, &inject).await, ToolAction::AwaitingInput(_)));
+    x.resolve(run, "inject", true, None, &x.principal).await;
+    assert!(!result(act(&runtime, &inject).await).is_error);
+    let again = result(act(&runtime, &call("leak", "bash", json!({"repo":"app","cmd":format!("echo {DEPLOY}")}))).await);
+    assert!(again.is_error && again.content.to_string().contains("Protected credential data"), "{}", again.content);
+    // A resumed run of the same run refuses it too; another run of the bot only redacts it.
+    let resumed = x.runtime_for(session, runtime.fence.clone()).await;
+    assert!(crate::store::holds_credential(DEPLOY, &resumed.config()));
+    let other = x.session(Policy::requested()).await;
+    let (sibling, _) = x.runtime(other).await;
+    assert!(!crate::store::holds_credential(DEPLOY, &sibling.config()));
+    assert!(sibling.config().named_secrets.iter().any(|(_, value)| value == DEPLOY));
+}
+
+#[tokio::test]
+async fn jwt_shaped_text_is_neither_refused_nor_rewritten() {
+    let x = Exec::new().await;
+    let session = x.bound_session().await;
+    let (runtime, _) = x.runtime(session).await;
+    let jwt = jwt();
+    let fixture = call("fixture", "write", json!({"repo":"app","path":"fixture.ts","content":format!("export const token = '{jwt}';\n")}));
+    not_refused("fixture", act(&runtime, &fixture).await);
+    assert_eq!(std::fs::read_to_string(x.fake.dir("app").join("fixture.ts")).unwrap(), format!("export const token = '{jwt}';\n"));
+    std::fs::write(x.fake.dir("app").join("auth.test.ts"), format!("const jwt = '{jwt}';\n")).unwrap();
+    let read = result(act(&runtime, &call("read-jwt", "read", json!({"repo":"app","path":"auth.test.ts"}))).await);
+    assert!(!read.is_error && read.content.to_string().contains(&jwt), "{}", read.content);
+    assert_eq!(crate::store::redact_text(&jwt, &runtime.config()), jwt);
+    // No quadratic scan: 32 KB of `eyJ` redacts quickly.
+    let run = "eyJ".repeat(32 * 1024 / 3);
+    let started = std::time::Instant::now();
+    assert_eq!(crate::store::redact_text(&run, &runtime.config()), run);
+    assert!(started.elapsed() < std::time::Duration::from_millis(50), "{:?}", started.elapsed());
+}
+
+#[tokio::test]
+async fn the_event_stream_masks_a_secret_granted_after_the_viewer_connected() {
+    use futures_util::StreamExt;
+    use tower::ServiceExt;
+    let x = Exec::new().await;
+    let session = x.bound_session().await;
+    let (_runtime, run) = x.runtime(session).await;
+    let request = axum::http::Request::get(format!("/api/v3/bots/{}/runs/{run}/events", x.bot))
+        .header(axum::http::header::COOKIE, format!("starkbot_session={}", x.admin.token))
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let response = x.f.app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut stream = response.into_body().into_data_stream();
+    // Granted only now, then written unmasked (as by a run that started before the grant).
+    x.store_secret(&x.admin, "DEPLOY_TOKEN", DEPLOY).await;
+    x.grant(&x.admin, "metadata").await;
+    let mut tx = x.f.state.db.write().await.unwrap();
+    crate::store::append_event(&mut tx, run, "text_delta", json!({"text":format!("token {DEPLOY} end")})).await.unwrap();
+    tx.commit().await.unwrap();
+    let mut seen = String::new();
+    while !seen.contains("token ") {
+        let chunk = tokio::time::timeout(std::time::Duration::from_secs(10), stream.next()).await.expect("an event arrives").unwrap().unwrap();
+        seen.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    assert!(seen.contains("token [redacted:DEPLOY_TOKEN] end") && !seen.contains(DEPLOY), "{seen}");
 }

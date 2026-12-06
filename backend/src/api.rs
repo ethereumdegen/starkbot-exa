@@ -708,7 +708,6 @@ pub async fn events(
     headers: HeaderMap,
 ) -> ApiResult<Response> {
     owned_run(&state, &principal, bot_id, run_id).await?;
-    let redaction = crate::secret_use::bot_redaction(&state, bot_id).await?;
     let mut after = page.cursor()?;
     if page.after.is_none()
         && let Some(last) = headers.get("last-event-id")
@@ -733,6 +732,9 @@ pub async fn events(
             let Ok(batch) = batch else { break };
             if !batch.is_empty() {
                 drop(tx);
+                // Recomputed per batch, so a secret granted after the viewer connected is
+                // masked too; the stream ends rather than send a batch unmasked.
+                let Ok(redaction) = crate::secret_use::bot_redaction(&state, bot_id).await else { break };
                 for mut event in batch {
                     after = event.id;
                     event.data = store::mask_secrets(&event.data, &redaction);
@@ -912,7 +914,6 @@ pub async fn approvals(
         .bind(pending)
         .fetch_all(&mut *tx)
         .await?;
-    tx.commit().await?;
     let headers = next_page(&rows, limit)?;
     let now = db::now();
     let mut result = Vec::with_capacity(rows.len());
@@ -925,16 +926,19 @@ pub async fn approvals(
         let encoded = serde_json::to_string(&call).map_err(|_| ApiError::unavailable("invalid stored approval"))?;
         let safe_call = serde_json::from_str(&store::redact_text(&encoded, &state.config))
             .map_err(|_| ApiError::unavailable("invalid stored approval"))?;
+        let mut binding = store::sanitize(&row.try_get::<Value, _>("binding")?, &state.config);
+        crate::secret_use::name_owners(&mut tx, &mut binding).await?;
         result.push(Approval {
             id: row.uuid("id")?,
             run_id: id,
             resolved_by: row.opt_uuid("resolved_by")?,
             tool_call: safe_call,
-            binding: store::sanitize(&row.try_get::<Value, _>("binding")?, &state.config),
+            binding,
             status: if status == "pending" && expires_at < now { "expired".into() } else { status },
             expires_at,
         });
     }
+    tx.commit().await?;
     Ok((headers, Json(result)).into_response())
 }
 

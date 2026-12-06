@@ -42,6 +42,35 @@ test('a stream is subscribed from its snapshot cursor, never from 0 when one is 
   assert.equal(socket.subscribes().length, 2);
 });
 
+test('a failed first snapshot shows Sync failed and subscribes from the cursor of the retried snapshot', async () => {
+  Realtime.snapshotRetryMs = 20;
+  const {realtime, socket, states} = connect();
+  let handle: {ready: (cursor: string | null | undefined) => void};
+  // The retry reload is the resource's loader: it succeeds and reports its cursor through `ready`.
+  handle = realtime.subscribe('bot', 'b2', async () => { handle.ready('70'); });
+  handle.ready(undefined);
+  assert.equal(socket.subscribes().length, 0);
+  assert.equal(states.at(-1), 'Sync failed · retrying canonical state');
+  await sleep(100);
+  assert.deepEqual(socket.subscribes(), [{type: 'subscribe', stream: 'bot', resource_id: 'b2', after: '70'}]);
+  assert.equal(states.at(-1), 'Connected');
+});
+
+test('a first snapshot whose retries keep failing subscribes from 0 and keeps showing Sync failed', async () => {
+  Realtime.snapshotRetryMs = 20;
+  const {realtime, socket, states} = connect();
+  let failing = true;
+  const handle = realtime.subscribe('bot', 'b3', async () => { if (failing) throw new Error('503'); handle.ready('9'); });
+  handle.ready(undefined);
+  await sleep(60);
+  assert.deepEqual(socket.subscribes(), [{type: 'subscribe', stream: 'bot', resource_id: 'b3', after: '0'}]);
+  assert.equal(states.at(-1), 'Sync failed · retrying canonical state');
+  failing = false;
+  await sleep(200);
+  assert.equal(states.at(-1), 'Connected', 'a later successful retry clears the pill');
+  assert.equal(socket.subscribes().length, 1, 'no second subscribe');
+});
+
 test('a replayed burst reloads each resource once per window', async () => {
   const {realtime, socket} = connect();
   const reload = counter();
