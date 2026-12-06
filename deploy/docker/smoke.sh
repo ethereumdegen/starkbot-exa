@@ -152,10 +152,12 @@ echo "smoke: Litestream replicate and restore ok"
 
 # ── 3. restore drop ──────────────────────────────────────────────────────────
 # The snapshot of the Litestream instance, dropped into /data/restore of the first
-# volume, replaces that volume's database at the next boot.
+# volume, replaces that volume's database at the next boot. The snapshot carries no
+# keys.json (its keys came from the environment), so the restored instance must run
+# with the same keys: the server refuses keys that don't match the database's key check.
 docker run --rm --entrypoint sh -v "$run_id-data3:/src" -v "$run_id-data:/data" "$image" \
     -c "mkdir -p /data/restore && cp '/src/${snapshot#/data/}' /data/restore/starkbot.db" || fail "dropping $snapshot"
-docker run --detach --name "$run_id-d" --network host "${common_env[@]}" -v "$run_id-data:/data" "$image" >/dev/null
+docker run --detach --name "$run_id-d" --network host "${common_env[@]}" "${keys[@]}" -v "$run_id-data:/data" "$image" >/dev/null
 wait_ready
 grep -q 'installed /data/restore/starkbot.db as /data/starkbot.db' <<<"$(docker logs "$run_id-d" 2>&1)" || fail "no restore drop at boot"
 curl --fail --silent --show-error -b "$jar" "$url/api/v3/bots" \
