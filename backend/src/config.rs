@@ -34,6 +34,13 @@ pub struct Config {
     pub max_run_secs: usize,
     /// Values redacted from traces and errors.
     pub secrets: Vec<String>,
+    /// Secrets Store `(name, value)` pairs redacted as `[redacted:NAME]`; filled per bot
+    /// at run start or request time ([`crate::secret_use::bot_values`]), empty here.
+    pub named_secrets: Vec<(String, String)>,
+    /// `TRUST_PROXY_HEADERS=N` (N trusted proxies append to `X-Forwarded-For`): the client
+    /// IP for rate limits is the Nth entry from the right (`1`/`true`: the rightmost;
+    /// Render, whose Cloudflare edge and proxy both append, needs `2`). `0`/unset: the peer.
+    pub trusted_proxy_hops: usize,
 }
 /// Default model turns per run (`STARKBOT_MAX_TURNS`, 1..=`starkbot_agent::MAX_TURNS`).
 pub const DEFAULT_MAX_TURNS: usize = 100;
@@ -181,6 +188,16 @@ impl Config {
             context_bytes,
             max_run_secs,
             secrets,
+            named_secrets: Vec::new(),
+            trusted_proxy_hops: match optional("TRUST_PROXY_HEADERS").as_deref() {
+                None | Some("0" | "false") => 0,
+                Some("true") => 1,
+                Some(value) => value
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|hops| (1..=8).contains(hops))
+                    .ok_or_else(|| anyhow::anyhow!("TRUST_PROXY_HEADERS must be 0-8 (trusted proxy hops), true or false"))?,
+            },
         })
     }
     pub fn provider(&self, provider: &str, model: &str) -> anyhow::Result<ProviderConfig> {

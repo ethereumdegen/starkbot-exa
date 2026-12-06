@@ -29,9 +29,10 @@ use uuid::Uuid;
 struct Cli {
     #[arg(long, env = "STARKBOT_URL", global = true)]
     url: Option<String>,
-    /// Bot whose sessions, runs and approvals a command addresses.
+    /// Bot whose sessions, runs and approvals a command addresses: its UUID or exact
+    /// name (resolved through `GET /api/v3/bots`). An empty value is ignored.
     #[arg(long, env = "STARKBOT_BOT_ID", global = true)]
-    bot: Option<Uuid>,
+    bot: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
@@ -89,8 +90,11 @@ enum Command {
     Reconcile {
         run: Uuid,
     },
+    /// Every approval of a run (paged through); `--pending` shows only unresolved ones.
     Approvals {
         run: Uuid,
+        #[arg(long)]
+        pending: bool,
     },
     Approve {
         approval: Uuid,
@@ -105,6 +109,15 @@ enum Command {
         #[arg(long, default_value_t = 0)]
         after: i64,
     },
+}
+impl Command {
+    /// Commands under `/api/v3/bots/{bot}/...`; the rest never resolve `--bot`.
+    fn needs_bot(&self) -> bool {
+        !matches!(
+            self,
+            Self::Login { .. } | Self::Me | Self::Bot { .. } | Self::Chat { .. } | Self::Task { .. }
+        )
+    }
 }
 #[derive(Subcommand)]
 enum BotCommand {
@@ -328,10 +341,11 @@ impl Api {
             .transpose()?;
         let bytes = response.bytes().await.context("Reading API response")?;
         if !status.is_success() {
-            if let Ok(error) = serde_json::from_slice::<ErrorBody>(&bytes) {
-                bail!("{}: {} ({status})", error.error.code, error.error.message);
-            }
-            bail!("API returned {status}");
+            let message = match serde_json::from_slice::<ErrorBody>(&bytes) {
+                Ok(error) => format!("{}: {} ({status})", error.error.code, error.error.message),
+                Err(_) => format!("API returned {status}"),
+            };
+            return Err(HttpStatus { status, message }.into());
         }
         let value = if bytes.is_empty() {
             Value::Null
@@ -355,19 +369,23 @@ impl Api {
             .await?
             .0)
     }
-    async fn page(&self, path: &str) -> Result<Value> {
+    /// One page; prints where the next one starts (the `x-next-cursor` header, a
+    /// `next_after` field, or the last id of a full array page).
+    async fn page(&self, path: &str, limit: u32) -> Result<Value> {
         let (value, cursor) = self.response(reqwest::Method::GET, path, None).await?;
-        if let Some(cursor) = cursor {
+        if let Some(cursor) = next_hint(&value, cursor, limit) {
             eprintln!("Next cursor: {cursor} (use --after)");
         }
         Ok(value)
     }
+    /// Every item, following `x-next-cursor` until a page comes back without one.
     async fn all(&self, path: &str) -> Result<Value> {
         let mut values = Vec::new();
         let mut cursor = None;
         let mut seen = std::collections::HashSet::new();
+        let separator = if path.contains('?') { '&' } else { '?' };
         loop {
-            let mut page_path = format!("{path}?limit=100");
+            let mut page_path = format!("{path}{separator}limit=100");
             if let Some(cursor) = &cursor {
                 page_path.push_str(&format!("&after={cursor}"));
             }
@@ -377,9 +395,10 @@ impl Api {
             let Value::Array(page) = value else {
                 bail!("Expected paginated array");
             };
+            let empty = page.is_empty();
             values.extend(page);
             match next {
-                Some(next) if !next.is_empty() => {
+                Some(next) if !next.is_empty() && !empty => {
                     if !seen.insert(next.clone()) {
                         bail!("Pagination cursor did not advance");
                     }
@@ -395,7 +414,7 @@ impl Api {
         )?)
     }
 
-    async fn watch(&self, id: Uuid, mut cursor: i64, force_json: bool) -> Result<()> {
+    async fn watch(&self, id: Uuid, mut cursor: i64, force_json: bool) -> Result<Watched> {
         if cursor < 0 {
             bail!("--after must be nonnegative");
         }
@@ -412,7 +431,7 @@ impl Api {
                 .header("Accept", "text/event-stream")
                 .header("Last-Event-ID", cursor.to_string());
             let response = tokio::select! {
-                _ = tokio::signal::ctrl_c() => return Ok(()),
+                _ = tokio::signal::ctrl_c() => return Ok(Watched::Interrupted),
                 result = request.send() => result,
             };
             let mut stream_failed = false;
@@ -429,7 +448,7 @@ impl Api {
                         let mut stream = response.bytes_stream();
                         loop {
                             let next = tokio::select! {
-                                _ = tokio::signal::ctrl_c() => return Ok(()),
+                                _ = tokio::signal::ctrl_c() => return Ok(Watched::Interrupted),
                                 next = tokio::time::timeout(Duration::from_secs(45), stream.next()) => next,
                             };
                             match next {
@@ -491,12 +510,12 @@ impl Api {
                         eprintln!("\n[{}]", run.status.as_str());
                     }
                     if run.status == starkbot_core::RunStatus::Failed {
-                        bail!(
+                        eprintln!(
                             "Run failed: {}",
                             terminal_safe(run.error.as_deref().unwrap_or("see trace"))
                         );
                     }
-                    return Ok(());
+                    return Ok(Watched::Finished(run.status));
                 }
                 Ok(_) => {}
                 Err(error) => {
@@ -508,8 +527,113 @@ impl Api {
             if terminal && stream_failed {
                 eprintln!("Reconnecting after event {cursor}…");
             }
-            tokio::select! { _ = tokio::signal::ctrl_c() => return Ok(()), _ = tokio::time::sleep(Duration::from_secs(2)) => {} }
+            tokio::select! { _ = tokio::signal::ctrl_c() => return Ok(Watched::Interrupted), _ = tokio::time::sleep(Duration::from_secs(2)) => {} }
         }
+    }
+}
+/// How `watch` ended. The process exit code is [`Watched::exit_code`].
+#[derive(Debug, PartialEq)]
+enum Watched {
+    Finished(starkbot_core::RunStatus),
+    Interrupted,
+}
+impl Watched {
+    /// 0 succeeded or awaiting input, 3 failed, 4 cancelled, 130 Ctrl-C
+    /// (other errors exit 1).
+    fn exit_code(&self) -> i32 {
+        match self {
+            Self::Finished(starkbot_core::RunStatus::Failed) => 3,
+            Self::Finished(starkbot_core::RunStatus::Cancelled) => 4,
+            Self::Finished(_) => 0,
+            Self::Interrupted => 130,
+        }
+    }
+}
+fn exit_after_watch(watched: Watched) -> Result<()> {
+    io::stdout().flush()?;
+    match watched.exit_code() {
+        0 => Ok(()),
+        code => std::process::exit(code),
+    }
+}
+
+/// A non-success HTTP answer; keeps the status so callers can tell transient failures.
+#[derive(Debug)]
+struct HttpStatus {
+    status: reqwest::StatusCode,
+    message: String,
+}
+impl std::fmt::Display for HttpStatus {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+impl std::error::Error for HttpStatus {}
+/// A transport failure, a 5xx or a 429: worth retrying an idempotent request.
+fn transient(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.is::<reqwest::Error>()
+            || cause.downcast_ref::<HttpStatus>().is_some_and(|http| {
+                http.status.is_server_error()
+                    || http.status == reqwest::StatusCode::TOO_MANY_REQUESTS
+            })
+    })
+}
+/// Where the next page starts: the `x-next-cursor` header, a `next_after` field, or the
+/// last id of a full array page.
+fn next_hint(value: &Value, header: Option<String>, limit: u32) -> Option<String> {
+    header.filter(|cursor| !cursor.is_empty()).or_else(|| {
+        if let Some(next) = value.get("next_after").and_then(Value::as_str) {
+            return Some(next.to_owned());
+        }
+        let page = value.as_array()?;
+        (page.len() >= limit as usize)
+            .then(|| page.last()?.get("id")?.as_str().map(str::to_owned))
+            .flatten()
+    })
+}
+/// The CLI URL from `--url`/STARKBOT_URL or the profile, normalized like a saved one so
+/// `https://Host/` and `https://host` name the same profile.
+fn resolve_target(
+    flag: Option<&str>,
+    environment_key: Option<String>,
+    config: Option<&Config>,
+) -> Result<(String, String)> {
+    let url = match flag {
+        Some(url) => validate_url(url)?,
+        None => match config {
+            Some(config) => validate_url(&config.url)?,
+            None => validate_url("http://127.0.0.1:8080")?,
+        },
+    };
+    let key = environment_key
+        .or_else(|| {
+            config
+                .filter(|c| validate_url(&c.url).is_ok_and(|saved| saved == url))
+                .map(|c| c.api_key.clone())
+        })
+        .context("Not logged in: use starkbot login --url URL, or STARKBOT_API_KEY")?;
+    Ok((url, key))
+}
+/// A bot UUID, or the id of the one bot with exactly this name.
+async fn resolve_bot(api: &Api, value: &str) -> Result<Uuid> {
+    if let Ok(id) = Uuid::parse_str(value) {
+        return Ok(id);
+    }
+    let listed = api.get("/api/v3/bots").await?;
+    let named: Vec<&Value> = listed["bots"]
+        .as_array()
+        .context("Invalid bot list")?
+        .iter()
+        .filter(|bot| bot["name"].as_str() == Some(value))
+        .collect();
+    match named.as_slice() {
+        [bot] => Ok(Uuid::parse_str(bot["id"].as_str().context("Bot has no id")?)?),
+        [] => bail!("No bot is named {value:?}; see `starkbot bot list`"),
+        many => bail!(
+            "{} bots are named {value:?}; pass the bot id instead",
+            many.len()
+        ),
     }
 }
 fn render_event(event: &Event, terminal: bool) -> Result<()> {
@@ -651,7 +775,9 @@ fn check_profile(profile: &Value) -> Result<()> {
 
 /// Device credentials are obtained only from the real server approval flow;
 /// neither the browser URL nor polling output contains a bearer credential.
-async fn device_key(url: &str) -> Result<String> {
+/// Transient poll failures (network, 5xx, 429) keep polling until the code expires.
+/// Returns the approved key and its id.
+async fn device_key(url: &str) -> Result<(String, String)> {
     let api = Api::new(url, String::new(), None)?;
     let start = api
         .global(
@@ -678,7 +804,7 @@ async fn device_key(url: &str) -> Result<String> {
         .as_u64()
         .context("Missing device expiry")?
         .min(1800);
-    let interval = start["interval"]
+    let mut interval = start["interval"]
         .as_u64()
         .context("Missing polling interval")?
         .clamp(1, 30);
@@ -691,22 +817,60 @@ async fn device_key(url: &str) -> Result<String> {
         if tokio::time::Instant::now() >= deadline {
             bail!("Device authorization expired; start login again");
         }
-        let poll = api
+        let poll = match api
             .global(
                 reqwest::Method::POST,
                 "/api/v3/device/poll",
                 Some(json!({"device_code":code})),
             )
-            .await?;
+            .await
+        {
+            Ok(poll) => poll,
+            Err(error) if transient(&error) => {
+                if error
+                    .downcast_ref::<HttpStatus>()
+                    .is_some_and(|http| http.status == reqwest::StatusCode::TOO_MANY_REQUESTS)
+                {
+                    interval = (interval + 5).min(30);
+                }
+                eprintln!("Polling failed ({error}); retrying");
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         match poll["status"].as_str() {
             Some("pending") => {}
             Some("approved") => {
-                return Ok(poll["key"]
+                let key = poll["key"]
                     .as_str()
-                    .context("Approved device did not return a key")?
-                    .to_owned());
+                    .context("Approved device did not return a key")?;
+                let id = poll["key_id"].as_str().unwrap_or("unknown");
+                return Ok((key.to_owned(), id.to_owned()));
             }
             _ => bail!("Device authorization was not approved"),
+        }
+    }
+}
+
+/// Device login end to end: the approved key is verified against `/me` (retrying
+/// transient failures). An API key cannot revoke itself, so if it can't be verified the
+/// error names the unsaved key's id and where to revoke it, rather than orphaning it.
+async fn device_login(url: &str, retry_delay: Duration) -> Result<(String, Value)> {
+    let (key, key_id) = device_key(url).await?;
+    let api = Api::new(url, key.clone(), None)?;
+    let mut attempts = 0;
+    loop {
+        match api.verify().await {
+            Ok(profile) => return Ok((key, profile)),
+            Err(error) if transient(&error) && attempts < 5 => {
+                attempts += 1;
+                tokio::time::sleep(retry_delay).await;
+            }
+            Err(error) => {
+                return Err(error.context(format!(
+                    "Login authentication failed; config was not changed. The approved device key {key_id} was not saved: revoke it in the browser under Account → API keys ({url}/account)"
+                )));
+            }
         }
     }
 }
@@ -719,10 +883,10 @@ async fn main() -> Result<()> {
         .filter(|key| !key.trim().is_empty());
     if let Command::Login { device } = &cli.command {
         let url = validate_url(cli.url.as_deref().unwrap_or("http://127.0.0.1:8080"))?;
-        let key = if *device {
-            device_key(&url).await?
+        let (key, profile) = if *device {
+            device_login(&url, Duration::from_secs(2)).await?
         } else {
-            match environment_key {
+            let key = match environment_key {
                 Some(key) => key,
                 None => {
                     if io::stdin().is_terminal() {
@@ -737,16 +901,16 @@ async fn main() -> Result<()> {
                     }
                     input.trim().to_owned()
                 }
+            };
+            if key.is_empty() || key.chars().any(char::is_whitespace) {
+                bail!("Expected one nonempty API key");
             }
+            let profile = Api::new(&url, key.clone(), None)?
+                .verify()
+                .await
+                .context("Login authentication failed; config was not changed")?;
+            (key, profile)
         };
-        if key.is_empty() || key.chars().any(char::is_whitespace) {
-            bail!("Expected one nonempty API key");
-        }
-        let api = Api::new(&url, key.clone(), None)?;
-        let profile = api
-            .verify()
-            .await
-            .context("Login authentication failed; config was not changed")?;
         save_config(&Config { url, api_key: key })?;
         eprintln!(
             "Authenticated as {} ({}). Saved permission-restricted client config.",
@@ -761,19 +925,14 @@ async fn main() -> Result<()> {
     } else {
         load_config()?
     };
-    let url = cli
-        .url
-        .or_else(|| config.as_ref().map(|c| c.url.clone()))
-        .unwrap_or_else(|| "http://127.0.0.1:8080".into());
-    let key = environment_key
-        .or_else(|| {
-            config
-                .as_ref()
-                .filter(|c| c.url == url)
-                .map(|c| c.api_key.clone())
-        })
-        .context("Not logged in: use starkbot login --url URL, or STARKBOT_API_KEY")?;
-    let api = Api::new(&url, key, cli.bot)?;
+    let (url, key) = resolve_target(cli.url.as_deref(), environment_key, config.as_ref())?;
+    let mut api = Api::new(&url, key, None)?;
+    // Only bot-scoped commands resolve (and so can fail on) the bot selection.
+    if cli.command.needs_bot()
+        && let Some(bot) = cli.bot.as_deref().map(str::trim).filter(|bot| !bot.is_empty())
+    {
+        api.bot = Some(resolve_bot(&api, bot).await?);
+    }
     let value = match cli.command {
         Command::Login { .. } => unreachable!(),
         Command::Me => api.verify().await?,
@@ -819,7 +978,7 @@ async fn main() -> Result<()> {
                 if let Some(after) = after {
                     path.push_str(&format!("&after={after}"));
                 }
-                api.page(&path).await?
+                api.page(&path, limit).await?
             }
             TaskCommand::Board {
                 board,
@@ -865,7 +1024,7 @@ async fn main() -> Result<()> {
                 if let Some(after) = after {
                     path.push_str(&format!("&after={after}"));
                 }
-                api.page(&path).await?
+                api.page(&path, limit).await?
             }
             SessionCommand::Show { session } => {
                 api.get(&api.bot_path(&format!("/sessions/{session}"))?)
@@ -945,11 +1104,13 @@ async fn main() -> Result<()> {
             if watch {
                 let accepted: Accepted = serde_json::from_value(value)?;
                 eprintln!("Run {}", accepted.run_id);
-                return api.watch(accepted.run_id, 0, false).await;
+                return exit_after_watch(api.watch(accepted.run_id, 0, false).await?);
             }
             value
         }
-        Command::Watch { run, after, json } => return api.watch(run, after, json).await,
+        Command::Watch { run, after, json } => {
+            return exit_after_watch(api.watch(run, after, json).await?);
+        }
         Command::Status { run } => api.get(&api.bot_path(&format!("/runs/{run}"))?).await?,
         Command::Steer { run, message } => {
             api.post(
@@ -966,8 +1127,9 @@ async fn main() -> Result<()> {
             api.post(&api.bot_path(&format!("/runs/{run}/reconcile"))?, json!({}))
                 .await?
         }
-        Command::Approvals { run } => {
-            api.get(&api.bot_path(&format!("/runs/{run}/approvals"))?)
+        Command::Approvals { run, pending } => {
+            let filter = if pending { "?status=pending" } else { "" };
+            api.all(&api.bot_path(&format!("/runs/{run}/approvals{filter}"))?)
                 .await?
         }
         Command::Approve { approval, reject } => {
@@ -995,7 +1157,7 @@ async fn main() -> Result<()> {
 mod tests {
     use super::*;
 
-    fn new_session(arguments: &[&str]) -> (Option<Uuid>, CreateSession) {
+    fn new_session(arguments: &[&str]) -> (Option<String>, CreateSession) {
         let cli = Cli::try_parse_from(
             ["starkbot", "session", "new"]
                 .into_iter()
@@ -1066,7 +1228,8 @@ mod tests {
     fn bot_selection_is_global_and_profile_holds_only_url_and_key() {
         let bot = "11111111-1111-4111-8111-111111111111";
         let (selected, _) = new_session(&["--bot", bot]);
-        assert_eq!(selected, Some(Uuid::parse_str(bot).unwrap()));
+        assert_eq!(selected.as_deref(), Some(bot));
+        let selected = Some(Uuid::parse_str(bot).unwrap());
         let api = Api::new("https://agent.example", "test-only".into(), selected).unwrap();
         assert_eq!(
             api.bot_path("/sessions").unwrap(),
@@ -1121,5 +1284,201 @@ mod tests {
             terminal_safe("ok\x1b]52;c;ZWNobyBwd25lZA==\x07 done\u{9b}2J\n\tnext"),
             "ok]52;c;ZWNobyBwd25lZA== done2J\n\tnext"
         );
+    }
+
+    use axum::{
+        http::{Method, StatusCode, Uri},
+        response::{IntoResponse, Response},
+    };
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    /// Serves every request through `handler` on a loopback port; returns the origin.
+    async fn serve<F>(handler: F) -> String
+    where
+        F: Fn(Method, Uri) -> Response + Clone + Send + Sync + 'static,
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let router = axum::Router::new().fallback(move |method: Method, uri: Uri| {
+            let handler = handler.clone();
+            async move { handler(method, uri) }
+        });
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        url
+    }
+    fn json_response(value: Value) -> Response {
+        axum::Json(value).into_response()
+    }
+
+    #[test]
+    fn flag_and_env_urls_match_the_saved_profile_after_normalization() {
+        let saved = Config {
+            url: "https://agent.example".into(),
+            api_key: "saved".into(),
+        };
+        for flag in [
+            "https://agent.example/",
+            "https://AGENT.example",
+            "https://agent.example",
+        ] {
+            assert_eq!(
+                resolve_target(Some(flag), None, Some(&saved)).unwrap(),
+                ("https://agent.example".to_owned(), "saved".to_owned()),
+                "{flag}"
+            );
+        }
+        assert!(resolve_target(Some("https://other.example"), None, Some(&saved)).is_err());
+        assert_eq!(
+            resolve_target(None, Some("env".into()), Some(&saved)).unwrap().1,
+            "env"
+        );
+    }
+
+    #[tokio::test]
+    async fn bot_names_resolve_and_never_break_botless_commands() {
+        for bot in ["Release bot", ""] {
+            let cli = Cli::try_parse_from(["starkbot", "--bot", bot, "me"]).unwrap();
+            assert!(!cli.command.needs_bot(), "`me` ignores {bot:?}");
+        }
+        let cli = Cli::try_parse_from(["starkbot", "--bot", "Release bot", "session", "list"]);
+        assert!(cli.unwrap().command.needs_bot());
+        let release = Uuid::new_v4();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counted = requests.clone();
+        let url = serve(move |_, uri| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(uri.path(), "/api/v3/bots");
+            json_response(json!({"has_more":false,"bots":[
+                {"id":release,"name":"Release bot"},
+                {"id":Uuid::new_v4(),"name":"Twin"},
+                {"id":Uuid::new_v4(),"name":"Twin"},
+            ]}))
+        })
+        .await;
+        let api = Api::new(&url, "test-only".into(), None).unwrap();
+        assert_eq!(resolve_bot(&api, "Release bot").await.unwrap(), release);
+        let twin = resolve_bot(&api, "Twin").await.unwrap_err().to_string();
+        assert!(twin.contains("2 bots"), "{twin}");
+        assert!(resolve_bot(&api, "Nope").await.is_err());
+        let before = requests.load(Ordering::SeqCst);
+        assert_eq!(resolve_bot(&api, &release.to_string()).await.unwrap(), release);
+        assert_eq!(requests.load(Ordering::SeqCst), before, "a UUID needs no lookup");
+    }
+
+    #[tokio::test]
+    async fn watch_exit_codes_distinguish_failed_cancelled_and_interrupted() {
+        let status = Arc::new(Mutex::new("cancelled"));
+        let current = status.clone();
+        let run = Uuid::new_v4();
+        let url = serve(move |_, uri| {
+            let path = uri.path();
+            if path.ends_with("/events") {
+                ([("content-type", "text/event-stream")], "").into_response()
+            } else if path.ends_with("/trace") {
+                json_response(json!([]))
+            } else {
+                json_response(json!({
+                    "id":run,"session_id":Uuid::new_v4(),"status":*current.lock().unwrap(),
+                    "final_text":"","error":"boom","usage":{"input_tokens":0,"output_tokens":0},
+                    "remote_job":null,"created_at":"2026-01-01T00:00:00Z"
+                }))
+            }
+        })
+        .await;
+        let api = Api::new(&url, "test-only".into(), Some(Uuid::new_v4())).unwrap();
+        for (name, expected, code) in [
+            ("cancelled", starkbot_core::RunStatus::Cancelled, 4),
+            ("failed", starkbot_core::RunStatus::Failed, 3),
+            ("succeeded", starkbot_core::RunStatus::Succeeded, 0),
+            ("awaiting_input", starkbot_core::RunStatus::AwaitingInput, 0),
+        ] {
+            *status.lock().unwrap() = name;
+            let watched = api.watch(run, 0, true).await.unwrap();
+            assert_eq!(watched, Watched::Finished(expected));
+            assert_eq!(watched.exit_code(), code, "{name}");
+        }
+        assert_eq!(Watched::Interrupted.exit_code(), 130);
+    }
+
+    #[tokio::test]
+    async fn runs_and_pending_approvals_page_through_every_item() {
+        let queries = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = queries.clone();
+        let url = serve(move |_, uri| {
+            let query = uri.query().unwrap_or_default().to_owned();
+            seen.lock().unwrap().push(format!("{}?{query}", uri.path()));
+            if query.contains("after=") {
+                return json_response(json!([{"id":"last"}]));
+            }
+            let page: Vec<Value> = (0..100).map(|n| json!({"id":format!("r{n}")})).collect();
+            ([("x-next-cursor", "r99")], axum::Json(page)).into_response()
+        })
+        .await;
+        let api = Api::new(&url, "test-only".into(), None).unwrap();
+        let runs = api.all("/runs").await.unwrap();
+        assert_eq!(runs.as_array().unwrap().len(), 101, "every page, not the newest 100");
+        api.all("/runs/x/approvals?status=pending").await.unwrap();
+        let queries = queries.lock().unwrap().clone();
+        assert_eq!(
+            queries,
+            [
+                "/runs?limit=100",
+                "/runs?limit=100&after=r99",
+                "/runs/x/approvals?status=pending&limit=100",
+                "/runs/x/approvals?status=pending&limit=100&after=r99",
+            ]
+        );
+        // `session list` / `task boards` hints.
+        let full: Value = json!([{"id":"a"},{"id":"b"}]);
+        assert_eq!(next_hint(&full, None, 2).as_deref(), Some("b"));
+        assert_eq!(next_hint(&full, None, 3), None);
+        assert_eq!(next_hint(&full, Some("h".into()), 3).as_deref(), Some("h"));
+        let boards = json!({"boards":[],"has_more":true,"next_after":"n"});
+        assert_eq!(next_hint(&boards, None, 50).as_deref(), Some("n"));
+        assert_eq!(next_hint(&json!({"boards":[],"next_after":null}), None, 50), None);
+    }
+
+    /// A device-login stub: the first poll answers 503, the second approves `kid-1`;
+    /// `/me` fails with 502 `me_failures` times, then returns a member profile.
+    async fn device_server(me_failures: usize) -> (String, Arc<AtomicUsize>) {
+        let polls = Arc::new(AtomicUsize::new(0));
+        let me = Arc::new(AtomicUsize::new(0));
+        let me_calls = me.clone();
+        let origin = Arc::new(Mutex::new(String::new()));
+        let verification = origin.clone();
+        let url = serve(move |_, uri| match uri.path() {
+            "/api/v3/device/start" => json_response(json!({
+                "device_code":"dc","user_code":"ABCD","expires_in":60,"interval":1,
+                "verification_uri":format!("{}/device", verification.lock().unwrap()),
+            })),
+            "/api/v3/device/poll" => match polls.fetch_add(1, Ordering::SeqCst) {
+                0 => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                _ => json_response(json!({"status":"approved","key":"sk_test","key_id":"kid-1"})),
+            },
+            "/api/v3/me" if me_calls.fetch_add(1, Ordering::SeqCst) < me_failures => {
+                StatusCode::BAD_GATEWAY.into_response()
+            }
+            "/api/v3/me" => json_response(json!({"user":{"role":"member","email":"m@example.test"}})),
+            other => panic!("unexpected {other}"),
+        })
+        .await;
+        *origin.lock().unwrap() = url.clone();
+        (url, me)
+    }
+
+    #[tokio::test]
+    async fn device_login_retries_transient_errors_and_names_an_unverified_key() {
+        let (url, _) = device_server(1).await;
+        let (key, profile) = device_login(&url, Duration::from_millis(10)).await.unwrap();
+        assert_eq!((key.as_str(), &profile["user"]["role"]), ("sk_test", &json!("member")));
+
+        let (url, me) = device_server(usize::MAX).await;
+        let error = format!("{:#}", device_login(&url, Duration::from_millis(10)).await.unwrap_err());
+        assert!(error.contains("kid-1") && error.contains("revoke"), "{error}");
+        assert!(!error.contains("sk_test"), "the secret is never printed");
+        assert_eq!(me.load(Ordering::SeqCst), 6, "transient /me failures are retried");
     }
 }

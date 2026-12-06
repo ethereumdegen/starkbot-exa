@@ -50,7 +50,11 @@ docker buildx build --platform linux/amd64,linux/arm64 -t <registry>/starkbot-ex
 | `FUTUREAUTH_SECRET_KEY` | The futureauth project secret (`vx_sec_…`) that delivers sign-in codes and magic links. |
 | `ADMIN_EMAILS` | Comma-separated emails that become admins on first sign-in. Everyone else needs an invitation or an `ALLOWED_EMAIL_DOMAINS` domain. |
 
-`GET /health/ready` answers 200 once these are set and the database answers, 503 naming what is missing otherwise; `GET /health/live` only reports that the process runs.
+`GET /health/ready` answers 200 once these are set and the database answers reads and a write (`BEGIN IMMEDIATE; ROLLBACK` on the single writer within 3 s, reported as `writer`), 503 naming what is missing otherwise; `GET /health/live` only reports that the process runs. It also reports `database_bytes`, `wal_bytes`, `disk_free_bytes`, `disk_total_bytes` and `disk_low` (under 10 % free; still 200), the same figures as the admin `GET /api/v3/admin/storage`. Every hour the server deletes expired sign-in sessions and codes, command receipts older than 30 days and finished runs' streamed text deltas older than 7 days (messages keep the text; audit logs are kept), then checkpoints and truncates the WAL while no run executes.
+
+| Optional | Purpose |
+| --- | --- |
+| `TRUST_PROXY_HEADERS` | The number of trusted proxies that append `X-Forwarded-For` in front of the app: Render `2` (Cloudflare, then Render's proxy), Fly.io `1`, Caddy `1`. Sign-in and device rate limits then take the client IP that many entries from the right instead of the proxy's address (`1`/`true` = the rightmost; unset or `0` = the TCP peer; at most 8). `render.yaml`, `fly.toml` and the Droplet script set it; with Compose set `1` in `.env` when Caddy (or your own appending proxy) fronts the app. Never set it when clients reach the app directly: they could choose their own IP. |
 
 ### futureauth
 
@@ -58,7 +62,7 @@ Create a project in the futureauth dashboard and copy its secret key into `FUTUR
 
 ### Encryption keys
 
-Connection secrets (Buildr, OpenAI, Anthropic) and Secrets Store values are encrypted with `INTEGRATION_ENCRYPTION_KEY` and `SECRET_STORE_ENCRYPTION_KEY` (base64 of 32 bytes). When they are not set in the environment, the server generates them once into `/data/keys.json`; environment values win. **Losing the keys makes those secrets unreadable** (everything else survives; connections and secrets would have to be entered again). Never change them once set.
+Connection secrets (Buildr, OpenAI, Anthropic) and Secrets Store values are encrypted with `INTEGRATION_ENCRYPTION_KEY` and `SECRET_STORE_ENCRYPTION_KEY` (base64 of 32 bytes). When they are not set in the environment, the server generates them once into `/data/keys.json`; environment values win. **Losing the keys makes those secrets unreadable** (everything else survives; connections and secrets would have to be entered again). Never change them once set. The database records a check value of each key on first boot (an HMAC, not the key); a later boot whose key differs (a new environment value, a regenerated or missing `keys.json`) refuses to start and names the key: restore its previous value.
 
 - With a persistent disk only (Compose, Droplet, Fly volume, Render disk), `keys.json` on the disk is enough; include it in backups (`web backup --include-keys`).
 - **With Litestream, the keys must be set in the environment.** Litestream replicates only the database, so after a disk loss the restored database would come back without `keys.json`. The entrypoint refuses to start replication when either key is missing from the environment, or differs from an existing `/data/keys.json` (whose values encrypted the existing secrets). For an instance that already ran, copy both values out of `/data/keys.json`; for a new one, `openssl rand -base64 32` twice. Render's blueprint generates both keys in the environment for you.
@@ -66,7 +70,20 @@ Connection secrets (Buildr, OpenAI, Anthropic) and Secrets Store values are encr
 
 ## Render
 
-`render.yaml` is a Blueprint for one web service from the prebuilt image with a persistent disk at `/data`.
+Two service shapes are supported; both have one instance, a persistent disk mounted at **`/data`** and the health check path `/health/ready`:
+
+| Shape | How it is created | Deploys |
+| --- | --- | --- |
+| **Image** (`render.yaml` as is) | Blueprint: **New → Blueprint** | the prebuilt GHCR image; no automatic deploy on push (see below) |
+| **Dockerfile** (the live `starkbot-exa` service, created through the API) | **New → Web Service** from this repository with runtime Docker, or the commented `runtime: docker` variant in `render.yaml` | Render builds the Dockerfile on each deploy |
+
+For the Dockerfile shape set **Settings → Build & Deploy → Auto-Deploy: After CI Checks Pass** (`autoDeployTrigger: checksPass` in a Blueprint). The default deploys every push to the branch even when CI fails, and every deploy migrates the production database. Check also, in the dashboard, that the disk's mount path is `/data` (Render may suggest another path; the database is then on the container's throwaway filesystem and lost on each deploy: `df -h /data` in the Shell must show the disk), and that the health check path is `/health/ready` rather than the default TCP probe.
+
+Moving an existing service from one shape to the other keeps the disk, but **not generated keys**: the Blueprint's `generateValue` keys would differ from the `/data/keys.json` the service has been using, and stored connection secrets would become unreadable. Before applying the Blueprint to an existing service, set `INTEGRATION_ENCRYPTION_KEY` and `SECRET_STORE_ENCRYPTION_KEY` to the values in `/data/keys.json` (read them in the Shell).
+
+A deploy that brings new migrations first writes a [pre-migrate snapshot](#upgrades-and-rollback) to `/data/backups`; Render's **Rollback** cannot cross a migration. Restores go through the [restore drop](#restore-drop-render-flyio-any-host).
+
+Image shape, step by step:
 
 1. In the Render Dashboard: **New → Blueprint**, select this repository (and the branch carrying `render.yaml`).
 2. Fill in the prompted variables: `FUTUREAUTH_SECRET_KEY`, `ADMIN_EMAILS`, optionally `ALLOWED_EMAIL_DOMAINS` and the `LITESTREAM_*` variables (leave them empty to skip replication). `INTEGRATION_ENCRYPTION_KEY` and `SECRET_STORE_ENCRYPTION_KEY` are generated by Render.
@@ -100,7 +117,7 @@ What it does, reusing whatever already exists by name:
 - imports the SSH public key into DigitalOcean when its fingerprint is not there yet;
 - creates the volume `<name>-data` (ext4) in the region;
 - creates the Droplet (Ubuntu 24.04 LTS, monitoring enabled) with the volume attached and cloud-init user data that installs Docker (`docker.io`, `docker-compose-v2`), mounts the volume at `/data` (fstab, owned by uid 10001), installs this repository's `docker-compose.yml` to `/opt/starkbot/` and enables the `starkbot` systemd unit (`docker compose pull` then `up -d`; both containers have `restart: unless-stopped`);
-- waits for SSH and cloud-init, then copies the environment over SSH to `/opt/starkbot/.env` (root-only, 0600) with `PUBLIC_URL`, `STARKBOT_IMAGE`, `STARKBOT_DATA=/data`, `STARKBOT_DOMAIN` and `COMPOSE_PROFILES=https` (Caddy) added, and restarts the unit. Secrets never go into the user data, which any process on the Droplet can read from the metadata service.
+- waits for SSH and cloud-init, installs Docker over SSH when it is missing (cloud-init runs only on the first boot, so a failed first run, e.g. an apt outage, is recovered by re-running the script), then copies the environment over SSH to `/opt/starkbot/.env` (root-only, 0600) with `PUBLIC_URL`, `STARKBOT_IMAGE`, `STARKBOT_DATA=/data`, `STARKBOT_DOMAIN` and `COMPOSE_PROFILES=https` (Caddy) added, and restarts the unit. Secrets never go into the user data, which any process on the Droplet can read from the metadata service.
 
 Only Caddy publishes ports (80 and 443); the app listens on 127.0.0.1:8080. Re-running the script is the upgrade path: it rewrites the compose file, unit and environment and restarts, which pulls the image again (pass `--image …:single-tenant-<sha10>` to pin). It never deletes anything.
 
@@ -154,8 +171,10 @@ Run it inside the container (the image sets `DATA_DIR=/data`), then copy the fil
 | --- | --- |
 | Compose | `docker compose exec starkbot web backup --include-keys`, then `docker compose cp starkbot:/data/backups ./backups` |
 | Droplet | `ssh root@<ip> 'cd /opt/starkbot && docker compose exec starkbot web backup --include-keys'`, then `scp -r root@<ip>:/data/backups ./` |
-| Fly.io | `fly ssh console -C "env DATA_DIR=/data web backup --include-keys"`, then `fly ssh sftp get /data/backups/<file>` |
-| Render | use the admin download below (or the dashboard Shell) |
+| Fly.io | `fly ssh console -u starkbot -C "env DATA_DIR=/data web backup --include-keys"`, then `fly ssh sftp get /data/backups/<file>` |
+| Render | the admin download below, or `web backup --include-keys` in the dashboard Shell / over SSH (`render ssh srv-<id>`) |
+
+Run it as the server's user (uid 10001, `starkbot`), as all the commands above do. `fly ssh console` connects as root unless given `-u`; a root-run backup creates `/data/backups` owned by root, after which the server can no longer stage admin downloads there (they fail with 503). To repair that: `fly ssh console -C "chown -R 10001:10001 /data/backups"`.
 
 Backups in `/data/backups` sit on the same disk as the database: they protect against mistakes and failed upgrades, not against losing the disk. Copy them elsewhere, and delete old ones.
 
@@ -171,31 +190,72 @@ curl -fsS -H "Authorization: Bearer $STARKBOT_API_KEY" -o starkbot-backup.tar \
   "https://bot.example.com/api/v3/admin/backup?include_keys=true"
 ```
 
-The snapshot is staged in `${DATA_DIR}/backups` while it streams (it needs free space about the size of the database) and removed when the download ends or is aborted. A tar with `keys.json` decrypts every connection secret: store it like a password.
+The snapshot is staged in `${DATA_DIR}/backups` while it streams and removed when the download ends or is aborted. It needs free space of the database size plus 10 %, otherwise the download is refused with 507 `insufficient_storage`; one download runs at a time (409 while another is in progress). A tar with `keys.json` decrypts every connection secret: store it like a password.
 
 ### Restoring a snapshot
 
-A backup file goes back where the database lives, with the server stopped. The files must end up owned by uid 10001 with mode 0600, and the old database's `starkbot.db-wal` and `starkbot.db-shm` **must be deleted** (they belong to the database being replaced).
+A backup file goes back where the database lives, with the server stopped. Always in this order:
+
+1. Stop the server.
+2. **Delete `starkbot.db-wal` and `starkbot.db-shm` first, as a step of its own.** They belong to the database being replaced; left next to the restored file they are replayed into it (old data comes back silently, or the database is reported malformed). A clean stop checkpoints and removes the WAL, but a crash or kill does not, so never skip this step.
+3. Copy the database to `starkbot.db`.
+4. Copy `keys.json` only if the backup has one. Otherwise set `INTEGRATION_ENCRYPTION_KEY` and `SECRET_STORE_ENCRYPTION_KEY` in the environment to the values that were in use (an existing `keys.json` on the disk stays).
+5. Make the files owned by uid 10001 with mode 0600.
+6. Start the server. It applies any newer migrations when it starts.
 
 Docker Compose (backups in `./backups` on the host):
 
 ```sh
 docker compose stop starkbot
 docker compose run --rm --no-deps --user 0 --entrypoint sh -v "$PWD/backups:/restore:ro" starkbot -c '
-  cp /restore/starkbot-<time>.db /data/starkbot.db &&
-  cp /restore/keys-<time>.json /data/keys.json &&
-  rm -f /data/starkbot.db-wal /data/starkbot.db-shm &&
-  chown 10001:10001 /data/starkbot.db /data/keys.json && chmod 600 /data/starkbot.db /data/keys.json'
+  set -e
+  rm -f /data/starkbot.db-wal /data/starkbot.db-shm
+  cp /restore/starkbot-<time>.db /data/starkbot.db
+  if [ -f /restore/keys-<time>.json ]; then cp /restore/keys-<time>.json /data/keys.json; fi
+  chown 10001:10001 /data/starkbot.db && chmod 600 /data/starkbot.db
+  if [ -f /data/keys.json ]; then chown 10001:10001 /data/keys.json && chmod 600 /data/keys.json; fi'
 docker compose start starkbot
 ```
 
-Droplet (as root on the host, where the volume is `/data`): `systemctl stop starkbot`, copy the files the same way into `/data`, `rm -f /data/starkbot.db-wal /data/starkbot.db-shm`, `chown 10001:10001` and `chmod 600` them, `systemctl start starkbot`.
+Droplet (as root on the host, where the volume is `/data`):
 
-Render and Fly.io give no file access to a stopped service's disk: restore there from a [platform snapshot](#platform-snapshots) or [Litestream](#litestream).
+```sh
+systemctl stop starkbot
+rm -f /data/starkbot.db-wal /data/starkbot.db-shm
+cp starkbot-<time>.db /data/starkbot.db
+if [ -f keys-<time>.json ]; then cp keys-<time>.json /data/keys.json; fi
+chown 10001:10001 /data/starkbot.db && chmod 600 /data/starkbot.db
+if [ -f /data/keys.json ]; then chown 10001:10001 /data/keys.json && chmod 600 /data/keys.json; fi
+systemctl start starkbot
+```
 
-- Without `keys.json` in the backup, set `INTEGRATION_ENCRYPTION_KEY` and `SECRET_STORE_ENCRYPTION_KEY` to the values that were in use.
-- The server applies any newer migrations when it starts.
-- With Litestream enabled, also point `LITESTREAM_REPLICA_URL` at a new path (e.g. append `-restored-20261205`), so the restored database starts a fresh replica instead of mixing with the history it was cut from.
+With Litestream enabled, also point `LITESTREAM_REPLICA_URL` at a new path (e.g. append `-restored-20261205`), so the restored database starts a fresh replica instead of mixing with the history it was cut from.
+
+### Restore drop (Render, Fly.io, any host)
+
+Render and Fly.io give no file access to a stopped service's disk. Instead, place the backup at `/data/restore/starkbot.db` while the server runs; the image's entrypoint installs it at the **next start**, before the server opens the database:
+
+- the current `starkbot.db`, its `-wal`/`-shm` and Litestream's local state (`.starkbot.db-litestream`) move to `/data/backups/replaced-<UTC time>/` (kept, never deleted);
+- `/data/restore/starkbot.db` becomes `/data/starkbot.db` (mode 0600); `/data/restore/keys.json`, when present, replaces `keys.json` the same way (the old one goes to the same `replaced-*` directory);
+- the log says `starkbot-entrypoint: installed /data/restore/starkbot.db as /data/starkbot.db; the replaced database is in …`.
+
+Only the server start consumes a drop (`web backup` and other commands ignore it). The files must be owned by uid 10001 (the server's user); the entrypoint refuses to start otherwise and moves nothing. Upload to a temporary name and rename it, keys before the database, so a broken or half-finished upload is never installed. On Render, over [SSH](https://render.com/docs/ssh) (`render ssh srv-…`, or the dashboard's **Connect → SSH** command):
+
+```sh
+# keys first, only if the backup has them:
+ssh srv-<id>@ssh.<region>.render.com 'mkdir -p /data/restore && cat >/data/restore/.keys && mv /data/restore/.keys /data/restore/keys.json' <keys-<time>.json
+ssh srv-<id>@ssh.<region>.render.com 'mkdir -p /data/restore && cat >/data/restore/.upload && mv /data/restore/.upload /data/restore/starkbot.db' <starkbot-<time>.db
+ssh srv-<id>@ssh.<region>.render.com 'id -u; ls -ln /data/restore'   # expect 10001 as the owner
+render restart srv-<id>          # or Manual Deploy; the drop is installed at boot
+```
+
+From an admin download (`GET /api/v3/admin/backup`), unpack the tar first: it holds `starkbot.db` and, with `?include_keys=true`, `keys.json`.
+
+A snapshot already on the disk (a `web backup` file or a [pre-migrate snapshot](#upgrades-and-rollback) under `/data/backups`) needs no upload: `cp /data/backups/<file>.db /data/restore/.upload && mv /data/restore/.upload /data/restore/starkbot.db` in the Render Shell or over SSH, then restart.
+
+On Fly.io, `fly ssh sftp shell` (`put backup.db /tmp/backup.db`) uploads as root, so install it as the `starkbot` user: `fly ssh console -u starkbot -C "sh -c 'mkdir -p /data/restore && cp /tmp/backup.db /data/restore/.upload && mv /data/restore/.upload /data/restore/starkbot.db'"`, then `fly machine restart <machine-id>`.
+
+The restore drop needs an image that has it (this repository from December 2026 on); an older image ignores `/data/restore`.
 
 ### Litestream
 
@@ -219,6 +279,8 @@ Use a dedicated bucket (or prefix) and credentials scoped to it.
 
 At start, when `LITESTREAM_REPLICA_URL` is set, the entrypoint (`deploy/docker/entrypoint.sh`) checks the keys, writes the Litestream configuration, restores `/data/starkbot.db` from the replica **if the file is missing** (`litestream restore -if-db-not-exists -if-replica-exists`: no replica yet is not an error), then runs `litestream replicate -exec /usr/local/bin/web`, which starts the server and replicates continuously. Other commands (`web backup`) run without it. Litestream `0.5.19` is pinned and checksum-verified in the Dockerfile; its defaults apply (1 s sync interval, daily snapshots kept 24 hours).
 
+Monitoring: a failing replica (bad credentials, unreachable endpoint, full bucket) does not stop the server, so watch it. The entrypoint enables Litestream's control socket (`/tmp/litestream.sock`) and passes `LITESTREAM_STATUS_URL=unix:///tmp/litestream.sock` to the server, which reads the last successful replica sync from it (Litestream refreshes it about every second, also when idle). `/health/ready` and `GET /api/v3/admin/storage` report `replication: {enabled, last_sync_at, lag_seconds}` and `replication_stale`, true when the last sync is more than 5 minutes old (or unknown 5 minutes after start). Readiness stays 200 either way; point an uptime monitor's keyword check at `"replication_stale":false`. By hand: `litestream list -socket /tmp/litestream.sock` in the container, and the `level=ERROR` lines in the logs.
+
 Disaster recovery: start a new instance with the same environment on an **empty** `/data` (new disk, new volume, new Machine). It restores the latest replicated state at boot; browser sessions and API keys keep working because they live in the database.
 
 Point-in-time restore, from any machine with the `litestream` CLI and the bucket credentials:
@@ -233,13 +295,20 @@ Then restore `restored.db` as a [snapshot](#restoring-a-snapshot).
 
 ### Platform snapshots
 
-- **Render**: persistent disks are snapshotted automatically (daily); restore one from the service's **Disks** page. A disk snapshot taken while the server runs is crash-consistent, which SQLite in WAL mode recovers from.
+- **Render**: persistent disks are snapshotted automatically (daily, kept 7 days) and restored from the service's **Disks** page. Render's [disk documentation](https://render.com/docs/disks) warns against restoring a snapshot of a disk holding a live database (it may come back corrupted), so treat disk snapshots as a last resort: restore from a `web backup`, pre-migrate snapshot, admin download or Litestream through the [restore drop](#restore-drop-render-flyio-any-host) instead.
 - **DigitalOcean**: volumes are not covered by Droplet backups. Snapshot the volume (`doctl compute volume snapshot <volume-id> --snapshot-name starkbot-$(date +%Y%m%d)`, e.g. from cron) or use Litestream to Spaces. To restore, create a volume from the snapshot (`doctl compute volume create starkbot-restored --snapshot <snapshot-id> --size <GB>GiB`) and re-run the deploy script with `--volume starkbot-restored`: it attaches the volume, stops the app, moves `/data` onto it and starts again. Keep passing `--volume` on later runs; detach the old volume once satisfied (`doctl compute volume-action detach <old-volume-id> <droplet-id>`).
 - **Fly.io**: volumes are snapshotted daily (`snapshot_retention = 14` days in `fly.toml`); `fly volumes snapshots list <volume-id>`. To restore, `fly volumes create starkbot_data --snapshot-id <snapshot-id> --region <region>`, stop the Machine (`fly machine stop <machine-id>`), start a copy on the new volume (`fly machine clone <machine-id> --attach-volume <new-volume-id>:/data`), check it, then `fly machine destroy <machine-id>`. Never run both Machines at once.
 
-## Upgrades
+## Upgrades and rollback
 
-Migrations run at boot and only move forward: take a backup (`web backup --include-keys`) before upgrading, and to go back, restore it with the older image.
+Migrations run at boot and only move forward. Before applying new migrations to a database that already has some, the server writes a pre-migrate snapshot, `/data/backups/pre-migrate-<from>-to-<to>-<UTC time>.db` (0600, the database only, no keys; the newest 3 are kept; skipped with a warning when the disk lacks room for it). Still take your own backup (`web backup --include-keys`) and copy it off the disk before upgrading.
+
+**A rollback cannot cross a migration.** An older image fails at boot on a database migrated by a newer one (images from December 2026 on say "this database was upgraded by a newer starkbot-exa (migration N); restore the pre-migrate snapshot or run a newer image"; older ones fail with "migration N was previously applied but is missing"). So Render's **Rollback** button (or redeploying an older tag anywhere) works only when the deploy being undone added no migration; on a service with a disk the old instance has already stopped, so a failed rollback is downtime. To go back across one:
+
+1. While the newer version still runs, stage the pre-migrate snapshot as a [restore drop](#restore-drop-render-flyio-any-host): `cp /data/backups/pre-migrate-<…>.db /data/restore/.upload && mv /data/restore/.upload /data/restore/starkbot.db` (Render Shell or SSH; Fly `fly ssh console -u starkbot`; Compose `docker compose exec starkbot sh -c '…'`).
+2. Roll back (Render **Rollback**, or deploy the older tag). The older image's entrypoint installs the snapshot before its server starts. Everything written after the upgrade is lost; the newer database is kept under `/data/backups/replaced-<time>/`.
+
+The older image must have the restore drop itself (images built from this repository since December 2026). For anything older, stop the service and restore by hand where the host allows it ([Restoring a snapshot](#restoring-a-snapshot)).
 
 | Target | Upgrade |
 | --- | --- |

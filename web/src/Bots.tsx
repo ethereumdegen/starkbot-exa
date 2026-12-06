@@ -2,13 +2,17 @@ import { useEffect, useId, useState, type CSSProperties } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { z } from 'zod';
 import { api, INSTANCE, native } from './transport';
-import { botListSchema, botSchema, botWorkspaceSchema, leaseReleaseSchema, secretGrantSchema, type BotWorkspace } from './models';
-import { API, ErrorNotice, Loading, useAction, useBotScope, useResource, useWorkspace } from './state';
+import { botListSchema, botSchema, integrationSchema, botWorkspaceSchema, leaseReleaseSchema, secretGrantSchema, type BotWorkspace } from './models';
+import { API, ErrorNotice, instanceEvents, Loading, useAction, useBotScope, useResource, useWorkspace } from './state';
 import './Bots.css';
 
+const integrationListSchema = z.array(integrationSchema);
+
 export function BotPicker() {
-  const { canWrite } = useWorkspace();
-  const bots = useResource(`${API}/bots`, botListSchema, 'instance', INSTANCE);
+  const { canWrite, admin } = useWorkspace();
+  const bots = useResource(`${API}/bots`, botListSchema, 'instance', INSTANCE, undefined, instanceEvents.bots);
+  const integrations = useResource(admin ? `${API}/integrations` : null, integrationListSchema, 'instance', INSTANCE, undefined, instanceEvents.integrations);
+  const modelMissing = !!integrations.data && !integrations.data.some(item => item.kind === 'openai' || item.kind === 'anthropic');
   const [name, setName] = useState('');
   const [color, setColor] = useState('#7c9cff');
   const action = useAction();
@@ -25,6 +29,7 @@ export function BotPicker() {
       <div className="bot-count"><strong>{items.length}</strong><span>{items.length === 1 ? 'bot' : 'bots'}</span></div>
     </header>
     <ErrorNotice message={bots.error || action.error} />
+    {modelMissing && <section className="notice" role="note"><strong>No model provider is connected yet.</strong> Connect a model provider and Buildr in <Link to="/admin/connections">Admin → Connections</Link> so bots can answer and run tools.</section>}
     <Loading loading={bots.loading} />
     {!bots.loading && !bots.error && items.length === 0 && <section className="bot-empty"><div className="bot-empty-mark">✦</div><div><h2>{canWrite ? 'Start with your first bot' : 'No bots yet'}</h2><p>{canWrite ? 'Name it for the kind of work it does. Its agent context is created automatically.' : 'A member or admin can create the first bot.'}</p></div></section>}
     {!!items.length && <section className="bot-section"><div className="section-heading"><div><h2>All bots</h2><p className="muted">Open one to continue its agent conversation.</p></div></div><div className="bot-grid">{items.map(bot => <button className="bot-card" key={bot.id} disabled={action.busy} onClick={() => navigate(`/bots/${bot.id}/agent`, { state: location.state })}>
@@ -40,7 +45,7 @@ export function BotPicker() {
 
 /** Picks the bot whose Agent Chat an action outside a bot (a chat message, a task) uses; selects the first bot until one is chosen. */
 export function BotSelect({ value, onChange, label = 'Bot' }: { value: string; onChange: (botId: string) => void; label?: string }) {
-  const bots = useResource(`${API}/bots`, botListSchema, 'instance', INSTANCE);
+  const bots = useResource(`${API}/bots`, botListSchema, 'instance', INSTANCE, undefined, instanceEvents.bots);
   const first = bots.data?.bots[0]?.id;
   useEffect(() => { if (!value && first) onChange(first); }, [value, first]);
   return <label>{label}<select required value={value} onChange={event => onChange(event.target.value)}>
@@ -51,7 +56,9 @@ export function BotSelect({ value, onChange, label = 'Bot' }: { value: string; o
 
 /** Bot name and color; an admin or the bot's creator (while a member) may change them (the server decides). */
 export function BotSettings({ refresh }: { refresh: () => Promise<void> }) {
-  const { bot, base, manage } = useBotScope();
+  const { bot, base, manage: authority } = useBotScope();
+  // Renaming a bot needs a browser session; desktop API keys are refused, so the form is read-only there.
+  const manage = authority && !native;
   const [name, setName] = useState(bot.name);
   const [color, setColor] = useState(bot.color);
   const [saved, setSaved] = useState(false);
@@ -67,7 +74,7 @@ export function BotSettings({ refresh }: { refresh: () => Promise<void> }) {
     <header className="bot-page-header"><div className="bot-identity"><span className="bot-swatch" style={{ backgroundColor: color }} aria-hidden="true" /><div><div className="eyebrow">Bot settings</div><h1>{bot.name}</h1></div></div></header>
     <ErrorNotice message={action.error} />
     <form className="bot-create-card" onSubmit={event => { event.preventDefault(); void action.run(save); }}>
-      <div><h2>Name and color</h2><p className="muted">Shown in the bot list, the navigation and this bot's pages. Admins and the bot's creator can change them.</p></div>
+      <div><h2>Name and color</h2><p className="muted">Shown in the bot list, the navigation and this bot's pages. Admins and the bot's creator can change them{native ? ' in a browser signed in to this workspace' : ''}.</p></div>
       <div className="bot-create-fields"><label>Name<input required maxLength={100} value={name} disabled={!manage} onChange={event => { setName(event.target.value); setSaved(false); }} /></label><BotColorField value={color} disabled={!manage} onChange={value => { setColor(value); setSaved(false); }} /></div>
       {manage && <button className="primary" disabled={action.busy || !name.trim() || !changed}>Save changes</button>}
       {saved && <p role="status" className="muted">Saved.</p>}

@@ -44,7 +44,9 @@ When both `--url` and `STARKBOT_API_KEY` are given, the profile is not read at a
 
 ## Choosing a bot
 
-Sessions, runs and approvals belong to a bot. Pass `--bot BOT_ID` or set `STARKBOT_BOT_ID`; `starkbot bot list` shows the IDs. Commands that need a bot fail with a hint when none is set. Chat, tasks, `me` and `bot` do not need one.
+Sessions, runs and approvals belong to a bot. Pass `--bot BOT` or set `STARKBOT_BOT_ID`, where `BOT` is the bot's UUID or its exact name (looked up with `GET /api/v3/bots`; a name shared by several bots is an error, so pass the id). An empty value is ignored. `starkbot bot list` shows the bots. Commands that need a bot fail with a hint when none is set. Chat, tasks, `me`, `login` and `bot` do not need one and never resolve it.
+
+`--url`/`STARKBOT_URL` is normalized like the saved profile URL (trailing slash, host case), so `https://Host.example/` uses the profile saved for `https://host.example`.
 
 | Variable | Same as | Purpose |
 | --- | --- | --- |
@@ -72,9 +74,9 @@ Bots are created in the browser at `/bots`.
 | Command | Does |
 | --- | --- |
 | `session new [--title T] [--task-id NOTE] [--provider P --model M] [--no-provision] [--no-write] [--no-shell] [--no-publish] [--no-public-preview]` | Create a session. It requests all five execution permissions unless you opt out; without provider/model it uses the default (OpenAI `gpt-6-luna`). |
-| `session list [--limit N] [--after SESSION]` | Sessions, newest first |
+| `session list [--limit N] [--after SESSION]` | Sessions, newest first; a full page prints `Next cursor: ID (use --after)` on stderr |
 | `session show SESSION` | One session |
-| `session runs SESSION` | All runs (paged through) |
+| `session runs SESSION` | All runs, newest first (paged through with `x-next-cursor`) |
 | `session messages SESSION` | All messages (paged through) |
 | `session rename SESSION TITLE` | Rename |
 | `session configure SESSION --provider P --model M` | Change the model before the first message |
@@ -95,7 +97,7 @@ Bots are created in the browser at `/bots`.
 | `steer RUN MESSAGE` | Add guidance to the running turn |
 | `cancel RUN` | Cancel; remote processes may keep running |
 | `reconcile RUN` | Check known remote jobs and settle unconfirmed writes of a paused or ended run; never relaunches anything |
-| `approvals RUN` | The run's approval requests |
+| `approvals RUN [--pending]` | All the run's approval requests (paged through); `--pending` only unresolved ones |
 | `approve APPROVAL [--reject]` | Approve (or deny) |
 | `diff SESSION` | `git diff` of the session's checkout |
 
@@ -133,7 +135,17 @@ starkbot reconcile RUN_ID
 - **Terminal:** model text prints as it streams; other events print to stderr as `[kind #id] data`. Control characters in model text are stripped so a prompt-injected reply cannot emit terminal escape sequences.
 - **Piped, or `--json`:** one JSON event per line (NDJSON) on stdout: `{id, run_id, kind, data, created_at}`.
 
-Disconnecting is not cancelling. The stream reconnects from the last event ID by itself; to resume later, pass that ID as `--after`. The command exits when the run is finished or awaiting input, judged from the stored run status rather than the socket closing; before exiting it replays any events it missed from the stored trace. A failed run exits nonzero with its error. Ctrl-C stops watching only.
+Disconnecting is not cancelling. The stream reconnects from the last event ID by itself; to resume later, pass that ID as `--after`. The command exits when the run is finished or awaiting input, judged from the stored run status rather than the socket closing; before exiting it replays any events it missed from the stored trace. Ctrl-C stops watching only (the run keeps going).
+
+| Exit code | When |
+| --- | --- |
+| 0 | The run succeeded or is awaiting input |
+| 1 | Any other error (request failed, stream refused) |
+| 3 | The run failed (its error is printed) |
+| 4 | The run was cancelled |
+| 130 | Interrupted with Ctrl-C |
+
+`task boards` also prints the next-cursor hint. `login --device` keeps polling through network errors, 5xx and 429 until the code expires; if the approved key then can't be verified it is not saved, and the error names its key id so you can revoke it under **Account → API keys**.
 
 ## Desktop shell
 

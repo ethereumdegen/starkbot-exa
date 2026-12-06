@@ -578,7 +578,7 @@ async fn resolve_session_state(
                     .fetch_optional(&mut *tx)
                     .await?
                     .ok_or_else(|| {
-                        ApiError::unavailable(
+                        ApiError::precondition(
                             "run Buildr funding is revoked or changed; reconnecting cannot replace historical funding",
                         )
                     })?,
@@ -593,7 +593,7 @@ async fn resolve_session_state(
                     .bind(session.provider.as_deref())
                     .fetch_optional(&mut *tx)
                     .await?
-                    .ok_or_else(|| ApiError::unavailable("run provider funding is missing, revoked or changed"))?,
+                    .ok_or_else(|| ApiError::precondition("run provider funding is missing, revoked or changed"))?,
             )
         } else {
             None
@@ -610,7 +610,7 @@ async fn resolve_session_state(
                     .fetch_optional(&mut *tx)
                     .await?
                     .ok_or_else(|| {
-                        ApiError::unavailable("provider connection is missing; an administrator must connect a provider key")
+                        ApiError::precondition("provider connection is missing; an administrator must connect a provider key")
                     })?,
             )
         } else {
@@ -620,22 +620,18 @@ async fn resolve_session_state(
     };
     tx.commit().await?;
     if !require_provider && buildr.is_none() {
-        return Err(ApiError::unavailable(
+        return Err(ApiError::precondition(
             "connect a Buildr integration in Settings before using remote workspaces or coding tools",
         ));
     }
     let mut scoped = scoped_connections(state, session.provider.as_deref(), buildr.as_ref(), provider.as_ref())?;
-    if let Some(run_id) = run_id {
-        // Secrets Store values the run already injected rejoin its redaction set.
-        let mut tx = state.db.read().await?;
-        let values = crate::secret_use::run_values(state, &mut tx, run_id).await.map_err(|e| ApiError::unavailable(e.to_string()))?;
-        tx.commit().await?;
-        if !values.is_empty() {
-            let mut config = (*scoped.config).clone();
-            config.secrets.extend(values);
-            scoped.config = Arc::new(config);
-        }
-    }
+    // Every Secrets Store value granted to the bot, or ever injected by one of its runs,
+    // joins the redaction set: a value left in the workspace by an earlier run is scrubbed
+    // from this run's results and from API output alike.
+    let mut tx = state.db.read().await?;
+    let values = crate::secret_use::bot_values(state, &mut tx, session.bot_id).await.map_err(|e| ApiError::unavailable(e.to_string()))?;
+    tx.commit().await?;
+    scoped.config = crate::secret_use::with_values(&scoped.config, values);
     Ok(scoped)
 }
 

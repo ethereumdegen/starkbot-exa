@@ -2,8 +2,10 @@
 //! drives the agent with the run's pinned connections, and records the outcome
 //! ([`scheduler::finish`]). While a run executes, [`scheduler::heartbeat`] renews the
 //! lease in its own small write transactions; the runtime never holds a write
-//! transaction across a model or Buildr request, so renewal is never starved. On server
-//! shutdown the lease is released ([`scheduler::release`]) and the run stays recoverable.
+//! transaction across a model or Buildr request, so renewal is never starved. A run whose
+//! lease was lost is recorded `failed` ([`scheduler::fail_lost_lease`]). On server
+//! shutdown the lease is released ([`scheduler::release`]) and the run stays recoverable;
+//! [`drain`] waits for that, then closes the database.
 use crate::{
     AppState,
     db,
@@ -45,6 +47,24 @@ pub fn start(state: AppState) {
         }
         state.scheduler_done.cancel();
     });
+}
+/// How long shutdown waits for the run worker to stop (it releases the lease of a run it
+/// was driving); within Render's 30-second stop window.
+pub const DRAIN_WAIT: Duration = Duration::from_secs(25);
+
+/// Server shutdown after HTTP has drained: cancels `state.shutdown` (if not yet), waits up
+/// to `wait` for the run worker to stop, then closes both pools so the WAL is
+/// checkpointed and removed. `false` when the worker did not stop in time.
+pub async fn drain(state: &AppState, wait: Duration) -> bool {
+    state.shutdown.cancel();
+    let stopped = tokio::time::timeout(wait, state.scheduler_done.cancelled()).await.is_ok();
+    if !stopped {
+        tracing::warn!(seconds = wait.as_secs(), "run worker did not stop in time; its lease expires on its own");
+    }
+    if tokio::time::timeout(Duration::from_secs(5), state.db.close()).await.is_err() {
+        tracing::warn!("database connections still in use after 5s; exiting without a final checkpoint");
+    }
+    stopped
 }
 /// How long a run that exceeded its wall-clock limit gets to observe cancellation (tools
 /// stop observing remote jobs promptly and report honestly) before the worker abandons it.
@@ -105,10 +125,18 @@ pub async fn drive(state: AppState, session: starkbot_core::Session, fence: Fenc
     // error are redacted with the run's set, including secrets it injected.
     let finalization = if state.shutdown.is_cancelled() {
         Ok(())
+    } else if heartbeat.reason() == Some(scheduler::Stop::LeaseLost) {
+        scheduler::fail_lost_lease(&state, session.id, &fence).await.map(drop)
     } else {
         let mut finishing = state.clone();
         finishing.config = runtime.config();
-        finish(&finishing, session.id, &fence, outcome, over_budget).await
+        match finish(&finishing, session.id, &fence, outcome, over_budget).await {
+            // The lease expired between the last renewal and the final commit.
+            Err(error) if error.to_string().contains("execution lease lost") => {
+                scheduler::fail_lost_lease(&state, session.id, &fence).await.map(drop)
+            }
+            other => other,
+        }
     };
     heartbeat.stop().await;
     // Shutdown leaves running work recoverable; uncertain in-flight mutations are inspected before replay.

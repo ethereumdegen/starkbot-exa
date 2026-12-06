@@ -4,10 +4,15 @@
 //! upgrade (`SQLITE_BUSY`). Never hold a write transaction across network I/O, and never
 //! open a second write transaction (or call futureauth) while holding one: the writer has
 //! exactly one connection, so that waits until the acquire timeout.
-use anyhow::Context;
+//!
+//! Commits are durable across a host crash (`synchronous=FULL`), the WAL is truncated
+//! back to [`JOURNAL_SIZE_LIMIT`] after checkpoints, and a writer connection that SQLite
+//! left outside the transaction sqlx believes is open (an automatic rollback after
+//! `SQLITE_FULL` or `SQLITE_IOERR`) is replaced instead of refusing every later write.
+use anyhow::{Context, bail};
 use chrono::{DateTime, SecondsFormat, Utc};
 use sqlx::{
-    Row, Sqlite, SqlitePool, Transaction,
+    Connection, Row, Sqlite, SqliteConnection, SqlitePool, Transaction,
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow, SqliteSynchronous},
 };
 use std::{path::Path, time::Duration};
@@ -20,6 +25,10 @@ pub const INSTANCE: Uuid = Uuid::nil();
 /// How long a writer waits for the single write connection.
 const WRITE_ACQUIRE: Duration = Duration::from_secs(30);
 const READ_CONNECTIONS: u32 = 8;
+/// The WAL is truncated to this size after a checkpoint (`PRAGMA journal_size_limit`).
+pub const JOURNAL_SIZE_LIMIT: u64 = 64 * 1024 * 1024;
+/// Pre-migration snapshots kept in `${DATA_DIR}/backups`.
+pub const PRE_MIGRATE_KEEP: usize = 3;
 
 pub type Tx = Transaction<'static, Sqlite>;
 
@@ -33,27 +42,30 @@ fn options(path: &Path) -> SqliteConnectOptions {
     SqliteConnectOptions::new()
         .filename(path)
         .journal_mode(SqliteJournalMode::Wal)
-        .synchronous(SqliteSynchronous::Normal)
+        .synchronous(SqliteSynchronous::Full)
         .foreign_keys(true)
         .busy_timeout(Duration::from_secs(5))
+        .pragma("journal_size_limit", JOURNAL_SIZE_LIMIT.to_string())
 }
 
 impl Db {
-    /// Opens (creating when missing) `${data_dir}/starkbot.db` and applies migrations.
+    /// Opens (creating when missing) `${data_dir}/starkbot.db` and applies migrations
+    /// (after a snapshot when the database already has data, see [`migrate`]).
     pub async fn open(data_dir: &Path) -> anyhow::Result<Self> {
         std::fs::create_dir_all(data_dir)
             .with_context(|| format!("creating DATA_DIR {}", data_dir.display()))?;
         let path = data_dir.join(DATABASE_FILE);
+        migrate(data_dir, &path).await?;
         let writer = SqlitePoolOptions::new()
             .max_connections(1)
             .min_connections(1)
             .acquire_timeout(WRITE_ACQUIRE)
             .idle_timeout(None)
             .max_lifetime(None)
-            .connect_with(options(&path).create_if_missing(true))
+            .before_acquire(|connection, _| Box::pin(async move { Ok(writer_usable(connection)) }))
+            .connect_with(options(&path))
             .await
             .with_context(|| format!("opening {}", path.display()))?;
-        MIGRATOR.run(&writer).await.context("applying database migrations")?;
         let reader = SqlitePoolOptions::new()
             .max_connections(READ_CONNECTIONS)
             .min_connections(0)
@@ -71,6 +83,113 @@ impl Db {
     pub async fn read(&self) -> sqlx::Result<Tx> {
         self.reader.begin().await
     }
+    /// Closes the readers, then the writer: the last connection to close checkpoints the
+    /// WAL and removes the `-wal` and `-shm` files. Waits for checked-out connections.
+    pub async fn close(&self) {
+        self.reader.close().await;
+        self.writer.close().await;
+    }
+}
+
+/// Checked (after the pool's ping, which runs any rollback a dropped transaction queued)
+/// each time the writer is handed out. On `SQLITE_FULL`/`SQLITE_IOERR` SQLite rolls the
+/// transaction back itself, sqlx's own ROLLBACK then fails and its transaction depth stays
+/// at 1, so every later `BEGIN` would be refused until a restart. Such a connection is
+/// closed and a fresh one opened.
+fn writer_usable(connection: &mut SqliteConnection) -> bool {
+    let usable = !connection.is_in_transaction();
+    if !usable {
+        tracing::warn!("replacing the database writer connection: it was left inside a failed transaction (disk full or I/O error)");
+    }
+    usable
+}
+
+/// Applies pending migrations on a dedicated connection with foreign keys off (so a
+/// migration may rebuild a referenced table), then requires `PRAGMA foreign_key_check`
+/// to be clean. Refuses a database migrated by a newer build. Before migrating a
+/// database that already has data, snapshots it to
+/// `${DATA_DIR}/backups/pre-migrate-<from>-to-<to>-<time>.db` when the disk has room.
+async fn migrate(data_dir: &Path, path: &Path) -> anyhow::Result<()> {
+    let mut connection = SqliteConnection::connect_with(&options(path).create_if_missing(true).foreign_keys(false))
+        .await
+        .with_context(|| format!("opening {}", path.display()))?;
+    let result = migrate_on(&mut connection, data_dir).await;
+    let _ = connection.close().await;
+    result
+}
+
+async fn migrate_on(connection: &mut SqliteConnection, data_dir: &Path) -> anyhow::Result<()> {
+    let tracked: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='_sqlx_migrations')")
+        .fetch_one(&mut *connection)
+        .await?;
+    let applied: Vec<i64> = if tracked {
+        sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version").fetch_all(&mut *connection).await?
+    } else {
+        Vec::new()
+    };
+    let known: Vec<i64> = MIGRATOR.iter().map(|migration| migration.version).collect();
+    if let Some(newer) = applied.iter().copied().filter(|version| !known.contains(version)).max() {
+        bail!(
+            "this database was upgraded by a newer starkbot-exa (migration {newer}; this build knows up to {}); restore the pre-migrate snapshot from {} or run a newer image",
+            known.iter().max().copied().unwrap_or(0),
+            data_dir.join(crate::backup::BACKUPS_DIR).display()
+        );
+    }
+    let pending: Vec<i64> = known.iter().copied().filter(|version| !applied.contains(version)).collect();
+    if let (Some(from), Some(to)) = (applied.iter().max(), pending.iter().max()) {
+        pre_migrate_snapshot(connection, data_dir, *from, *to).await;
+    }
+    MIGRATOR.run(&mut *connection).await.context("applying database migrations")?;
+    let violations = sqlx::query("PRAGMA foreign_key_check").fetch_all(&mut *connection).await?;
+    if let Some(first) = violations.first() {
+        bail!(
+            "database migrations left {} foreign key violation(s), first in table {}",
+            violations.len(),
+            first.try_get::<String, _>(0).unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
+/// Best effort: a failed or skipped snapshot is logged and migration continues.
+async fn pre_migrate_snapshot(connection: &mut SqliteConnection, data_dir: &Path, from: i64, to: i64) {
+    let dir = data_dir.join(crate::backup::BACKUPS_DIR);
+    let result = async {
+        crate::backup::create_private_dir(&dir)?;
+        let (room, need, free) = crate::storage::room_for_snapshot(data_dir, &dir)?;
+        if !room {
+            tracing::warn!(need_bytes = need, free_bytes = free, "not enough free disk space for a pre-migration snapshot; migrating without one");
+            return Ok(None);
+        }
+        let dest = dir.join(format!("pre-migrate-{from}-to-{to}-{}.db", Utc::now().format("%Y%m%dT%H%M%S%.3fZ")));
+        crate::backup::snapshot(&mut *connection, &dest).await?;
+        prune_pre_migrate(&dir, PRE_MIGRATE_KEEP)?;
+        Ok::<_, anyhow::Error>(Some(dest))
+    }
+    .await;
+    match result {
+        Ok(Some(dest)) => tracing::info!(snapshot=%dest.display(), from, to, "snapshot taken before migrating the database"),
+        Ok(None) => {}
+        Err(error) => tracing::warn!(error=%format!("{error:#}"), "pre-migration snapshot failed; migrating without one"),
+    }
+}
+
+/// Keeps the newest `keep` `pre-migrate-*.db` files (by the time in their name).
+fn prune_pre_migrate(dir: &Path, keep: usize) -> anyhow::Result<()> {
+    let mut snapshots: Vec<(String, std::path::PathBuf)> = std::fs::read_dir(dir)?
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let stem = name.strip_prefix("pre-migrate-")?.strip_suffix(".db")?;
+            Some((stem.rsplit('-').next()?.to_owned(), entry.path()))
+        })
+        .collect();
+    snapshots.sort();
+    let excess = snapshots.len().saturating_sub(keep);
+    for (_, path) in snapshots.into_iter().take(excess) {
+        std::fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
+    }
+    Ok(())
 }
 
 /// The canonical timestamp text: RFC 3339 UTC, six fractional digits, `Z`.
@@ -313,5 +432,152 @@ pub(crate) mod tests {
             .execute(&db.writer).await;
         assert!(integrity.is_ok(), "{integrity:?}");
         assert!(fts_query("   ").is_none());
+    }
+
+    #[tokio::test]
+    async fn writer_is_durable_and_bounds_the_wal() {
+        let dir = TempDir::new();
+        let db = Db::open(&dir.0).await.unwrap();
+        let synchronous: i64 = sqlx::query_scalar("PRAGMA synchronous").fetch_one(&db.writer).await.unwrap();
+        assert_eq!(synchronous, 2, "FULL: a commit survives a host crash");
+        let limit: i64 = sqlx::query_scalar("PRAGMA journal_size_limit").fetch_one(&db.writer).await.unwrap();
+        assert_eq!(limit, JOURNAL_SIZE_LIMIT as i64);
+    }
+
+    async fn write_marker(db: &Db, value: &str) -> sqlx::Result<()> {
+        let mut tx = db.write().await?;
+        sqlx::query("UPDATE settings SET updated_at=$1").bind(value).execute(&mut *tx).await?;
+        tx.commit().await
+    }
+
+    #[tokio::test]
+    async fn writes_recover_without_a_restart_after_sqlite_ends_a_transaction_itself() {
+        let dir = TempDir::new();
+        let db = Db::open(&dir.0).await.unwrap();
+        // SQLite rolled the transaction back on its own (as on SQLITE_FULL or SQLITE_IOERR):
+        // sqlx's ROLLBACK then fails and its transaction depth stays at 1.
+        let mut tx = db.write().await.unwrap();
+        sqlx::query("ROLLBACK").execute(&mut *tx).await.unwrap();
+        drop(tx);
+        write_marker(&db, "after-forced-rollback").await.expect("the stuck writer connection is replaced");
+
+        // A real SQLITE_FULL: this connection may not grow the file past two more pages.
+        let mut tx = db.write().await.unwrap();
+        let pages: i64 = sqlx::query_scalar("PRAGMA page_count").fetch_one(&mut *tx).await.unwrap();
+        sqlx::query(&format!("PRAGMA max_page_count={}", pages + 2)).execute(&mut *tx).await.unwrap();
+        let error = sqlx::query("INSERT INTO audit_log(action,resource_id,data,created_at) VALUES('fill','r',json_object('pad',$1),'t')")
+            .bind("x".repeat(1 << 20))
+            .execute(&mut *tx)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("full"), "{error}");
+        drop(tx);
+        // Space is available again (the cap was per connection): writes work at once.
+        for attempt in 0..3 {
+            write_marker(&db, &format!("after-full-{attempt}")).await.expect("writes recover after SQLITE_FULL");
+        }
+        let marker: String = sqlx::query_scalar("SELECT updated_at FROM settings").fetch_one(&db.reader).await.unwrap();
+        assert_eq!(marker, "after-full-2");
+    }
+
+    /// A database migrated up to `version` only, as an older build left it.
+    async fn database_at(dir: &Path, version: i64) -> SqlitePool {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options(&dir.join(DATABASE_FILE)).create_if_missing(true))
+            .await
+            .unwrap();
+        let older = sqlx::migrate::Migrator {
+            migrations: std::borrow::Cow::Owned(MIGRATOR.iter().filter(|m| m.version <= version).cloned().collect()),
+            ..sqlx::migrate::Migrator::DEFAULT
+        };
+        older.run(&pool).await.unwrap();
+        pool
+    }
+    fn pre_migrate_files(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir.join(crate::backup::BACKUPS_DIR))
+            .map(|entries| entries.filter_map(|e| e.ok()?.file_name().into_string().ok()).filter(|n| n.starts_with("pre-migrate-")).collect())
+            .unwrap_or_default();
+        names.sort();
+        names
+    }
+
+    #[tokio::test]
+    async fn upgrading_a_populated_database_snapshots_it_first_and_keeps_its_secrets() {
+        let dir = TempDir::new();
+        let pool = database_at(&dir.0, 3).await;
+        let now = ts(now());
+        for sql in [
+            "INSERT INTO users(id,futureauth_user_id,email,display_name,role,created_at) VALUES('u','fa','a@example.com','A','admin',$1)",
+            "INSERT INTO secret_vaults(id,owner_user_id,created_at,updated_at) VALUES('v','u',$1,$1)",
+            "INSERT INTO secret_entries(id,vault_id,name,ciphertext,created_by,created_at,updated_at,revoked_at) VALUES('s1','v','TOKEN','c1','u',$1,$1,$1)",
+            "INSERT INTO secret_entries(id,vault_id,name,ciphertext,created_by,created_at,updated_at) VALUES('s2','v','OTHER','c2','u',$1,$1)",
+            "INSERT INTO secret_access_audit(id,vault_id,secret_id,user_id,operation,created_at) VALUES('a1','v','s1','u','use',$1)",
+        ] {
+            sqlx::query(sql).bind(&now).execute(&pool).await.unwrap();
+        }
+        pool.close().await;
+        let backups = dir.0.join(crate::backup::BACKUPS_DIR);
+        std::fs::create_dir_all(&backups).unwrap();
+        for stamp in ["20200101T000000.000Z", "20210101T000000.000Z", "20220101T000000.000Z"] {
+            std::fs::write(backups.join(format!("pre-migrate-1-to-2-{stamp}.db")), b"old").unwrap();
+        }
+
+        let db = Db::open(&dir.0).await.unwrap();
+        let snapshots = pre_migrate_files(&dir.0);
+        assert_eq!(snapshots.len(), PRE_MIGRATE_KEEP, "{snapshots:?}");
+        assert!(!snapshots.iter().any(|n| n.contains("20200101")), "the oldest is removed: {snapshots:?}");
+        let taken = snapshots.iter().find(|n| n.starts_with("pre-migrate-3-to-")).expect("a snapshot of the old database");
+        let snapshot = SqlitePoolOptions::new()
+            .connect_with(SqliteConnectOptions::new().filename(backups.join(taken)).read_only(true))
+            .await
+            .unwrap();
+        let version: i64 = sqlx::query_scalar("SELECT max(version) FROM _sqlx_migrations").fetch_one(&snapshot).await.unwrap();
+        let secrets: i64 = sqlx::query_scalar("SELECT count(*) FROM secret_entries").fetch_one(&snapshot).await.unwrap();
+        assert_eq!((version, secrets), (3, 2), "the snapshot is the database before migrating");
+        snapshot.close().await;
+
+        // The rebuilt table kept every row and its audit reference.
+        let rows: Vec<(String, String, Option<String>)> = sqlx::query_as("SELECT id,name,revoked_at FROM secret_entries ORDER BY id").fetch_all(&db.reader).await.unwrap();
+        assert_eq!(rows, [("s1".into(), "TOKEN".into(), Some(now.clone())), ("s2".into(), "OTHER".into(), None)]);
+        let audited: String = sqlx::query_scalar("SELECT e.name FROM secret_access_audit a JOIN secret_entries e ON e.id=a.secret_id").fetch_one(&db.reader).await.unwrap();
+        assert_eq!(audited, "TOKEN");
+        // Names are unique among live entries only.
+        let insert = "INSERT INTO secret_entries(id,vault_id,name,ciphertext,created_by,created_at,updated_at) VALUES($1,'v',$2,'c','u',$3,$3)";
+        sqlx::query(insert).bind("s3").bind("TOKEN").bind(&now).execute(&db.writer).await.expect("a revoked name is reusable");
+        assert!(sqlx::query(insert).bind("s4").bind("OTHER").bind(&now).execute(&db.writer).await.is_err(), "live names stay unique");
+        let keys: i64 = sqlx::query_scalar("PRAGMA foreign_keys").fetch_one(&db.writer).await.unwrap();
+        assert_eq!(keys, 1, "the server's connections enforce foreign keys");
+        drop(db);
+        // Reopening applies nothing and takes no snapshot.
+        Db::open(&dir.0).await.unwrap();
+        assert_eq!(pre_migrate_files(&dir.0), snapshots);
+
+        // Without room for a snapshot, the migration still runs (with a warning).
+        let tight = TempDir::new();
+        database_at(&tight.0, 3).await.close().await;
+        crate::storage::tests::set_disk(&tight.0, crate::storage::Disk { free: 0, total: 1 << 30 });
+        let db = Db::open(&tight.0).await.unwrap();
+        assert!(pre_migrate_files(&tight.0).is_empty());
+        let applied: i64 = sqlx::query_scalar("SELECT max(version) FROM _sqlx_migrations").fetch_one(&db.reader).await.unwrap();
+        assert_eq!(applied, MIGRATOR.iter().map(|m| m.version).max().unwrap());
+        // A fresh database has nothing to snapshot.
+        let fresh = TempDir::new();
+        Db::open(&fresh.0).await.unwrap();
+        assert!(pre_migrate_files(&fresh.0).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_database_from_a_newer_build_is_refused_with_a_clear_message() {
+        let dir = TempDir::new();
+        let db = Db::open(&dir.0).await.unwrap();
+        sqlx::query("INSERT INTO _sqlx_migrations(version,description,success,checksum,execution_time) VALUES(99,'future',1,x'00',0)")
+            .execute(&db.writer)
+            .await
+            .unwrap();
+        db.close().await;
+        let error = Db::open(&dir.0).await.unwrap_err().to_string();
+        assert!(error.starts_with("this database was upgraded by a newer starkbot-exa (migration 99"), "{error}");
+        assert!(error.contains("restore the pre-migrate snapshot") && error.contains("or run a newer image"), "{error}");
     }
 }

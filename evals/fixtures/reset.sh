@@ -15,6 +15,12 @@
 #
 #   sh evals/fixtures/reset.sh                 reset (and create) both repositories
 #   sh evals/fixtures/reset.sh --print-repos   only check that both exist; change nothing
+#   sh evals/fixtures/reset.sh --adopt         mark existing repositories as fixtures, then reset
+#
+# An existing repository is reset only if its description carries the fixture
+# marker (set when this script creates it, or by --adopt). Resets for one owner
+# are serialized by a lock directory in $TMPDIR: a second reset waits up to
+# $STARKBOT_EVAL_RESET_LOCK_WAIT seconds (default 900) for the first.
 #
 # Needs git and an authenticated gh with push access (and repository creation
 # for the first run). Progress goes to stderr; stdout is KEY=VALUE facts for the
@@ -26,15 +32,21 @@ APP=starkbot-eval-app
 LIB=starkbot-eval-lib
 REVIEW_BRANCH=eval/review-fixture
 REVIEW_TITLE="Add --min-total filter to the order report"
+MARKER="starkbot eval fixture"
+DESCRIPTION="$MARKER; main is reset by starkbot-exa evals/fixtures/reset.sh"
 
-case ${1:-} in
-'') print_only=false ;;
---print-repos) print_only=true ;;
-*)
-	echo "usage: $0 [--print-repos]" >&2
-	exit 2
-	;;
-esac
+print_only=false
+adopt=false
+for arg in "$@"; do
+	case $arg in
+	--print-repos) print_only=true ;;
+	--adopt) adopt=true ;;
+	*)
+		echo "usage: $0 [--print-repos | --adopt]" >&2
+		exit 2
+		;;
+	esac
+done
 
 log() { printf 'reset: %s\n' "$*" >&2; }
 
@@ -48,7 +60,33 @@ fi
 
 here=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d "${TMPDIR:-/tmp}/starkbot-eval-reset.XXXXXX")
-trap 'rm -rf "$work"' EXIT
+lock="${TMPDIR:-/tmp}/starkbot-eval-reset-$OWNER.lock"
+locked=false
+trap 'rm -rf "$work"; if $locked; then rm -rf "$lock"; fi' EXIT
+trap 'exit 130' INT TERM
+
+# Serialize resets for $OWNER: mkdir is atomic. A lock whose holder is gone is stale.
+take_lock() {
+	waited=0
+	limit=${STARKBOT_EVAL_RESET_LOCK_WAIT:-900}
+	until mkdir "$lock" 2>/dev/null; do
+		holder=$(cat "$lock/pid" 2>/dev/null || true)
+		if [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; then
+			log "removing stale lock of exited reset $holder"
+			rm -rf "$lock"
+			continue
+		fi
+		if [ "$waited" -ge "$limit" ]; then
+			log "another reset for $OWNER (pid ${holder:-unknown}) still holds $lock after ${limit}s"
+			exit 1
+		fi
+		[ "$waited" -eq 0 ] && log "waiting for another reset for $OWNER (pid ${holder:-unknown})"
+		sleep 1
+		waited=$((waited + 1))
+	done
+	locked=true
+	echo $$ >"$lock/pid"
+}
 # gh must not pick up a local repository from the caller's directory.
 cd "$work"
 
@@ -58,17 +96,27 @@ g() {
 }
 
 # Create $OWNER/$1 as a private repository unless it exists (fail with --print-repos).
+# An existing one must carry the fixture marker (or be adopted with --adopt).
 ensure_repo() {
 	slug=$OWNER/$1
 	if gh repo view "$slug" --json name >/dev/null 2>&1; then
-		return
+		description=$(gh repo view "$slug" --json description --jq .description)
+		case $description in
+		*"$MARKER"*) return ;;
+		esac
+		if $adopt && ! $print_only; then
+			gh repo edit "$slug" --description "$DESCRIPTION" >/dev/null
+			log "$slug: adopted as an eval fixture"
+			return
+		fi
+		log "$slug exists but is not a starkbot eval fixture (its description lacks \"$MARKER\"); refusing to reset it. Pass --adopt to mark it as one."
+		exit 1
 	fi
 	if $print_only; then
 		log "$slug does not exist; run sh evals/fixtures/reset.sh once to create it"
 		exit 1
 	fi
-	gh repo create "$slug" --private \
-		--description "starkbot eval fixture; main is reset by starkbot-exa evals/fixtures/reset.sh" >/dev/null
+	gh repo create "$slug" --private --description "$DESCRIPTION" >/dev/null
 	log "$slug: created private repository (give the Buildr GitHub App access to it)"
 }
 
@@ -146,6 +194,9 @@ recreate_review_pr() {
 	echo "review_pr_url=$url"
 }
 
+if ! $print_only; then
+	take_lock
+fi
 ensure_repo "$LIB"
 ensure_repo "$APP"
 echo "lib_repo=$OWNER/$LIB"

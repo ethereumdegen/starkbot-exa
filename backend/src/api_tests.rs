@@ -268,3 +268,42 @@ async fn eval_runs_belong_to_a_bot_and_stale_runs_are_abandoned() {
     let (status, _) = x.api("PUT", &format!("{evals}/{}", finished["id"].as_str().unwrap()), admin, Some(json!({"status":"passed","results":results}))).await;
     assert_eq!(status, StatusCode::CONFLICT, "finished runs are immutable");
 }
+
+#[tokio::test]
+async fn runs_page_with_next_cursor_and_approvals_filter_pending() {
+    let x = Exec::new().await;
+    let admin = Auth::Browser(&x.admin);
+    let bot = x.bot;
+    let session = x.ok("POST", &format!("/api/v3/bots/{bot}/sessions"), admin, Some(json!({"provider":"openai","model":"test-model"})), StatusCode::CREATED).await;
+    let s = id(&session, "id");
+    let base = format!("/api/v3/bots/{bot}/sessions/{s}");
+    x.exec("UPDATE sessions SET mode='plan' WHERE id=$1", &[&s.to_string()]).await;
+    let first = id(&x.ok("POST", &format!("{base}/messages"), admin, Some(json!({"message":"one"})), StatusCode::ACCEPTED).await, "run_id");
+    x.pause_for_approval(s, first, &call("plan_p", "propose_plan", json!({"title":"T","body":"b"}))).await;
+    let approvals = format!("/api/v3/bots/{bot}/runs/{first}/approvals");
+    let pending = x.ok("GET", &format!("{approvals}?status=pending"), admin, None, StatusCode::OK).await;
+    assert_eq!(pending.as_array().unwrap().len(), 1);
+    let (_, headers, _) = x.f.call("GET", &format!("{approvals}?limit=1"), admin, None).await;
+    assert!(headers.get("x-next-cursor").is_some(), "a full approvals page has a cursor");
+    x.exec("UPDATE approvals SET status='denied' WHERE run_id=$1", &[&first.to_string()]).await;
+    assert_eq!(x.ok("GET", &format!("{approvals}?status=pending"), admin, None, StatusCode::OK).await, json!([]));
+    assert_eq!(x.ok("GET", &approvals, admin, None, StatusCode::OK).await.as_array().unwrap().len(), 1);
+    x.ok("GET", &format!("{approvals}?status=approved"), admin, None, StatusCode::BAD_REQUEST).await;
+
+    x.ok("POST", &format!("/api/v3/bots/{bot}/runs/{first}/cancel"), admin, None, StatusCode::OK).await;
+    x.exec("UPDATE sessions SET mode='default' WHERE id=$1", &[&s.to_string()]).await;
+    let second = id(&x.ok("POST", &format!("{base}/messages"), admin, Some(json!({"message":"two"})), StatusCode::ACCEPTED).await, "run_id");
+    let mut seen = Vec::new();
+    let mut path = format!("{base}/runs?limit=1");
+    loop {
+        let (status, headers, body) = x.f.call("GET", &path, admin, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        seen.extend(body.as_array().unwrap().iter().map(|run| id(run, "id")));
+        let Some(cursor) = headers.get("x-next-cursor") else { break };
+        path = format!("{base}/runs?limit=1&after={}", cursor.to_str().unwrap());
+        assert!(seen.len() <= 2, "paging terminates");
+    }
+    assert_eq!(seen, [second, first], "every run, newest first, across pages");
+    let (_, headers, _) = x.f.call("GET", &format!("{base}/runs"), admin, None).await;
+    assert!(headers.get("x-next-cursor").is_none(), "a partial page is the last");
+}

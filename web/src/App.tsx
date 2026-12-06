@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { BrowserRouter, Link, Navigate, NavLink, Route, Routes, useLocation, useNavigate, useParams } from 'react-router-dom';
 import { z } from 'zod';
-import { ApiError, api, disconnect, errorText, native, nativeConnect, setCsrf } from './transport';
+import { ApiError, api, disconnect, errorText, native, nativeConnect, setCsrf, setSession, setSessionHandlers } from './transport';
 import { meSchema, botSchema, type Bot, type Me } from './models';
 import { API, BotProvider, ErrorNotice, Loading, WorkspaceConnection, WorkspaceProvider, useAction, useDialogFocus, useMobileNavigation, useResource, useWorkspace } from './state';
 import { ChatPage } from './Chat';
@@ -27,14 +27,31 @@ function IdentityApp() {
     update();viewport?.addEventListener('resize',update);viewport?.addEventListener('scroll',update);window.addEventListener('resize',update);
     return()=>{cancelAnimationFrame(frame);viewport?.removeEventListener('resize',update);viewport?.removeEventListener('scroll',update);window.removeEventListener('resize',update);root.style.removeProperty('--app-viewport-height');root.style.removeProperty('--app-viewport-top');};
   },[]);
-  const refresh=useCallback(async()=>{try{const identity=await api(`${API}/me`,'GET',undefined,undefined,meSchema);setCsrf(identity.csrf_token||undefined);setMe(identity);setError('');}catch(reason){setMe(null);setCsrf(undefined);setError(reason instanceof ApiError&&reason.status===401?'':errorText(reason));}finally{setLoading(false);}},[]);
+  const navigate=useNavigate();const location=useLocation();const here=useRef('');here.current=location.pathname+location.search;
+  const retry=useRef<{timer?:number;attempt:number}>({attempt:0});
+  // Only a 401 signs the tab out; any other `/me` failure keeps the workspace (and unsent drafts) and retries.
+  const refresh=useCallback(async()=>{
+    clearTimeout(retry.current.timer);retry.current.timer=undefined;
+    try{const identity=await api(`${API}/me`,'GET',undefined,undefined,meSchema);setCsrf(identity.csrf_token||undefined);setSession(identity.user.id);setMe(identity);setError('');retry.current.attempt=0;}
+    catch(reason){
+      if(reason instanceof ApiError&&reason.status===401){setSession(null);setMe(null);setCsrf(undefined);setError('');}
+      else{setError(errorText(reason));const delay=Math.min(30000,1000*2**Math.min(retry.current.attempt++,5));retry.current.timer=window.setTimeout(()=>void refresh(),delay);}
+    }finally{setLoading(false);}
+  },[]);
+  useEffect(()=>()=>clearTimeout(retry.current.timer),[]);
+  // A session that ended (sign-out elsewhere, expiry, revocation) clears the tab and asks to sign in again.
+  const go=useRef(navigate);go.current=navigate;
+  useEffect(()=>{setSessionHandlers({
+    unauthorized:()=>{setSession(null);setMe(null);setCsrf(undefined);setError('Your session ended. Sign in again to continue.');if(!here.current.startsWith('/sign-in'))go.current(`/sign-in?next=${encodeURIComponent(here.current)}`,{replace:true});},
+    identityChanged:()=>void refresh(),
+  });},[refresh]);
   useEffect(()=>{if(native)setLoading(false);else void refresh();},[refresh]);
-  const logout=async()=>{await disconnect();setMe(null);setCsrf(undefined);};
+  const logout=async()=>{await disconnect();setSession(null);setMe(null);setCsrf(undefined);};
   if(loading)return <main className="welcome" role="status">Connecting to your workspace…</main>;
   const signIn=<SignIn error={error} connected={refresh}/>;
   return <Routes>
-    <Route path="/sign-in" element={me?<Navigate to="/bots" replace/>:signIn}/>
-    <Route path="/sign-in/verify" element={<MagicLink connected={refresh}/>}/>
+    <Route path="/sign-in" element={me?<Navigate to={nextPath(location.search)} replace/>:signIn}/>
+    <Route path="/sign-in/verify" element={<MagicLink me={me} connected={refresh}/>}/>
     <Route path="/device" element={me?(native?<main className="welcome"><h1>Approve in your browser</h1><p>Open the device verification URL in a browser signed in to this workspace. API keys cannot approve new credentials.</p></main>:<Device me={me}/>):signIn}/>
     <Route path="*" element={me?<WorkspaceProvider key={`${me.user.id}:${me.user.role}:${me.credential.scope}`} me={me} refreshAuthority={refresh}><SignedIn logout={logout}/></WorkspaceProvider>:signIn}/>
   </Routes>;
@@ -68,16 +85,21 @@ function SignIn({error,connected}:{error:string;connected:()=>Promise<void>}) {
   const action=useAction();const [baseUrl,setBaseUrl]=useState('https://');const [key,setKey]=useState('');
   const [email,setEmail]=useState('');const [code,setCode]=useState('');const [step,setStep]=useState<'email'|'code'|'link'>('email');
   const send=(kind:'code'|'link')=>void action.run(async()=>{try{await api(`${API}/auth/${kind==='code'?'code':'magic-link'}`,'POST',{email:email.trim()});setCode('');setStep(kind);}catch(reason){throw new Error(signInError(reason,email.trim()));}});
-  const verify=()=>void action.run(async()=>{try{const verified=await api(`${API}/auth/code/verify`,'POST',{email:email.trim(),code:code.trim().toLowerCase()},undefined,verifiedSchema);setCsrf(verified.csrf_token);}catch(reason){throw new Error(signInError(reason,email.trim()));}await connected();});
+  const [switching,setSwitching]=useState<{current:string;email:string}>();
+  const verify=(replace=false)=>void action.run(async()=>{try{const verified=await api(`${API}/auth/code/verify`,'POST',{email:email.trim(),code:code.trim().toLowerCase(),...(replace?{replace_session:true}:{})},undefined,verifiedSchema);setCsrf(verified.csrf_token);}catch(reason){const exists=sessionExists(reason);if(exists){setSwitching(exists);return;}throw new Error(signInError(reason,email.trim()));}setSwitching(undefined);await connected();});
   const intro=<><div className="brand">S<span>starkbot</span></div><h1>Your team, in sync.</h1><p className="muted">Shared conversations, remote coding agents, and living task boards.</p></>;
-  if(native)return <main className="welcome">{intro}<ErrorNotice message={error||action.error}/><form onSubmit={event=>{event.preventDefault();void action.run(async()=>{await nativeConnect(baseUrl,key);setKey('');await connected();});}}><label>Server origin<input type="url" required value={baseUrl} onChange={e=>setBaseUrl(e.target.value)} placeholder="https://your-workspace.example"/></label><label>API key<input type="password" required autoComplete="off" value={key} onChange={e=>setKey(e.target.value)}/></label><button className="primary" disabled={action.busy}>Connect securely</button><p className="muted">Create a key under Account in the browser, or sign in with the starkbot CLI. Credentials stay in the operating system keychain.</p></form></main>;
+  if(native)return <main className="welcome">{intro}<ErrorNotice message={error||action.error}/><form onSubmit={event=>{event.preventDefault();void action.run(async()=>{await nativeConnect(baseUrl,key);setKey('');await connected();});}}><label>Server origin<input type="url" required value={baseUrl} onChange={e=>setBaseUrl(e.target.value)} placeholder="https://your-workspace.example"/></label><label>API key<input type="password" required autoComplete="off" value={key} onChange={e=>setKey(e.target.value)}/></label><button className="primary" disabled={action.busy}>Connect securely</button><p className="muted">Create a key under Account in the browser, or sign in with the starkbot CLI. The key stays in this app's memory until you disconnect or quit; it is never written to disk.</p></form></main>;
   return <main className="welcome">{intro}<ErrorNotice message={error||action.error}/>
     {step==='email'?<form onSubmit={event=>{event.preventDefault();send('code');}}>
       <label>Email<input type="email" required autoComplete="email" autoFocus value={email} onChange={e=>setEmail(e.target.value)} placeholder="you@example.com"/></label>
       <button className="primary" disabled={action.busy||!email.trim()}>Email me a sign-in code</button>
       <button type="button" disabled={action.busy||!email.trim()} onClick={()=>send('link')}>Email me a sign-in link instead</button>
       <p className="muted">Invited? Sign in with the email address your invitation was sent to.</p>
-    </form>:step==='code'?<form onSubmit={event=>{event.preventDefault();verify();}}>
+    </form>:step==='code'&&switching?<div className="welcome-step">
+      <p role="status">This browser is signed in as <strong>{switching.current}</strong>. Switch to <strong>{switching.email}</strong>?</p>
+      <button className="primary" disabled={action.busy} onClick={()=>verify(true)}>Switch to {switching.email}</button>
+      <button disabled={action.busy} onClick={()=>{setSwitching(undefined);void connected();}}>Stay signed in as {switching.current}</button>
+    </div>:step==='code'?<form onSubmit={event=>{event.preventDefault();verify();}}>
       <p role="status">We sent a 6-character code to <strong>{email.trim()}</strong>.</p>
       <label>Sign-in code<input required autoFocus inputMode="text" autoComplete="one-time-code" autoCapitalize="none" spellCheck={false} minLength={6} maxLength={6} pattern="[A-Za-z0-9]{6}" value={code} onChange={e=>setCode(e.target.value.replace(/\s/g,''))}/></label>
       <button className="primary" disabled={action.busy||code.trim().length!==6}>Verify and sign in</button>
@@ -90,23 +112,55 @@ function SignIn({error,connected}:{error:string;connected:()=>Promise<void>}) {
     </div>}
   </main>;
 }
-/** Landing page of an emailed sign-in link (`/sign-in/verify?token=…`): exchanges the token for a session. */
-function MagicLink({connected}:{connected:()=>Promise<void>}) {
-  const location=useLocation();const navigate=useNavigate();const [error,setError]=useState('');const started=useRef(false);
-  useEffect(()=>{
-    if(started.current)return;started.current=true;
-    const token=new URLSearchParams(location.search).get('token');
-    if(!token){setError('This sign-in link is incomplete. Request a new one.');return;}
-    void api(`${API}/auth/magic-link/verify`,'POST',{token},undefined,verifiedSchema)
-      .then(async verified=>{setCsrf(verified.csrf_token);await connected();navigate('/bots',{replace:true});})
-      .catch(reason=>setError(signInError(reason,'')));
-  },[]);
-  return <main className="welcome"><div className="brand">S<span>starkbot</span></div>{error?<><h1>Sign-in failed</h1><ErrorNotice message={error}/><Link className="button primary" to="/sign-in">Back to sign in</Link></>:<p role="status">Signing you in…</p>}</main>;
+/** `?next=` of the sign-in URL: a path on this origin, else the bot list. */
+function nextPath(search:string){const next=new URLSearchParams(search).get('next');return next&&next.startsWith('/')&&!next.startsWith('//')&&!next.startsWith('/sign-in')?next:'/bots';}
+/** A 409 `session_exists`: this browser is signed in as someone else; switching needs `replace_session`. */
+function sessionExists(reason:unknown){
+  if(!(reason instanceof ApiError&&reason.status===409&&reason.detail.code==='session_exists'))return undefined;
+  const detail=z.object({current_email:z.string().nullish(),email:z.string().nullish()}).safeParse(reason.detail);
+  return {current:detail.success&&detail.data.current_email||'another account',email:detail.success&&detail.data.email||'this account'};
 }
+const previewSchema=z.object({email:z.string()});
+/** Landing page of an emailed sign-in link (`/sign-in/verify?token=…`). Nothing happens on load:
+ * the person confirms the account first, and switching away from a signed-in account is a second, explicit choice. */
+function MagicLink({me,connected}:{me:Me|null;connected:()=>Promise<void>}) {
+  const location=useLocation();const navigate=useNavigate();const action=useAction();
+  const token=new URLSearchParams(location.search).get('token');
+  const [email,setEmail]=useState<string|null>();const [switching,setSwitching]=useState<{current:string;email:string}>();const [used,setUsed]=useState(false);
+  useEffect(()=>{
+    if(!token)return;let live=true;
+    api(`${API}/auth/magic-link/preview`,'POST',{token},undefined,previewSchema)
+      .then(value=>{if(live)setEmail(value.email);})
+      .catch(reason=>{if(!live)return;if(reason instanceof ApiError&&reason.status===400)setUsed(true);setEmail(null);});
+    return()=>{live=false;};
+  },[token]);
+  const verify=(replace:boolean)=>void action.run(async()=>{
+    try{const verified=await api(`${API}/auth/magic-link/verify`,'POST',{token,...(replace?{replace_session:true}:{})},undefined,verifiedSchema);setCsrf(verified.csrf_token);}
+    catch(reason){
+      const exists=sessionExists(reason);if(exists){setSwitching(exists);return;}
+      if(reason instanceof ApiError&&reason.status===400){setUsed(true);return;}
+      throw new Error(signInError(reason,''));
+    }
+    await connected();navigate('/bots',{replace:true});
+  });
+  const brand=<div className="brand">S<span>starkbot</span></div>;
+  if(!token)return <main className="welcome">{brand}<h1>Sign-in failed</h1><ErrorNotice message="This sign-in link is incomplete. Request a new one."/><Link className="button primary" to="/sign-in">Back to sign in</Link></main>;
+  const signedInAs=me?.user.email;
+  // A used or expired link while already signed in (or a link for the account already signed in) needs nothing.
+  if(me&&(used||(email&&email.toLowerCase()===signedInAs?.toLowerCase())))return <main className="welcome">{brand}<h1>You're already signed in</h1><p>You are signed in as <strong>{signedInAs}</strong>.{used?' This sign-in link was already used or has expired.':''}</p><Link className="button primary" to="/bots">Continue to your workspace</Link></main>;
+  if(used)return <main className="welcome">{brand}<h1>Sign-in failed</h1><ErrorNotice message="This sign-in link is invalid or has expired. Request a new one."/><Link className="button primary" to="/sign-in">Back to sign in</Link></main>;
+  if(switching)return <main className="welcome">{brand}<h1>Switch accounts?</h1><ErrorNotice message={action.error}/><p role="status">You are signed in as <strong>{switching.current}</strong>. Switch to <strong>{switching.email}</strong>?</p><p className="muted">Only switch if you requested this sign-in link yourself. Other tabs of this workspace will reload as the new account.</p><button className="primary" disabled={action.busy} onClick={()=>verify(true)}>Switch to {switching.email}</button><Link className="button" to="/bots">Stay signed in as {switching.current}</Link></main>;
+  if(email===undefined)return <main className="welcome">{brand}<p role="status">Checking your sign-in link…</p></main>;
+  return <main className="welcome">{brand}<h1>{email?<>Sign in as {email}?</>:'Continue signing in?'}</h1><ErrorNotice message={action.error}/>
+    <p className="muted">Only continue if you requested this sign-in link yourself.</p>
+    <button className="primary" autoFocus disabled={action.busy} onClick={()=>verify(false)}>{email?`Sign in as ${email}`:'Sign in'}</button>
+    <Link className="button" to={me?'/bots':'/sign-in'}>Cancel</Link></main>;
+}
+/** Approves a CLI's device login. The code is always typed: a prefilled link could come from someone else's terminal. */
 function Device({me}:{me:Me}) {
-  const [code,setCode]=useState(new URLSearchParams(location.search).get('user_code')||'');const [scope,setScope]=useState(me.user.role==='viewer'?'read':'control');const [approved,setApproved]=useState(false);const action=useAction();
+  const [code,setCode]=useState('');const [scope,setScope]=useState(me.user.role==='viewer'?'read':'control');const [approved,setApproved]=useState(false);const action=useAction();
   const scopes=me.user.role==='admin'?['read','control','admin']:me.user.role==='member'?['read','control']:['read'];
-  return <main className="welcome"><h1>Approve a device</h1><p>Only approve a code shown by a device you are signing in to. This issues an API key that acts as you ({me.user.email}), never with more authority than your role.</p><ErrorNotice message={action.error}/>{approved?<><p role="status">Device approved. Return to your device.</p><Link to="/bots">Back to your workspace</Link></>:<form onSubmit={e=>{e.preventDefault();void action.run(async()=>{await api(`${API}/device/approve`,'POST',{user_code:code.trim(),scope,name:'Approved device'});setApproved(true);});}}><label>Device code<input required value={code} onChange={e=>setCode(e.target.value)}/></label><label>Scope<select value={scope} onChange={e=>setScope(e.target.value)}>{scopes.map(item=><option key={item} value={item}>{item[0].toUpperCase()+item.slice(1)}</option>)}</select></label><button className="primary" disabled={action.busy}>Approve device</button></form>}</main>;
+  return <main className="welcome"><h1>Approve a device</h1><div className="notice" role="note"><strong>Only approve a code you just saw in your own terminal.</strong> Approving someone else's code gives them an API key that acts as you.</div><p>This issues an API key that acts as you ({me.user.email}), never with more authority than your role.</p><ErrorNotice message={action.error}/>{approved?<><p role="status">Device approved. Return to your device.</p><Link to="/bots">Back to your workspace</Link></>:<form onSubmit={e=>{e.preventDefault();void action.run(async()=>{await api(`${API}/device/approve`,'POST',{user_code:code.trim(),scope,name:'Approved device'});setApproved(true);});}}><label>Code shown in your terminal<input required autoFocus autoComplete="off" spellCheck={false} value={code} onChange={e=>setCode(e.target.value)}/></label><label>Scope<select value={scope} onChange={e=>setScope(e.target.value)}>{scopes.map(item=><option key={item} value={item}>{item[0].toUpperCase()+item.slice(1)}</option>)}</select></label><button className="primary" disabled={action.busy||!code.trim()}>Approve device</button></form>}</main>;
 }
 function BotRoute({logout}:{logout:()=>Promise<void>}) {
   const {botId}=useParams();const bot=useResource(botId?`${API}/bots/${encodeURIComponent(botId)}`:null,botSchema);

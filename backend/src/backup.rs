@@ -41,16 +41,19 @@ pub const NOTICE_FILE: &str = "BACKUP_NOTICE.txt";
 const KEY_NAMES: [&str; 2] = ["INTEGRATION_ENCRYPTION_KEY", "SECRET_STORE_ENCRYPTION_KEY"];
 const CHUNK: u64 = 64 * 1024;
 
-/// Writes a snapshot of the database behind `pool` to `dest` (created with mode 0600 and
-/// synced; it must not exist yet). Removes `dest` on failure.
-pub async fn snapshot(pool: &SqlitePool, dest: &Path) -> anyhow::Result<()> {
+/// Writes a snapshot of the database behind `executor` to `dest` (created with mode 0600
+/// and synced; it must not exist yet). Removes `dest` and any `-journal` it left on failure.
+pub async fn snapshot<'c, E>(executor: E, dest: &Path) -> anyhow::Result<()>
+where
+    E: sqlx::Executor<'c, Database = sqlx::Sqlite>,
+{
     let target = dest.to_str().context("backup path is not valid UTF-8")?.to_owned();
     // VACUUM INTO accepts an existing empty file, which fixes the permissions up front.
     create_private(dest, b"")?;
     let result = async {
         sqlx::query("VACUUM INTO $1")
             .bind(&target)
-            .execute(pool)
+            .execute(executor)
             .await
             .with_context(|| format!("writing snapshot {}", dest.display()))?;
         std::fs::File::open(dest)?.sync_all()?;
@@ -59,6 +62,7 @@ pub async fn snapshot(pool: &SqlitePool, dest: &Path) -> anyhow::Result<()> {
     .await;
     if result.is_err() {
         let _ = std::fs::remove_file(dest);
+        let _ = std::fs::remove_file(format!("{target}-journal"));
     }
     result
 }
@@ -160,7 +164,7 @@ fn create_private(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn create_private_dir(path: &Path) -> anyhow::Result<()> {
+pub(crate) fn create_private_dir(path: &Path) -> anyhow::Result<()> {
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -201,12 +205,13 @@ fn tar_padding(size: u64) -> usize {
 }
 
 /// `starkbot.db` streamed from `file` (`size` bytes), then the small `members`, then the
-/// end-of-archive blocks.
-fn tar_stream(
+/// end-of-archive blocks. `hold` is dropped when the stream ends or is dropped.
+fn tar_stream<H: Send + 'static>(
     mut file: tokio::fs::File,
     size: u64,
     mtime: u64,
     members: Vec<(&'static str, Vec<u8>, u32)>,
+    hold: H,
 ) -> (u64, impl Stream<Item = std::io::Result<Bytes>>) {
     let mut suffix = vec![0u8; tar_padding(size)];
     for (name, bytes, mode) in members {
@@ -218,6 +223,7 @@ fn tar_stream(
     let length = 512 + size + suffix.len() as u64;
     let header = tar_header(DATABASE_FILE, size, 0o600, mtime);
     let stream = async_stream::try_stream! {
+        let _hold = hold;
         yield Bytes::copy_from_slice(&header);
         let mut remaining = size;
         while remaining > 0 {
@@ -248,16 +254,41 @@ pub struct BackupQuery {
 }
 
 #[derive(utoipa::OpenApi)]
-#[openapi(paths(download))]
+#[openapi(paths(download, crate::storage::admin_storage))]
 pub struct BackupDoc;
 
 pub fn router() -> Router<AppState> {
-    Router::new().route("/api/v3/admin/backup", get(download))
+    Router::new()
+        .route("/api/v3/admin/backup", get(download))
+        .route("/api/v3/admin/storage", get(crate::storage::admin_storage))
+}
+
+/// Data directories with an admin download in progress (one at a time per instance).
+static DOWNLOADS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+/// The download slot of one data directory, released on drop (when the response body
+/// finishes or is abandoned: the unlinked snapshot occupies the disk until then).
+struct DownloadSlot(PathBuf);
+impl DownloadSlot {
+    fn take(data_dir: &Path) -> Option<Self> {
+        let mut busy = DOWNLOADS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if busy.iter().any(|dir| dir == data_dir) {
+            return None;
+        }
+        busy.push(data_dir.to_owned());
+        Some(Self(data_dir.to_owned()))
+    }
+}
+impl Drop for DownloadSlot {
+    fn drop(&mut self) {
+        DOWNLOADS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|dir| dir != &self.0);
+    }
 }
 
 /// Download a consistent snapshot of the instance database as a tar: `starkbot.db`, plus
 /// `keys.json` with `include_keys=true`, plus `BACKUP_NOTICE.txt` naming any encryption key
 /// the archive does not carry (environment-provided keys are never included). Admins only.
+/// The snapshot is staged in `${DATA_DIR}/backups`, so it needs free space of the database
+/// size plus 10 %; one download runs at a time.
 #[utoipa::path(
     get, path="/api/v3/admin/backup",
     params(BackupQuery),
@@ -265,7 +296,9 @@ pub fn router() -> Router<AppState> {
         (status=200,description="application/x-tar attachment: starkbot.db, optional keys.json, optional BACKUP_NOTICE.txt",content_type="application/x-tar"),
         (status=401,description="Authentication required"),
         (status=403,description="Admin role with admin authority required"),
+        (status=409,description="Another backup download is in progress"),
         (status=503,description="The snapshot could not be written"),
+        (status=507,description="`insufficient_storage`: not enough free disk space to stage the snapshot"),
     ),
     security(("cookie"=[]),("bearer"=[])),
     tag="Admin"
@@ -280,8 +313,20 @@ pub async fn download(
         tracing::warn!(error=%format!("{error:#}"),"backup download failed");
         ApiError::unavailable("backup snapshot could not be written")
     };
+    let slot = DownloadSlot::take(&state.config.data_dir)
+        .ok_or_else(|| ApiError::conflict("another backup download is in progress; retry when it finishes"))?;
     let dir = state.config.data_dir.join(BACKUPS_DIR);
     create_private_dir(&dir).map_err(failed)?;
+    let (room, need, free) = crate::storage::room_for_snapshot(&state.config.data_dir, &dir)
+        .context("reading free disk space")
+        .map_err(failed)?;
+    if !room {
+        return Err(ApiError::new(
+            StatusCode::INSUFFICIENT_STORAGE,
+            "insufficient_storage",
+            format!("a backup needs {need} bytes of free disk space to stage the snapshot; {free} are free"),
+        ));
+    }
     let temporary = dir.join(format!(".download-{}.db", uuid::Uuid::new_v4()));
     snapshot(&state.db.reader, &temporary).await.map_err(failed)?;
     let file = tokio::fs::File::open(&temporary).await;
@@ -309,7 +354,7 @@ pub async fn download(
         members.push((NOTICE_FILE, text.into_bytes(), 0o644));
     }
     let now = chrono::Utc::now();
-    let (length, stream) = tar_stream(file, size, now.timestamp().max(0) as u64, members);
+    let (length, stream) = tar_stream(file, size, now.timestamp().max(0) as u64, members, slot);
     let response = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/x-tar")
@@ -508,5 +553,59 @@ mod tests {
         let empty = TempDir::new();
         assert!(to_dir(&empty.0, &out.0.join("none"), false, None, None).await.is_err());
         assert!(!empty.0.join(DATABASE_FILE).exists());
+    }
+
+    #[tokio::test]
+    async fn download_needs_free_space_and_runs_one_at_a_time() {
+        use crate::storage::{Disk, tests::set_disk};
+        let f = Fixture::new(&[]).await;
+        let admin = f.admin().await;
+        let data_dir = f.state.config.data_dir.clone();
+        set_disk(&data_dir, Disk { free: 1024, total: 1 << 30 });
+        let (status, _, body) = get(&f, "/api/v3/admin/backup", Auth::Browser(&admin)).await;
+        assert_eq!(status, StatusCode::INSUFFICIENT_STORAGE, "{}", String::from_utf8_lossy(&body));
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&body).unwrap()["error"]["code"], "insufficient_storage");
+        assert_eq!(std::fs::read_dir(data_dir.join(BACKUPS_DIR)).unwrap().count(), 0, "nothing staged");
+
+        set_disk(&data_dir, Disk { free: 1 << 40, total: 1 << 41 });
+        let busy = DownloadSlot::take(&data_dir).expect("free slot");
+        let (status, _, body) = get(&f, "/api/v3/admin/backup", Auth::Browser(&admin)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{}", String::from_utf8_lossy(&body));
+        drop(busy);
+        let (status, _, body) = get(&f, "/api/v3/admin/backup", Auth::Browser(&admin)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(untar(&body).contains_key(DATABASE_FILE));
+        assert!(DownloadSlot::take(&data_dir).is_some(), "the finished download released its slot");
+    }
+
+    #[tokio::test]
+    async fn failed_snapshot_removes_the_file_and_its_journal() {
+        let f = Fixture::new(&[]).await;
+        let pool = open(&f.state.config.data_dir).await.unwrap();
+        pool.close().await;
+        let dir = TempDir::new();
+        let dest = dir.0.join("snapshot.db");
+        std::fs::write(dir.0.join("snapshot.db-journal"), b"partial").unwrap();
+        assert!(snapshot(&pool, &dest).await.is_err());
+        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 0, "no snapshot or -journal left");
+    }
+
+    #[tokio::test]
+    async fn admin_storage_reports_database_wal_and_disk() {
+        let f = Fixture::new(&[("ALLOWED_EMAIL_DOMAINS", "example.com")]).await;
+        let admin = f.admin().await;
+        crate::storage::tests::set_disk(&f.state.config.data_dir, crate::storage::Disk { free: 5, total: 100 });
+        let (status, _, body) = get(&f, "/api/v3/admin/storage", Auth::Browser(&admin)).await;
+        assert_eq!(status, StatusCode::OK);
+        let report: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(report["database_bytes"].as_u64().unwrap() > 0, "{report}");
+        assert!(report["wal_bytes"].is_u64());
+        assert_eq!((report["disk_free_bytes"].as_u64(), report["disk_low"].as_bool()), (Some(5), Some(true)));
+        assert_eq!(report["replication"]["enabled"], false);
+        assert_eq!(report["replication_stale"], false);
+        assert_eq!(report["retention"]["command_receipts_days"], 30);
+        let (_, _, member) = f.sign_in("member@example.com").await;
+        let (status, _, _) = get(&f, "/api/v3/admin/storage", Auth::Browser(&member.unwrap())).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
     }
 }

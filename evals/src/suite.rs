@@ -2,7 +2,7 @@
 //! Agent Chat, graded by deterministic assertions and Jev questions.
 use crate::{
     bot_agent::BotAgent,
-    http::HttpApi,
+    http::{HttpApi, LiveRuns},
     jev_judge::{self, JevJudge},
     ledger::{AttemptRecord, Ledger},
     reporter::{Reporter, Signals},
@@ -101,7 +101,7 @@ fn select(config: &SuiteConfig, wanted: &[String]) -> Result<Vec<ResolvedCase>> 
         .collect())
 }
 
-fn spice_case(case: &ResolvedCase) -> TestCase {
+pub(crate) fn spice_case(case: &ResolvedCase) -> TestCase {
     let expect = &case.expect;
     let tags: Vec<&str> = case.tags.iter().map(String::as_str).collect();
     let mut builder = test(&case.id, &case.prompt)
@@ -298,6 +298,7 @@ pub async fn run(args: SuiteArgs) -> Result<()> {
             reporter.id()
         );
     }
+    let live = Arc::new(LiveRuns::new(api.clone(), bot));
     let agent = Arc::new(BotAgent {
         api,
         bot_id: bot,
@@ -307,6 +308,7 @@ pub async fn run(args: SuiteArgs) -> Result<()> {
             .map(|case| (case.id.clone(), case.clone()))
             .collect::<HashMap<_, _>>(),
         ledger: ledger.clone(),
+        live: live.clone(),
     });
     let mut runner = Runner::new(RunnerConfig {
         concurrency: config.defaults.concurrency,
@@ -358,9 +360,11 @@ pub async fn run(args: SuiteArgs) -> Result<()> {
         }
         Ok((results, report.failed > 0 || regressions))
     };
-    // From here on SIGINT/SIGTERM end the run as `error` with partial results.
+    // From here on SIGINT/SIGTERM end the run as `error` with partial results, after
+    // cancelling the bot runs the eval has live (spice's case tasks outlive `work`).
     let signals = Signals::install()?;
-    Reporter::track(reporter, ledger.clone(), progress, work, signals.first()).await?;
+    let interrupted = live.stop_after(signals.first());
+    Reporter::track(reporter, ledger.clone(), progress, work, interrupted).await?;
     if let Some(verdict) = verdict {
         bail!(verdict);
     }
@@ -495,5 +499,78 @@ mod tests {
             .unwrap_err();
         assert!(format!("{failed:#}").contains("boom"));
         assert!(gather_reference(&reference(None, &["true"])).await.is_err());
+    }
+
+    /// Runs `reset.sh args` with a fake `gh` (logging every call to `gh.log`; the
+    /// repositories exist with `description`; cloning fails, ending the run) and its
+    /// own TMPDIR. Returns (exit code, stderr, gh calls).
+    fn reset(dir: &Path, description: &str, args: &[&str]) -> (i32, String, String) {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = dir.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let gh = bin.join("gh");
+        fs::write(
+            &gh,
+            format!(
+                "#!/bin/sh\necho \"$*\" >>\"{log}\"\ncase \"$*\" in\n*description*) [ \"$1\" = repo ] && [ \"$2\" = view ] && echo '{description}' ;;\n\"repo clone\"*) exit 1 ;;\nesac\nexit 0\n",
+                log = dir.join("gh.log").display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
+        let output = std::process::Command::new("sh")
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/reset.sh"))
+            .args(args)
+            .env("PATH", format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()))
+            .env("TMPDIR", dir)
+            .env("STARKBOT_EVAL_FIXTURE_OWNER", "owner")
+            .env("STARKBOT_EVAL_RESET_LOCK_WAIT", "2")
+            .output()
+            .unwrap();
+        let calls = fs::read_to_string(dir.join("gh.log")).unwrap_or_default();
+        let _ = fs::remove_file(dir.join("gh.log"));
+        (output.status.code().unwrap_or(-1), String::from_utf8_lossy(&output.stderr).into_owned(), calls)
+    }
+    fn scratch() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("reset-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn reset_refuses_repositories_that_are_not_fixtures_unless_adopted() {
+        let dir = scratch();
+        let (code, stderr, calls) = reset(&dir, "my real project", &[]);
+        assert_eq!(code, 1, "{stderr}");
+        assert!(stderr.contains("not a starkbot eval fixture"), "{stderr}");
+        assert!(!calls.contains("repo edit") && !calls.contains("clone") && !calls.contains("pr "), "nothing touched: {calls}");
+
+        let (_, stderr, calls) = reset(&dir, "my real project", &["--adopt"]);
+        assert!(calls.contains("repo edit owner/starkbot-eval-lib --description starkbot eval fixture"), "{stderr}\n{calls}");
+
+        let (_, _, calls) = reset(&dir, "starkbot eval fixture; main is reset", &[]);
+        assert!(calls.contains("repo clone owner/starkbot-eval-lib"), "a marked fixture is reset: {calls}");
+        assert!(!dir.join("starkbot-eval-reset-owner.lock").exists(), "the lock is released on exit");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn concurrent_resets_for_one_owner_wait_for_the_lock() {
+        let dir = scratch();
+        let lock = dir.join("starkbot-eval-reset-owner.lock");
+        fs::create_dir(&lock).unwrap();
+        fs::write(lock.join("pid"), std::process::id().to_string()).unwrap();
+        let (code, stderr, calls) = reset(&dir, "starkbot eval fixture", &[]);
+        assert_eq!(code, 1);
+        assert!(stderr.contains("still holds"), "{stderr}");
+        assert!(calls.is_empty(), "nothing runs while another reset holds the lock: {calls}");
+        assert!(lock.exists(), "the holder's lock is left alone");
+
+        // A lock left by an exited reset is stale and taken over.
+        fs::write(lock.join("pid"), "999999").unwrap();
+        let (_, stderr, calls) = reset(&dir, "starkbot eval fixture", &[]);
+        assert!(stderr.contains("stale lock"), "{stderr}");
+        assert!(calls.contains("repo clone"), "{calls}");
+        fs::remove_dir_all(dir).unwrap();
     }
 }

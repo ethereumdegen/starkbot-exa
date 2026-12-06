@@ -117,6 +117,8 @@ impl Fixture {
     }
     /// Sends a code to `email` through the stub, reads it back and verifies it.
     pub(crate) async fn sign_in(&self, email: &str) -> (StatusCode, Value, Option<Browser>) {
+        // Fixtures sign in repeatedly; the send rate limits have their own tests.
+        self.state.limits.reset();
         let (status, _, body) = self.call("POST", "/api/v3/auth/code", Auth::None, Some(json!({"email":email}))).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let normalized = email.trim().to_lowercase();

@@ -3,7 +3,7 @@
 Everything the web app, CLI, desktop shell and eval harness do goes through one JSON API under **`/api/v3`**. Paths carry no tenant segment: the instance is the team.
 
 - **Contract:** `GET /api/v3/openapi.json` (OpenAPI 3.1) documents every mounted route, method and body; a test fails the build when a mounted route is undocumented or a documented one is not mounted. `GET /docs` is a short HTML page pointing at it. Both are public.
-- **Errors:** `{"error": {"code", "message", ...}}` with the HTTP status.
+- **Errors:** `{"error": {"code", "message", ...}}` with the HTTP status. A rejected body, path or query (400/422 `invalid_request`) keeps the parser's detail in `message`, e.g. the missing or mistyped field and the expected type. Once the instance's monthly token budget is exhausted, sending, queueing, steering, resolving an approval, and reconciling or resolving a paused run return 403 `budget_exhausted`; a run that hits the budget mid-run ends `failed` (`budget_exhausted: …`) and queued inputs are rejected (`session.input_rejected`, reason `budget_exhausted`).
 - **Body size:** 96 KiB per request (eval uploads up to 4 MiB).
 
 ## Authentication
@@ -12,7 +12,7 @@ Every route needs a signed-in principal except sign-in, device start/poll, healt
 
 | Credential | How to send it | Notes |
 | --- | --- | --- |
-| Browser session | `starkbot_session` cookie | Unsafe methods also need `x-csrf-token` and, when `Origin` is sent, exactly the `PUBLIC_URL` origin. Acts with your full role. |
+| Browser session | `starkbot_session` cookie | Unsafe methods also need `x-csrf-token` and, when `Origin` is sent, exactly the `PUBLIC_URL` origin. A missing or stale token is 403 `csrf_mismatch` (refetch it from `GET /api/v3/me`); a real authority refusal is 403 `forbidden`. Acts with your full role. |
 | API key | `Authorization: Bearer sbe_…` | Scope `read`, `control` or `admin`, capped by your role. Browser-only routes return 403. |
 
 The required role is the minimum instance role (`viewer` < `member` < `admin`). With an API key, member actions also need a `control` or `admin` key, and admin actions an `admin` key. See [security.md](security.md) for sign-in, keys and device login.
@@ -34,7 +34,8 @@ The required role is the minimum instance role (`viewer` < `member` < `admin`). 
 | Evals | `/api/v3/bots/{bot}/evals[/{id}]` | See [evals.md](evals.md#api) |
 | Team chat and task boards | `POST /api/v3/commands`, `/channels[/{id}[/messages]]`, `/chat/search`, `/boards[/{id}]`, `/notes/{id}[/revisions]` | Every change is a command (below) |
 | Realtime | `GET /api/v3/realtime` (WebSocket) | Below |
-| Backup | `GET /api/v3/admin/backup[?include_keys=true]` | Admin with an admin credential; see [hosting.md](hosting.md#admin-download) |
+| Backup | `GET /api/v3/admin/backup[?include_keys=true]` | Admin with an admin credential; 507 `insufficient_storage` without free space for the database plus 10 %, 409 while another download runs; see [hosting.md](hosting.md#admin-download) |
+| Storage | `GET /api/v3/admin/storage` | Admin with an admin credential: `database_bytes`, `wal_bytes`, `disk_free_bytes`, `disk_total_bytes`, `disk_low`, `replication_stale`, `replication {enabled, status, last_sync_at, lag_seconds}`, `retention` policy |
 
 ### Agent Chat
 
@@ -45,7 +46,7 @@ Under `/api/v3/bots/{bot}`:
 - `approvals/{id}/resolve` `{approved, note?}`.
 - `workspace`: the bot's Buildr workspace, or `null`.
 
-`POST …/messages` takes `{message, command_id?}` and answers 202 `{session_id, run_id}`. Retrying with the same `command_id` and input returns the same run; the same id with different input is 409. Lists page with `?after=` / `?limit=`; message history also returns `x-prev-cursor` / `x-next-cursor` headers.
+`POST …/messages` takes `{message, command_id?}` and answers 202 `{session_id, run_id}`. Retrying with the same `command_id` and input returns the same run; the same id with different input is 409. Lists page with `?after=` / `?limit=`; message history also returns `x-prev-cursor` / `x-next-cursor` headers. A full page of `…/runs` or `…/runs/{id}/approvals` carries `x-next-cursor` (the last item's id, the next `after`); `…/approvals?status=pending` lists only unresolved approvals.
 
 `GET …/runs/{id}/events` streams the run's events as SSE (`id` = event id; resume with `Last-Event-ID` or `?after=`). It ends after a finished or awaiting-input run has been replayed, or when the credential stops holding. `…/trace?after=&limit=` (up to 1000) returns the same events as JSON.
 
@@ -67,6 +68,7 @@ Team chat and task boards change only through `POST /api/v3/commands` `{id, oper
 
 - **Client frames:** `subscribe {stream, resource_id, after}` (up to 16 subscriptions), `unsubscribe`, `command` (same as `POST /api/v3/commands`), and `presence` / `typing` / `drag` `{stream, resource_id, data}` (typing and drag need member).
 - **Server frames:** `hello` (`{user_id, version: 3, presence_available, durable_transport: "sqlite", replay_retention_seconds}`), `subscribed`, `event` `{event: {id, stream, resource_id, position, kind, data, created_at}}`, `resync_required` `{stream, resource_id, position, replay_floor, snapshot_url}`, `presence`, `ephemeral`, `ack`, `error`.
+- **Where to start:** a successful snapshot `GET` sends `x-stream-cursor`, the head of the stream it belongs to, read just before the snapshot: `/bots`, `/channels`, `/boards`, `/members`, `/integrations` (`instance`); `…/sessions`, `…/sessions/read-state`, `…/workspace` (`bot`); a session and its `runs`, `messages`, `inputs`, `todo`, `plans`, `unresolved`, `checkouts`, and a run's `approvals` and `trace` (`session`). Channel, board and note snapshots carry `cursor` in the body. Subscribe with `after` = that cursor; `after: "0"` replays the whole retained history.
 - **Replay:** events are kept 7 days. A cursor older than that gets `resync_required`: fetch the snapshot URL, then subscribe from its cursor.
 - **Presence and typing** are in memory with short TTLs; they are not history.
 - **Revocation:** the credential is re-checked every 2 seconds; a revoked, expired, disabled or changed credential closes the socket with 1008.
@@ -76,6 +78,6 @@ Team chat and task boards change only through `POST /api/v3/commands` `{id, oper
 | Route | Answers |
 | --- | --- |
 | `GET /health/live` (also `/api/v3/health/live`) | 200 `{"status":"ok"}` while the process serves requests |
-| `GET /health/ready` (also `/api/v3/health/ready`) | 200 when required settings are present and the database answers; 503 `{ready: false, missing: [...]}` otherwise, or while draining |
+| `GET /health/ready` (also `/api/v3/health/ready`) | 200 when required settings are present and the database answers reads and a write (`writer`: `ok`, `busy` or `error`); 503 `{ready: false, missing: [...]}` otherwise, or while draining. Always also reports the storage figures of `GET /api/v3/admin/storage` (without `retention`); `disk_low` and `replication_stale` never change the status |
 
 Neither probes external credentials (futureauth, providers, Buildr): readiness is not proof that sign-in or inference works.

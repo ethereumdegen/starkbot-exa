@@ -13,6 +13,7 @@
 use crate::{
     AppState,
     db::{self, RowExt, Tx},
+    ratelimit::ClientIp,
 };
 use axum::{
     Json, Router,
@@ -51,6 +52,20 @@ impl ApiError {
     pub fn conflict(message: impl Into<String>) -> Self {
         Self::new(StatusCode::CONFLICT, "conflict", message)
     }
+    /// 409 `precondition_failed`: the request is valid but the instance is not set up for
+    /// it yet (for example no live provider or Buildr connection).
+    pub fn precondition(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::CONFLICT, "precondition_failed", message)
+    }
+    /// 429 `rate_limited` with `Retry-After: seconds` (and `retry_after` in the body).
+    pub fn rate_limited(seconds: u64) -> Self {
+        Self(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            format!("too many requests; retry in {seconds} seconds"),
+            Some(json!({"retry_after":seconds})),
+        )
+    }
     pub fn conflict_data(message: impl Into<String>, current: Value, draft: Value) -> Self {
         Self(
             StatusCode::CONFLICT,
@@ -64,6 +79,12 @@ impl ApiError {
     }
     pub fn forbidden() -> Self {
         Self::new(StatusCode::FORBIDDEN, "forbidden", "insufficient authority")
+    }
+    /// 403 `csrf_mismatch`: a browser write whose `X-CSRF-Token` is missing or belongs to
+    /// another session (the cookie was replaced in another tab). The client refetches the
+    /// token and retries once; `forbidden` stays reserved for real authority refusals.
+    pub fn csrf_mismatch() -> Self {
+        Self::new(StatusCode::FORBIDDEN, "csrf_mismatch", "the CSRF token does not match this browser session")
     }
     pub fn unauthorized() -> Self {
         Self::new(StatusCode::UNAUTHORIZED, "unauthorized", "valid authentication required")
@@ -80,7 +101,14 @@ impl ApiError {
 }
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (self.0, Json(self.body())).into_response()
+        let retry_after = (self.0 == StatusCode::TOO_MANY_REQUESTS)
+            .then(|| self.3.as_ref().and_then(|extra| extra["retry_after"].as_u64()))
+            .flatten();
+        let mut response = (self.0, Json(self.body())).into_response();
+        if let Some(seconds) = retry_after {
+            response.headers_mut().insert(header::RETRY_AFTER, header::HeaderValue::from(seconds));
+        }
+        response
     }
 }
 impl From<sqlx::Error> for ApiError {
@@ -328,9 +356,9 @@ impl FromRequestParts<AppState> for Principal {
                 .headers
                 .get("x-csrf-token")
                 .and_then(|v| v.to_str().ok())
-                .ok_or_else(ApiError::forbidden)?;
+                .ok_or_else(ApiError::csrf_mismatch)?;
             if key_hash(supplied) != key_hash(&csrf_token(&token)) {
-                return Err(ApiError::forbidden());
+                return Err(ApiError::csrf_mismatch());
             }
             check_origin(state, &parts.headers)?;
         }
@@ -347,7 +375,7 @@ impl FromRequestParts<AppState> for Principal {
         if kind == "session" && unsafe_method {
             let supplied = parts.headers.get("x-csrf-token").and_then(|v| v.to_str().ok()).unwrap_or("");
             if found.try_get::<String, _>("csrf_hash")? != key_hash(supplied) {
-                return Err(ApiError::forbidden());
+                return Err(ApiError::csrf_mismatch());
             }
         }
         Principal::resolve(&mut connection, found.uuid("id")?, kind)
@@ -373,12 +401,23 @@ fn not_admitted(message: &str) -> ApiError {
 const NOT_INVITED: &str = "This email address is not invited to this starkbot instance. Ask an administrator for an invitation, then sign in again.";
 const DISABLED: &str = "This account is disabled. Ask an administrator for a new invitation.";
 
+/// `email` lowercased with any `+tag` removed from its local part, so `Bob+x@example.com`
+/// and `bob@example.com` name the same mailbox for admission.
+fn canonical_email(email: &str) -> String {
+    let email = email.to_lowercase();
+    match email.rsplit_once('@') {
+        Some((local, domain)) => format!("{}@{domain}", local.split('+').next().unwrap_or(local)),
+        None => email,
+    }
+}
+
 /// The admission policy, applied after futureauth verified `email`:
 /// 1. an email in `ADMIN_EMAILS` is an admin (restored to an enabled admin if it was not);
 /// 2. an existing enabled user keeps their role;
 /// 3. a valid unexpired invitation for the email (single use) grants its role, and
 ///    re-enables a disabled user;
-/// 4. a new user whose domain is in `ALLOWED_EMAIL_DOMAINS` joins as a member;
+/// 4. a new user whose domain is in `ALLOWED_EMAIL_DOMAINS` joins as a member, unless
+///    the canonical address (lowercase, `+tag` removed) is a disabled user's;
 /// 5. anyone else is refused (403 `not_admitted`).
 ///
 /// Every admission settles the email's outstanding invitations (the used one accepted,
@@ -436,6 +475,16 @@ pub async fn admit(state: &AppState, futureauth_user_id: &str, email: &str) -> A
                 used_invitation = invitation.as_ref().map(|r| r.uuid("id")).transpose()?;
                 role.clone()
             } else if allowed_domain {
+                // A disabled user cannot rejoin under an alias of their address: compare
+                // canonical forms (lowercase, `+tag` stripped from the local part).
+                let canonical = canonical_email(&email);
+                let disabled: Vec<String> = sqlx::query_scalar("SELECT email FROM users WHERE disabled_at IS NOT NULL AND email LIKE $1")
+                    .bind(format!("%@{domain}"))
+                    .fetch_all(&mut *tx)
+                    .await?;
+                if disabled.iter().any(|other| canonical_email(other) == canonical) {
+                    return Err(not_admitted(DISABLED));
+                }
                 "member".to_owned()
             } else {
                 return Err(not_admitted(NOT_INVITED));
@@ -535,6 +584,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/v3/auth/code/verify", post(verify_code))
         .route("/api/v3/auth/magic-link", post(send_magic_link))
         .route("/api/v3/auth/magic-link/verify", post(verify_magic_link))
+        .route("/api/v3/auth/magic-link/preview", post(preview_magic_link))
         .route("/api/v3/auth/session", get(session))
         .route("/api/v3/auth/sign-out", post(sign_out))
         .route("/api/v3/auth/csrf", get(csrf))
@@ -555,6 +605,7 @@ pub fn router() -> Router<AppState> {
         verify_code,
         send_magic_link,
         verify_magic_link,
+        preview_magic_link,
         session,
         sign_out,
         csrf,
@@ -594,6 +645,87 @@ fn client_hints(headers: &HeaderMap) -> (Option<String>, Option<String>) {
 struct EmailInput {
     email: String,
 }
+/// Rate limits one sign-in send (code or link) to `email` from `ip`: per email one per
+/// 30 s and five per hour, per client IP 20 per hour, and 200 per hour overall. The
+/// 30 s bucket also bounds how often a resend can replace a still-valid code.
+fn limit_sign_in(state: &AppState, ip: &str, email: &str) -> ApiResult<()> {
+    use crate::ratelimit::{EMAIL_BURST, EMAIL_HOURLY, SIGN_IN_GLOBAL, SIGN_IN_IP};
+    state.limits.check(&[
+        (format!("sign-in:email-burst:{email}"), EMAIL_BURST),
+        (format!("sign-in:email-hour:{email}"), EMAIL_HOURLY),
+        (format!("sign-in:ip:{ip}"), SIGN_IN_IP),
+        ("sign-in:global".to_owned(), SIGN_IN_GLOBAL),
+    ])
+}
+/// Refuses replacing a valid browser session of a different user unless `replace` is
+/// true: 409 `session_exists` naming the current and the new email. `email` is the
+/// address being verified, or `None` when it is unknown (then nothing is refused here).
+async fn guard_session_swap(state: &AppState, headers: &HeaderMap, email: Option<&str>, replace: bool) -> ApiResult<()> {
+    let (Some(email), false) = (email, replace) else {
+        return Ok(());
+    };
+    let current = current_session_email(state, headers).await?;
+    let email = normalize_email(email).unwrap_or_else(|| email.to_owned());
+    match current {
+        Some(current) if current != email => Err(ApiError(
+            StatusCode::CONFLICT,
+            "session_exists",
+            format!("this browser is signed in as {current}; confirm to sign in as {email} instead"),
+            Some(json!({"current_email":current,"email":email})),
+        )),
+        _ => Ok(()),
+    }
+}
+/// The email of this browser's valid session, if any.
+async fn current_session_email(state: &AppState, headers: &HeaderMap) -> ApiResult<Option<String>> {
+    let Some(token) = cookie(headers, SESSION_COOKIE) else {
+        return Ok(None);
+    };
+    Ok(sqlx::query_scalar(
+        "SELECT u.email FROM auth_sessions s JOIN users u ON u.id=s.user_id
+          WHERE s.token_hash=$1 AND s.revoked_at IS NULL AND s.expires_at>$2 AND u.disabled_at IS NULL",
+    )
+    .bind(key_hash(&token))
+    .bind(db::ts(db::now()))
+    .fetch_optional(&state.db.reader)
+    .await?)
+}
+/// The address of an unexpired sign-in link, read without consuming it.
+async fn link_email(state: &AppState, token: &str) -> ApiResult<Option<String>> {
+    if token.is_empty() || token.len() > 256 {
+        return Ok(None);
+    }
+    Ok(sqlx::query_scalar("SELECT identifier FROM verification WHERE code_hash=$1 AND kind='magic_link' AND julianday(expires_at)>julianday($2)")
+        .bind(futureauth::hashing::hash_secret(token))
+        .bind(chrono::Utc::now())
+        .fetch_optional(&state.db.reader)
+        .await?)
+}
+#[derive(Deserialize, utoipa::ToSchema)]
+struct PreviewMagicLink {
+    token: String,
+}
+/// The address a sign-in link signs in as, and this browser's current session email, so
+/// the page can ask before switching accounts. Does not use the link up.
+#[utoipa::path(
+    post, path="/api/v3/auth/magic-link/preview", request_body=PreviewMagicLink,
+    responses(
+        (status=200,description="{email, current_email (null when not signed in)}",body=Value),
+        (status=400,description="Invalid or expired sign-in link"),
+        (status=403,description="Origin does not match PUBLIC_URL")
+    ),
+    tag="Auth"
+)]
+async fn preview_magic_link(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<PreviewMagicLink>,
+) -> ApiResult<Json<Value>> {
+    check_origin(&state, &headers)?;
+    let email = link_email(&state, &input.token).await?.ok_or_else(|| ApiError::bad("invalid or expired sign-in link"))?;
+    let current = current_session_email(&state, &headers).await?;
+    Ok(Json(json!({"email":email,"current_email":current})))
+}
 /// Sends a one-time sign-in code to the email. Every syntactically valid address gets a
 /// code; admission is decided after verification.
 #[utoipa::path(
@@ -608,12 +740,14 @@ struct EmailInput {
 )]
 async fn send_code(
     State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
     headers: HeaderMap,
     Json(input): Json<EmailInput>,
 ) -> ApiResult<Json<Value>> {
     configured_futureauth(&state)?;
     check_origin(&state, &headers)?;
     let email = normalize_email(&input.email).ok_or_else(|| ApiError::bad("a valid email address is required"))?;
+    limit_sign_in(&state, &ip, &email)?;
     state
         .futureauth
         .send_otp(futureauth::OtpChannel::Email, &email)
@@ -628,6 +762,9 @@ async fn send_code(
 struct VerifyCode {
     email: String,
     code: String,
+    /// Replace this browser's session of a different user (otherwise 409 `session_exists`).
+    #[serde(default)]
+    replace_session: bool,
 }
 /// Verifies a sign-in code, applies the admission policy and sets the `starkbot_session` cookie.
 #[utoipa::path(
@@ -636,6 +773,7 @@ struct VerifyCode {
         (status=200,description="{user: {id, email, display_name, role}, csrf_token}; sets the session cookie",body=Value),
         (status=400,description="Invalid or expired code"),
         (status=403,description="Not admitted, or Origin does not match PUBLIC_URL"),
+        (status=409,description="session_exists: the browser is signed in as a different user; retry with replace_session"),
         (status=429,description="Too many failed attempts"),
         (status=503,description="Sign-in verification unavailable")
     ),
@@ -652,6 +790,7 @@ async fn verify_code(
     if input.code.len() > 64 {
         return Err(ApiError::bad("invalid or expired code"));
     }
+    guard_session_swap(&state, &headers, Some(&email), input.replace_session).await?;
     let (ip, agent) = client_hints(&headers);
     let verified = state
         .futureauth
@@ -666,18 +805,21 @@ async fn verify_code(
         (status=200,description="{\"sent\":true}",body=Value),
         (status=400,description="A valid email address is required"),
         (status=403,description="Origin does not match PUBLIC_URL"),
+        (status=429,description="rate_limited, with Retry-After"),
         (status=503,description="Sign-in not configured or delivery failed")
     ),
     tag="Auth"
 )]
 async fn send_magic_link(
     State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
     headers: HeaderMap,
     Json(input): Json<EmailInput>,
 ) -> ApiResult<Json<Value>> {
     configured_futureauth(&state)?;
     check_origin(&state, &headers)?;
     let email = normalize_email(&input.email).ok_or_else(|| ApiError::bad("a valid email address is required"))?;
+    limit_sign_in(&state, &ip, &email)?;
     state.futureauth.send_magic_link(&email).await.map_err(|error| {
         tracing::warn!(error=%error,"magic link delivery failed");
         ApiError::unavailable("the sign-in link could not be sent")
@@ -687,6 +829,9 @@ async fn send_magic_link(
 #[derive(Deserialize, utoipa::ToSchema)]
 struct VerifyMagicLink {
     token: String,
+    /// Replace this browser's session of a different user (otherwise 409 `session_exists`).
+    #[serde(default)]
+    replace_session: bool,
 }
 /// Verifies a sign-in link token, applies the admission policy and sets the session cookie.
 #[utoipa::path(
@@ -695,6 +840,7 @@ struct VerifyMagicLink {
         (status=200,description="{user: {id, email, display_name, role}, csrf_token}; sets the session cookie",body=Value),
         (status=400,description="Invalid or expired sign-in link"),
         (status=403,description="Not admitted, or Origin does not match PUBLIC_URL"),
+        (status=409,description="session_exists: the browser is signed in as a different user; the link is not used up, retry with replace_session"),
         (status=503,description="Sign-in verification unavailable")
     ),
     tag="Auth"
@@ -709,6 +855,9 @@ async fn verify_magic_link(
     if input.token.is_empty() || input.token.len() > 256 {
         return Err(ApiError::bad("invalid or expired sign-in link"));
     }
+    // The link's address, read without consuming it, so a refused swap leaves it usable.
+    let link_email = link_email(&state, &input.token).await?;
+    guard_session_swap(&state, &headers, link_email.as_deref(), input.replace_session).await?;
     let (ip, agent) = client_hints(&headers);
     let verified = state
         .futureauth
@@ -953,16 +1102,25 @@ async fn revoke_all_sessions(State(state): State<AppState>, principal: Principal
     post, path="/api/v3/device/start",
     responses(
         (status=200,description="{device_code, user_code, verification_uri, expires_in, interval}",body=Value),
+        (status=429,description="rate_limited (10 per client IP per hour, or 500 pending authorizations), with Retry-After"),
         (status=503,description="PUBLIC_URL not configured")
     ),
     tag="Auth"
 )]
-async fn device_start(State(state): State<AppState>) -> ApiResult<Json<Value>> {
+async fn device_start(State(state): State<AppState>, ClientIp(ip): ClientIp) -> ApiResult<Json<Value>> {
     let verification_uri = format!("{}/device", public_url(&state)?);
+    state.limits.check(&[(format!("device-start:ip:{ip}"), crate::ratelimit::DEVICE_IP)])?;
     let code = random_token();
     let user_code = random_token()[..12].to_uppercase();
     let now = db::now();
     let mut tx = state.db.write().await?;
+    let pending: i64 = sqlx::query_scalar("SELECT count(*) FROM device_authorizations WHERE expires_at>$1 AND consumed_at IS NULL")
+        .bind(db::ts(now))
+        .fetch_one(&mut *tx)
+        .await?;
+    if pending >= crate::ratelimit::MAX_PENDING_DEVICES {
+        return Err(ApiError::rate_limited(60));
+    }
     sqlx::query("INSERT INTO device_authorizations(id,device_hash,user_code_hash,expires_at,created_at) VALUES($1,$2,$3,$4,$5)")
         .bind(db::id(Uuid::new_v4()))
         .bind(key_hash(&code))
@@ -997,6 +1155,15 @@ async fn device_poll(State(state): State<AppState>, Json(input): Json<DevicePoll
     }
     let now = db::now();
     let stamp = db::ts(now);
+    // An unknown or expired code is refused from a read, never queuing on the writer.
+    let known: Option<i64> = sqlx::query_scalar("SELECT 1 FROM device_authorizations WHERE device_hash=$1 AND expires_at>$2 AND consumed_at IS NULL")
+        .bind(key_hash(&input.device_code))
+        .bind(&stamp)
+        .fetch_optional(&state.db.reader)
+        .await?;
+    if known.is_none() {
+        return Err(ApiError::bad("device authorization expired or consumed"));
+    }
     let mut tx = state.db.write().await?;
     let row = sqlx::query("SELECT * FROM device_authorizations WHERE device_hash=$1 AND expires_at>$2 AND consumed_at IS NULL")
         .bind(key_hash(&input.device_code))

@@ -499,7 +499,8 @@ async fn grant_vault(tx: &mut SqliteConnection, principal: &Principal, bot_id: U
     responses(
         (status=200,description="{id, scope, expires_at, created_at} or null",body=Value),
         (status=401,description="Authentication required"),
-        (status=403,description="Browser session required")
+        (status=403,description="Browser session required"),
+        (status=404,description="Bot not found")
     ),
     security(("cookie"=[])),
     tag="Secrets"
@@ -507,6 +508,10 @@ async fn grant_vault(tx: &mut SqliteConnection, principal: &Principal, bot_id: U
 async fn secret_grant(State(state): State<AppState>, principal: Principal, Path(bot_id): Path<Uuid>) -> ApiResult<Json<Value>> {
     principal.browser()?;
     let mut tx = principal.read(&state).await?;
+    let exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM bots WHERE id=$1").bind(db::id(bot_id)).fetch_optional(&mut *tx).await?;
+    if exists.is_none() {
+        return Err(ApiError::not_found());
+    }
     let row = sqlx::query(
         "SELECT g.id,g.scope,g.expires_at,g.created_at FROM bot_secret_grants g JOIN secret_vaults v ON v.id=g.vault_id
           WHERE g.bot_id=$1 AND v.owner_user_id=$2 AND g.revoked_at IS NULL",

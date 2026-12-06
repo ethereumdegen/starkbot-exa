@@ -200,16 +200,10 @@ impl RunRuntime {
     pub fn config(&self) -> Arc<crate::config::Config> {
         self.config.read().expect("redaction config lock").clone()
     }
-    /// Adds injected secret values to the run's redaction set.
-    fn redact_also<'a>(&self, values: impl Iterator<Item = &'a str>) {
+    /// Adds injected secret `(name, value)` pairs to the run's redaction set.
+    fn redact_also(&self, values: &BTreeMap<String, String>) {
         let mut current = self.config.write().expect("redaction config lock");
-        let mut next = (**current).clone();
-        for value in values {
-            if !next.secrets.iter().any(|known| known == value) {
-                next.secrets.push(value.to_owned());
-            }
-        }
-        *current = Arc::new(next);
+        *current = crate::secret_use::with_values(&current, values.iter().map(|(name, value)| (name.clone(), value.clone())).collect());
     }
     pub async fn flush_text(&self) -> Result<()> {
         let text = {
@@ -1084,6 +1078,13 @@ impl Runtime for RunRuntime {
             let Some(approval) = approved else {
                 bail!("a call with secrets dispatches only under its exact approval");
             };
+            // Re-checked at dispatch: the approver must still own every named vault.
+            if let Some(entry) = entries.iter().find(|entry| approval.1 != Some(entry.owner_user_id)) {
+                tx.commit().await?;
+                return self
+                    .complete(call, ToolResult::error(format!("Only the owner of secret {} can approve its use. Nothing was executed.", entry.name)))
+                    .await;
+            }
             let mut values = BTreeMap::new();
             for entry in &entries {
                 match crate::secret_use::decrypt(&self.state, entry) {
@@ -1094,7 +1095,7 @@ impl Runtime for RunRuntime {
                     }
                 };
             }
-            self.redact_also(values.values().map(String::as_str));
+            self.redact_also(&values);
             let env = match SecretEnv::new(values) {
                 Ok(env) => env,
                 Err(error) => {
@@ -1418,7 +1419,7 @@ impl RemoteEvents for ToolSink<'_> {
             }
         }
         // Recovery state stays replayable (nothing truncated) but never holds a secret value.
-        let stored = store::mask_secrets(&state, &runtime.config().secrets);
+        let stored = store::mask_secrets(&state, &runtime.config());
         sqlx::query("UPDATE tool_invocations SET checkpoint=$3 WHERE run_id=$1 AND call_id=$2")
             .bind(db::id(runtime.fence.run_id))
             .bind(&self.call_id)

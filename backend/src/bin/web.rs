@@ -77,7 +77,9 @@ async fn serve() -> anyhow::Result<()> {
         .parse::<u16>()?;
     let listener = tokio::net::TcpListener::bind((host.as_str(), port)).await?;
     tracing::info!(address=%listener.local_addr()?,"starkbot-exa listening");
-    axum::serve(listener, app(state))
+    // The peer address is the client IP for rate limits unless TRUST_PROXY_HEADERS=1.
+    let serving = state.clone();
+    axum::serve(listener, app(serving).into_make_service_with_connect_info::<std::net::SocketAddr>())
         .with_graceful_shutdown(async move {
             #[cfg(unix)]
             {
@@ -93,5 +95,9 @@ async fn serve() -> anyhow::Result<()> {
             shutdown.cancel();
         })
         .await?;
+    // HTTP has drained: let the run worker release its lease, then close the database so
+    // the WAL is checkpointed and removed.
+    starkbot_backend::worker::drain(&state, starkbot_backend::worker::DRAIN_WAIT).await;
+    tracing::info!("database closed; shut down cleanly");
     Ok(())
 }

@@ -209,7 +209,8 @@ async fn the_model_catalog_is_secret_free_follows_live_connections_and_funds_not
     assert_eq!(x.ok("GET", "/api/v3/models", Auth::Key(&read_key), None, StatusCode::OK).await, expected);
     let session = x.ok("POST", &format!("/api/v3/bots/{}/sessions", x.bot), Auth::Browser(&x.admin), Some(json!({})), StatusCode::CREATED).await;
     let (status, body) = x.api("POST", &format!("/api/v3/bots/{}/sessions/{}/messages", x.bot, id(&session, "id")), Auth::Browser(&x.admin), Some(json!({"message":"no connection funds this"}))).await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!((status, body["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("precondition_failed")), "{body}");
+    assert!(body["error"]["message"].as_str().unwrap().contains("provider connection is missing"), "{body}");
     assert_eq!(x.f.count("SELECT count(*) FROM runs").await, 0);
 }
 

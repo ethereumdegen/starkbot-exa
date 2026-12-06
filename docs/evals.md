@@ -69,7 +69,7 @@ The `examples/` suites are written against the maintainer's own repositories. `l
 
 1. Authenticate `gh` (`gh auth login`) as a user who may create repositories under the owner and push to them.
 2. Choose the owner: `export STARKBOT_EVAL_FIXTURE_OWNER=my-org` (a user or organization). Unset, it is the `gh`-authenticated user.
-3. Create and seed the repositories: `sh evals/fixtures/reset.sh`. Missing repositories are created private (`gh repo create --private`).
+3. Create and seed the repositories: `sh evals/fixtures/reset.sh`. Missing repositories are created private (`gh repo create --private`) with the description `starkbot eval fixture; …`. `reset.sh` refuses to touch an existing repository whose description lacks that marker; `sh evals/fixtures/reset.sh --adopt` marks existing `starkbot-eval-{lib,app}` repositories as fixtures (and resets them).
 4. **Give the Buildr GitHub App access to both new repositories** (GitHub → Settings → Applications → the Buildr app → Repository access, or the organization's installed apps). Without it the bot cannot clone them.
 
 Then run a sandbox suite from the repository root, with the same `gh` login and `STARKBOT_EVAL_FIXTURE_OWNER`:
@@ -85,6 +85,8 @@ Each attempt's `setup` runs `reset.sh`, which is idempotent:
 3. recreates the review PR from `eval/review-fixture`.
 
 It prints `lib_repo=`, `app_repo=` (`owner/name`), `lib_main=`, `app_main=`, `review_pr=` and `review_pr_url=`; the suites use them as `{{setup.app_repo}}`, `{{setup.review_pr}}` and so on, so no owner is written in a suite. `plan-mode` only looks the names up (`reset.sh --print-repos`, no changes). `bot-prs.sh` and `review-comments.sh` are the `after_attempt` references: they fetch the bot's open PRs with diffs, and the reviews and comments on the review PR.
+
+Resets for one owner take a lock (`$TMPDIR/starkbot-eval-reset-<owner>.lock`; a second reset waits up to `STARKBOT_EVAL_RESET_LOCK_WAIT` seconds, default 900, and a lock left by an exited reset is taken over). The lock only serializes resets: a reset still closes another attempt's `starkbot/*` PRs, so run one sandbox suite per owner at a time, with `concurrency` 1.
 
 ## Writing a suite
 
@@ -157,7 +159,8 @@ The command exits nonzero when a case fails or, on a full run, when a baseline c
 Unless `--no-upload` is given, `suite` records the run on the bot so its **Evals** page (`/bots/{bot}/evals`) shows it live.
 
 - The harness creates a `running` eval run, replaces its results after every attempt and Jev verdict, and re-uploads as a heartbeat after 60 seconds without an upload. Uploads never delay the eval; a failed upload prints a warning and local files stay authoritative.
-- It finishes as `passed` or `failed` with the final `results.json`, or `error` with partial results when the harness itself fails. On SIGINT or SIGTERM it uploads partial results as `error` (`results.error` = `harness interrupted by SIGINT`) and exits 1; a second signal exits at once (130).
+- It finishes as `passed` or `failed` with the final `results.json`, or `error` with partial results when the harness itself fails. On SIGINT or SIGTERM it first cancels every bot run the eval has live and archives their sessions (at most 10 seconds), then uploads partial results as `error` (`results.error` = `harness interrupted by SIGINT`) and exits 1; a second signal exits at once (130).
+- While driving a run the harness retries its reads (run status, approvals, trace) through network errors, 5xx and 429 for up to 60 seconds, so a deploy or restart doesn't fail the attempt; writes are never retried blindly. Pending approvals are fetched with `status=pending` and paged through.
 - A `running` run with no upload for 10 minutes becomes `abandoned` the next time it is listed, read or updated. Abandoned is final like `passed`, `failed` and `error`: a harness that comes back later gets 409 and continues locally with warnings.
 
 The list shows runs newest first with suite, start, status, passed/total or progress, score and Jev tokens. A run's page shows totals, token usage and the baseline diff, then per case its verdict, failed assertions, reference and every attempt (archived session link, run statuses, final answer, tools, approvals, judge errors and each Jev answer). Running runs refresh every 5 seconds.

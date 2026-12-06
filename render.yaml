@@ -9,6 +9,19 @@
 # downtime), because a disk attaches to one instance at a time.
 # The image does not redeploy by itself when a new tag is pushed: deploy manually, from a
 # deploy hook, or pin `image.url` to an immutable single-tenant-<sha10> tag and edit it.
+# A deploy that brings new migrations first snapshots the database to
+# /data/backups/pre-migrate-*.db; Render's Rollback cannot cross a migration
+# (docs/hosting.md, "Upgrades and rollback").
+#
+# The other supported shape builds the Dockerfile from the repository instead of pulling
+# the image (the live starkbot-exa service was created that way, through the API). Same
+# disk, plan, health check and environment; replace `runtime` and `image` with:
+#     runtime: docker
+#     repo: https://github.com/ethereumdegen/starkbot-exa
+#     branch: single-tenant-sqlite
+#     dockerfilePath: ./Dockerfile
+#     autoDeployTrigger: checksPass   # deploy a push only after CI passes
+# autoDeployTrigger applies only to Git-backed services, so the image shape omits it.
 services:
   - type: web
     name: starkbot-exa
@@ -42,6 +55,10 @@ services:
         generateValue: true
       - key: DATA_DIR
         value: /data
+      # Cloudflare then Render's proxy append X-Forwarded-For ("<client>, <edge>"): two
+      # trusted hops, so rate limits use the real client IP.
+      - key: TRUST_PROXY_HEADERS
+        value: "2"
       - key: RUST_LOG
         value: info
       - key: BUILDR_BASE_URL

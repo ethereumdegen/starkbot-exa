@@ -7,7 +7,10 @@
 #    a snapshot while the server runs.
 # 2. Litestream: an instance replicates to a replica (a file:// replica stands in for
 #    S3), a second instance on an empty /data restores from it at boot, and the data
-#    written through the API (a bot) and the browser session survive.
+#    written through the API (a bot) and the browser session survive; /health/ready
+#    reports a recent replica sync (replication_stale false).
+# 3. Restore drop: a `web backup` snapshot placed at /data/restore/starkbot.db replaces
+#    the database at the next boot, and the replaced one is kept under /data/backups.
 # A local stand-in for the futureauth delivery API records the sign-in codes.
 set -euo pipefail
 
@@ -19,7 +22,7 @@ run_id="starkbot-smoke-$$"
 work=$(mktemp -d)
 
 cleanup() {
-    docker rm --force "$run_id-a" "$run_id-b" "$run_id-c" >/dev/null 2>&1 || true
+    docker rm --force "$run_id-a" "$run_id-b" "$run_id-c" "$run_id-d" >/dev/null 2>&1 || true
     docker volume rm "$run_id-data" "$run_id-data2" "$run_id-data3" "$run_id-replica" >/dev/null 2>&1 || true
     if [ -n "${auth_pid:-}" ]; then
         kill "$auth_pid" 2>/dev/null || true
@@ -30,7 +33,7 @@ trap cleanup EXIT
 
 fail() {
     echo "smoke: $*" >&2
-    for container in "$run_id-a" "$run_id-b" "$run_id-c"; do
+    for container in "$run_id-a" "$run_id-b" "$run_id-c" "$run_id-d"; do
         docker logs "$container" 2>&1 | tail -n 40 >&2 || true
     done
     exit 1
@@ -39,6 +42,18 @@ fail() {
 wait_ready() {
     curl --fail --silent --show-error --retry 30 --retry-connrefused --retry-all-errors --retry-delay 1 \
         "$url/health/ready" | jq --exit-status '.ready == true' >/dev/null || fail "$url/health/ready never became ready"
+}
+
+# Litestream's last replica sync, as /health/ready reports it, is recent.
+replication_fresh() {
+    for _ in $(seq 30); do
+        if curl --fail --silent "$url/health/ready" \
+            | jq --exit-status '.replication.enabled == true and .replication_stale == false and .replication.lag_seconds < 60' >/dev/null; then
+            return 0
+        fi
+        sleep 1
+    done
+    fail "/health/ready does not report a fresh Litestream sync: $(curl --silent "$url/health/ready")"
 }
 
 # The futureauth stand-in: records each send request as one JSON line.
@@ -127,7 +142,28 @@ docker stop --time 60 "$run_id-b" >/dev/null
 docker run --detach --name "$run_id-c" --network host "${common_env[@]}" "${keys[@]}" "${replica[@]}" \
     -v "$run_id-data3:/data" "$image" >/dev/null
 wait_ready
-docker logs "$run_id-c" 2>&1 | grep -q 'restoring it from the Litestream replica' || fail "no restore at boot"
+grep -q 'restoring it from the Litestream replica' <<<"$(docker logs "$run_id-c" 2>&1)" || fail "no restore at boot"
 curl --fail --silent --show-error -b "$jar" "$url/api/v3/bots" \
     | jq --exit-status '[.bots[].name] == ["Replicated"]' >/dev/null || fail "the restored instance lacks the bot or the session"
+replication_fresh
+snapshot=$(docker exec "$run_id-c" web backup)
+docker stop --time 60 "$run_id-c" >/dev/null
 echo "smoke: Litestream replicate and restore ok"
+
+# ── 3. restore drop ──────────────────────────────────────────────────────────
+# The snapshot of the Litestream instance, dropped into /data/restore of the first
+# volume, replaces that volume's database at the next boot.
+docker run --rm --entrypoint sh -v "$run_id-data3:/src" -v "$run_id-data:/data" "$image" \
+    -c "mkdir -p /data/restore && cp '/src/${snapshot#/data/}' /data/restore/starkbot.db" || fail "dropping $snapshot"
+docker run --detach --name "$run_id-d" --network host "${common_env[@]}" -v "$run_id-data:/data" "$image" >/dev/null
+wait_ready
+grep -q 'installed /data/restore/starkbot.db as /data/starkbot.db' <<<"$(docker logs "$run_id-d" 2>&1)" || fail "no restore drop at boot"
+curl --fail --silent --show-error -b "$jar" "$url/api/v3/bots" \
+    | jq --exit-status '[.bots[].name] == ["Replicated"]' >/dev/null || fail "the restore drop lacks the bot or the session"
+docker exec "$run_id-d" sh -c '
+    set -e
+    test ! -e /data/restore/starkbot.db
+    test -s /data/backups/replaced-*/starkbot.db
+    test "$(stat -c %u:%a /data/starkbot.db)" = 10001:600
+' || fail "restore drop layout"
+echo "smoke: restore drop ok"

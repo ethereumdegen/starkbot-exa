@@ -6,6 +6,7 @@ use spice_framework::{ToolCall, Turn};
 use starkbot_core::{Event, Message, Run};
 use std::{
     collections::{HashMap, HashSet},
+    sync::Arc,
     time::Duration,
 };
 use uuid::Uuid;
@@ -96,16 +97,41 @@ impl HttpApi {
             .send()
             .await
             .context("control API request failed; check URL/connectivity")?;
-        if !response.status().is_success() {
-            bail!(
-                "control API {method} {path}: HTTP {} (check credentials, scopes, readiness and workspace binding)",
-                response.status()
-            );
+        let status = response.status();
+        if !status.is_success() {
+            return Err(HttpStatus {
+                status,
+                message: format!(
+                    "control API {method} {path}: HTTP {status} (check credentials, scopes, readiness and workspace binding)"
+                ),
+            }
+            .into());
         }
         response
             .json()
             .await
             .context("control API returned invalid JSON")
+    }
+    /// An idempotent GET retried on transport errors, 5xx and 429 with exponential
+    /// backoff (0.5 s doubling to 8 s) for up to `budget`; other failures return at once.
+    /// Only GETs: a POST is never retried blindly.
+    pub async fn get_retrying<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        budget: Duration,
+    ) -> Result<T> {
+        let started = tokio::time::Instant::now();
+        let mut delay = Duration::from_millis(500);
+        loop {
+            match self.request("GET", path, None).await {
+                Err(error) if transient(&error) && started.elapsed() + delay <= budget => {
+                    eprintln!("warning: {error:#}; retrying in {delay:?}");
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(Duration::from_secs(8));
+                }
+                result => return result,
+            }
+        }
     }
     pub async fn command(
         &self,
@@ -121,10 +147,9 @@ impl HttpApi {
         let mut after = 0;
         loop {
             let page: Vec<Event> = self
-                .request(
-                    "GET",
+                .get_retrying(
                     &format!("/bots/{bot}/runs/{run}/trace?after={after}&limit=1000"),
-                    None,
+                    RETRY_BUDGET,
                 )
                 .await?;
             if page.is_empty() {
@@ -148,20 +173,163 @@ impl HttpApi {
         Ok(events)
     }
 }
-pub struct CancelOnDrop {
-    pub api: HttpApi,
-    pub bot: Uuid,
-    pub run: Option<Uuid>,
+/// A non-success HTTP answer; keeps the status so callers can tell transient failures.
+#[derive(Debug)]
+pub struct HttpStatus {
+    pub status: reqwest::StatusCode,
+    message: String,
 }
-impl Drop for CancelOnDrop {
+impl std::fmt::Display for HttpStatus {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+impl std::error::Error for HttpStatus {}
+/// A transport failure (connect, reset, timeout), a 5xx or a 429.
+pub fn transient(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(|error| !error.is_decode())
+            || cause.downcast_ref::<HttpStatus>().is_some_and(|http| {
+                http.status.is_server_error()
+                    || http.status == reqwest::StatusCode::TOO_MANY_REQUESTS
+            })
+    })
+}
+/// How long an idempotent GET keeps retrying transient failures (a deploy or restart).
+pub const RETRY_BUDGET: Duration = Duration::from_secs(60);
+
+impl LiveRuns {
+    /// Resolves with `signal`'s name once the live runs it interrupted are cancelled
+    /// (bounded by [`INTERRUPT_CANCEL`]), so the caller uploads partial results only
+    /// after the server stopped the eval's work.
+    pub async fn stop_after(
+        self: Arc<Self>,
+        signal: impl Future<Output = &'static str>,
+    ) -> &'static str {
+        let signal = signal.await;
+        eprintln!("{signal}: cancelling the eval's live runs");
+        self.stop(INTERRUPT_CANCEL).await;
+        signal
+    }
+}
+/// Longest the harness spends cancelling live runs after SIGINT/SIGTERM.
+pub const INTERRUPT_CANCEL: Duration = Duration::from_secs(10);
+
+/// Every run and archivable session the eval's attempts have live on the server.
+/// spice runs each case in its own spawned task, which dropping the eval never stops,
+/// so on a signal the harness cancels what is tracked here itself ([`LiveRuns::stop`]).
+pub struct LiveRuns {
+    api: HttpApi,
+    bot: Uuid,
+    state: std::sync::Mutex<Live>,
+}
+#[derive(Default)]
+struct Live {
+    stopping: bool,
+    runs: HashSet<Uuid>,
+    sessions: HashSet<Uuid>,
+}
+impl LiveRuns {
+    pub fn new(api: HttpApi, bot: Uuid) -> Self {
+        Self { api, bot, state: Default::default() }
+    }
+    /// Fails once the harness is stopping, so no attempt starts new remote work.
+    pub fn check(&self) -> Result<()> {
+        if self.state.lock().unwrap().stopping {
+            bail!("harness interrupted; not starting new work");
+        }
+        Ok(())
+    }
+    /// Track a session to archive if the harness is interrupted.
+    pub fn session(&self, session: Uuid) {
+        self.state.lock().unwrap().sessions.insert(session);
+    }
+    pub fn session_done(&self, session: Uuid) {
+        self.state.lock().unwrap().sessions.remove(&session);
+    }
+    /// Track `run` until the returned guard is dropped. A guard dropped before
+    /// [`RunGuard::finish`] (the attempt failed mid-run) cancels the run. A run that
+    /// starts while the harness is stopping is cancelled at once and fails the attempt.
+    pub async fn track(self: &Arc<Self>, run: Uuid) -> Result<RunGuard> {
+        let stopping = {
+            let mut state = self.state.lock().unwrap();
+            state.runs.insert(run);
+            state.stopping
+        };
+        let guard = RunGuard { live: self.clone(), run: Some(run) };
+        if stopping {
+            drop(guard);
+            bail!("harness interrupted; run {run} cancelled");
+        }
+        Ok(guard)
+    }
+    async fn cancel(&self, run: Uuid) -> Result<()> {
+        let _: Run = self
+            .api
+            .request("POST", &format!("/bots/{}/runs/{run}/cancel", self.bot), None)
+            .await?;
+        Ok(())
+    }
+    /// On SIGINT/SIGTERM: stop new work, then cancel every live run and archive every
+    /// tracked session, within [`INTERRUPT_CANCEL`] in all.
+    pub async fn stop(&self, budget: Duration) {
+        let (runs, sessions) = {
+            let mut state = self.state.lock().unwrap();
+            state.stopping = true;
+            (
+                state.runs.iter().copied().collect::<Vec<_>>(),
+                state.sessions.iter().copied().collect::<Vec<_>>(),
+            )
+        };
+        let work = async {
+            let mut tasks = tokio::task::JoinSet::new();
+            for run in runs {
+                let live = (self.api.clone(), self.bot);
+                tasks.spawn(async move {
+                    let result: Result<Run> = live.0.request("POST", &format!("/bots/{}/runs/{run}/cancel", live.1), None).await;
+                    if let Err(error) = result {
+                        eprintln!("Could not cancel run {run} ({error:#}); inspect it before resubmitting.");
+                    }
+                });
+            }
+            while tasks.join_next().await.is_some() {}
+            for session in sessions {
+                let result: Result<Value> = self
+                    .api
+                    .request("PATCH", &format!("/bots/{}/sessions/{session}", self.bot), Some(json!({"archived": true})))
+                    .await;
+                if let Err(error) = result {
+                    eprintln!("Could not archive session {session} ({error:#}).");
+                }
+            }
+        };
+        if tokio::time::timeout(budget, work).await.is_err() {
+            eprintln!("Cancelling live runs took over {budget:?}; inspect the bot's sessions before resubmitting.");
+        }
+    }
+}
+/// One tracked run (see [`LiveRuns::track`]).
+pub struct RunGuard {
+    live: Arc<LiveRuns>,
+    run: Option<Uuid>,
+}
+impl RunGuard {
+    /// The run reached a terminal state: stop tracking it without cancelling.
+    pub fn finish(mut self) {
+        if let Some(run) = self.run.take() {
+            self.live.state.lock().unwrap().runs.remove(&run);
+        }
+    }
+}
+impl Drop for RunGuard {
     fn drop(&mut self) {
         if let Some(run) = self.run.take() {
-            let (api, bot) = (self.api.clone(), self.bot);
+            self.live.state.lock().unwrap().runs.remove(&run);
+            let live = self.live.clone();
             tokio::spawn(async move {
-                let result = api
-                    .request::<Run>("POST", &format!("/bots/{bot}/runs/{run}/cancel"), None)
-                    .await;
-                if result.is_err() {
+                if live.cancel(run).await.is_err() {
                     eprintln!(
                         "Could not confirm cancellation of run {run}; inspect it before resubmitting."
                     );

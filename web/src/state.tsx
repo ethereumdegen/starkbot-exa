@@ -1,7 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
 import { useLocation, useNavigate, type NavigateOptions, type To } from 'react-router-dom';
 import { z } from 'zod';
-import { api, ApiError, errorText, Realtime, uuid, type Stream, type Data } from './transport';
+import { api, ApiError, errorText, Realtime, uuid, type Envelope, type Stream, type Data } from './transport';
 import { commandResult, type Bot, type Me } from './models';
 /** Every instance route lives under `/api/v3` (one instance = one team; no tenant segment). */
 export const API = '/api/v3';
@@ -47,21 +47,36 @@ export function useMountedNavigate() {
   useEffect(()=>{active.current=true;return()=>{active.current=false;};},[]);
   return useCallback((to:To,options?:NavigateOptions)=>{if(active.current)navigate(to,options);},[navigate]);
 }
-export function useResource<T>(path:string|null,schema:z.ZodType<T,z.ZodTypeDef,unknown>,stream?:Stream,resourceId?:string,pagination?:'header'|'tail'|'id'|'read-state'|'channels'|'boards'|'notes') {
+/** `instance` stream events that change each instance-wide list (`instance.activity` carries the collaboration command's `action`). */
+const activity=(event:Envelope,pattern:RegExp)=>event.kind==='instance.activity'&&typeof event.data.action==='string'&&pattern.test(event.data.action);
+export const instanceEvents={
+  bots:(event:Envelope)=>event.kind.startsWith('bot.'),
+  members:(event:Envelope)=>event.kind.startsWith('membership.'),
+  integrations:(event:Envelope)=>event.kind.startsWith('integration.'),
+  channels:(event:Envelope)=>event.kind==='instance.channel_created'||activity(event,/^(chat|channel)\./),
+  boards:(event:Envelope)=>activity(event,/^board\.(create|update)$/),
+};
+/** A GET snapshot, reloaded on events of (`stream`, `resourceId`) for which `relevant` holds (default: every event). */
+export function useResource<T>(path:string|null,schema:z.ZodType<T,z.ZodTypeDef,unknown>,stream?:Stream,resourceId?:string,pagination?:'header'|'tail'|'id'|'read-state'|'channels'|'boards'|'notes',relevant?:(event:Envelope)=>boolean) {
   const {realtime} = useContext(WorkspaceContext) || {realtime:null};
   const [data,setData] = useState<T>(); const [error,setError] = useState(''); const [loading,setLoading] = useState(true);
   const [loadedPath,setLoadedPath] = useState<string|null>();const [errorPath,setErrorPath]=useState<string|null>();
   const loader = useRef<()=>Promise<void>>(async()=>{});
   const pages = useRef(1); const [hasMore,setHasMore] = useState(false);
+  const relevance = useRef(relevant); relevance.current = relevant;
   useEffect(() => {
     let live = true; let chain = Promise.resolve(); const abort = new AbortController();
     setData(undefined); setError(''); setLoading(!!path); setHasMore(false);
     pages.current=1;
+    // The first snapshot's stream cursor is where the subscription starts.
+    let first=true; let subscription:ReturnType<Realtime['subscribe']>|undefined;
     const load = () => {
       chain = chain.catch(()=>{}).then(async()=> {
         if (!path || !live) return;
         try {
-          let cursor:string|null=null; let value:T=await api(path,'GET',undefined,abort.signal,schema,next=>{cursor=next;});
+          let cursor:string|null=null; let streamCursor:string|null=null;
+          let value:T=await api(path,'GET',undefined,abort.signal,schema,next=>{cursor=next;},head=>{streamCursor=head;});
+          if(streamCursor===null&&typeof value==='object'&&value!==null&&'cursor' in value&&typeof value.cursor==='string')streamCursor=value.cursor;
           const collection=pagination==='channels'||pagination==='boards'||pagination==='notes'?pagination:null;
           let metadata=collection?z.record(z.unknown()).parse(value):null;
           let more=collection?metadata?.has_more===true:Array.isArray(value)&&value.length>0&&(pagination==='header'?!!cursor:pagination==='tail'?!!cursor&&value.length>=100:value.length>=100);
@@ -84,16 +99,17 @@ export function useResource<T>(path:string|null,schema:z.ZodType<T,z.ZodTypeDef,
             }
           }
           if(live)setHasMore(!!pagination&&more);
-          if (live) { setData(value); setLoadedPath(path); setError(''); if (stream && resourceId && typeof value === 'object' && value !== null && 'cursor' in value) realtime?.snapshot(stream,resourceId,value.cursor); }
-        } catch (reason) { if (live && !abort.signal.aborted) { setErrorPath(path); setError(errorText(reason)); if(reason instanceof ApiError&&[401,403,404].includes(reason.status))setData(undefined); throw reason; } }
+          if (live) { setData(value); setLoadedPath(path); setError(''); if(first){first=false;subscription?.ready(streamCursor);} }
+        } catch (reason) { if (live && !abort.signal.aborted) { if(first){first=false;subscription?.ready(undefined);} setErrorPath(path); setError(errorText(reason)); if(reason instanceof ApiError&&[401,403,404].includes(reason.status))setData(undefined); throw reason; } }
         finally { if (live) setLoading(false); }
       });
       return chain;
     };
     loader.current = load;
-    const unsubscribe = stream && resourceId ? realtime?.subscribe(stream,resourceId,load) : undefined;
+    // A refused snapshot (4xx) already shows its error; only server or network failures count as a sync failure to retry.
+    subscription = path && stream && resourceId ? realtime?.subscribe(stream,resourceId,()=>load().catch(reason=>{if(!(reason instanceof ApiError&&reason.status<500))throw reason;}),event=>relevance.current?.(event)??true) : undefined;
     void load().catch(()=>{});
-    return () => { live=false; abort.abort(); unsubscribe?.(); };
+    return () => { live=false; abort.abort(); subscription?.close(); };
   },[path,schema,realtime,stream,resourceId,pagination]);
   const refresh = useCallback(()=>loader.current(),[]);
   const loadMore=useCallback(()=>{pages.current++;return loader.current();},[]);

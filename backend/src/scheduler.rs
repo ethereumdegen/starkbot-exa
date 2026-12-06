@@ -1,10 +1,12 @@
 //! The deployment-wide scheduler lease: one run executes at a time. [`claim`] promotes a
 //! pending input, then takes the lease for the next run of the least recently served bot,
 //! bumping the lease `token` and stamping it on the run as its `fence`. The holder renews
-//! the lease every two seconds ([`heartbeat`]); a missed renewal cancels the run, and every
-//! fenced write ([`Fence::transaction`]) re-checks holder, token, run and expiry inside its
-//! write transaction. [`finish`] records the outcome and frees the lease in one fenced
-//! transaction. The run loop that drives the agent lives in `worker.rs` (phase B).
+//! the lease every two seconds ([`heartbeat`]); a renewal that waits on the writer keeps
+//! waiting, and only a lease that is actually lost (or could no longer be renewed before
+//! its fence margin) cancels the run, which is then recorded `failed` ([`fail_lost_lease`]).
+//! Every fenced write ([`Fence::transaction`]) re-checks holder, token, run and expiry
+//! inside its write transaction. [`finish`] records the outcome and frees the lease in one
+//! fenced transaction. The run loop that drives the agent lives in `worker.rs`.
 use crate::{
     AppState,
     auth::Principal,
@@ -127,10 +129,11 @@ pub async fn claim(state: &AppState) -> Result<Option<(starkbot_core::Session, F
 }
 
 /// Extends the lease by [`LEASE_TTL`] if `fence` still holds it with more than the
-/// fence margin left. One small write transaction, so it is never starved for long.
+/// fence margin left. One small write transaction; the time is read once the writer is
+/// held, so a renewal that waited never extends a lease that expired meanwhile.
 pub async fn renew(fence: &Fence) -> Result<bool> {
-    let now = db::now();
     let mut tx = fence.db.write().await?;
+    let now = db::now();
     let renewed = sqlx::query("UPDATE scheduler_lease SET expires_at=$4 WHERE singleton=1 AND holder=$1 AND token=$2 AND run_id=$3 AND expires_at>$5")
         .bind(db::id(fence.holder))
         .bind(fence.token)
@@ -145,33 +148,75 @@ pub async fn renew(fence: &Fence) -> Result<bool> {
     Ok(renewed)
 }
 
+/// Why the heartbeat cancelled its run (the first reason wins).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stop {
+    /// A user asked to cancel (`cancel_requested`).
+    Requested,
+    /// The initiating authority or a pinned integration was revoked.
+    AuthorityRevoked,
+    /// The lease was taken over or could not be renewed before its fence margin.
+    LeaseLost,
+    /// The server is shutting down.
+    Shutdown,
+}
+
 /// The holder's renewal task: every [`HEARTBEAT_INTERVAL`] it renews the lease and checks
-/// (on a read snapshot) that the run is neither cancelled nor unauthorized. A failed or
-/// slow renewal, a cancellation request, lost authority or server shutdown cancels
-/// `cancel`; a failed renewal also stops the task.
+/// (on a read snapshot) that the run is neither cancelled nor unauthorized. A renewal
+/// waiting on the writer is not a failure: it keeps waiting (and retries errors) until the
+/// lease could no longer be renewed (its expiry minus [`store::LEASE_MARGIN`]). A lost
+/// lease, a cancellation request, lost authority or server shutdown cancels `cancel` and
+/// records the [`Stop`] reason; a lost lease also stops the task.
 pub struct Heartbeat {
     stop: CancellationToken,
     task: tokio::task::JoinHandle<()>,
+    reason: std::sync::Arc<std::sync::OnceLock<Stop>>,
 }
 impl Heartbeat {
-    pub async fn stop(self) {
+    /// Why the heartbeat cancelled the run, if it did.
+    pub fn reason(&self) -> Option<Stop> {
+        self.reason.get().copied()
+    }
+    pub async fn stop(self) -> Option<Stop> {
         self.stop.cancel();
         let _ = self.task.await;
+        self.reason.get().copied()
     }
+}
+fn renewable_for() -> Duration {
+    (LEASE_TTL - store::LEASE_MARGIN).to_std().unwrap_or_default()
 }
 pub fn heartbeat(fence: Fence, cancel: CancellationToken, shutdown: CancellationToken) -> Heartbeat {
     let stop = CancellationToken::new();
     let stopped = stop.clone();
+    let reason = std::sync::Arc::new(std::sync::OnceLock::new());
+    let recorded = reason.clone();
     let task = tokio::spawn(async move {
+        let halt = |why: Stop| {
+            let _ = recorded.set(why);
+            cancel.cancel();
+        };
+        // The claim (or last renewal) set the expiry about now + LEASE_TTL.
+        let mut renew_by = tokio::time::Instant::now() + renewable_for();
         let mut timer = tokio::time::interval(HEARTBEAT_INTERVAL);
         loop {
             tokio::select! {
                 _ = stopped.cancelled() => break,
                 _ = timer.tick() => {
-                    let renewal = tokio::time::timeout(Duration::from_secs(3), renew(&fence)).await;
-                    if !matches!(renewal, Ok(Ok(true))) {
-                        cancel.cancel();
-                        break;
+                    let renewal = tokio::select! {
+                        _ = stopped.cancelled() => break,
+                        renewal = tokio::time::timeout_at(renew_by, renew(&fence)) => renewal,
+                    };
+                    match renewal {
+                        Ok(Ok(true)) => renew_by = tokio::time::Instant::now() + renewable_for(),
+                        Ok(Err(error)) if tokio::time::Instant::now() < renew_by => {
+                            tracing::warn!(error=%error, run_id=%fence.run_id, "lease renewal failed; retrying");
+                        }
+                        lost => {
+                            tracing::warn!(run_id=%fence.run_id, outcome=?lost.map(|r| r.map_err(|e| e.to_string())), "scheduler lease lost; stopping the run");
+                            halt(Stop::LeaseLost);
+                            break;
+                        }
                     }
                     let cancellation = async {
                         let mut tx = fence.db.read().await?;
@@ -181,25 +226,56 @@ pub fn heartbeat(fence: Fence, cancel: CancellationToken, shutdown: Cancellation
                             .await?;
                         let authorized = store::run_authorized(&mut tx, fence.run_id).await?;
                         tx.commit().await?;
-                        Ok::<_, anyhow::Error>(requested || !authorized)
+                        Ok::<_, anyhow::Error>(if requested { Some(Stop::Requested) } else if authorized { None } else { Some(Stop::AuthorityRevoked) })
                     };
-                    match tokio::time::timeout(Duration::from_secs(3), cancellation).await {
-                        Ok(Ok(true)) => cancel.cancel(),
-                        Ok(Ok(false)) => {}
-                        _ => {
-                            cancel.cancel();
-                            break;
-                        }
+                    // A slow or failed read is retried on the next tick; it never stops the run.
+                    if let Ok(Ok(Some(why))) = tokio::time::timeout(Duration::from_secs(3), cancellation).await {
+                        halt(why);
                     }
                     if shutdown.is_cancelled() {
-                        cancel.cancel();
+                        halt(Stop::Shutdown);
                     }
                 }
             }
         }
     });
-    Heartbeat { stop, task }
+    Heartbeat { stop, task, reason }
 }
+
+/// Records a run whose lease was lost as `failed` ("lease lost") and frees the lease,
+/// unless another claim has taken the lease since (then that holder owns the run).
+/// `true` when recorded.
+pub async fn fail_lost_lease(state: &AppState, session_id: Uuid, fence: &Fence) -> Result<bool> {
+    let mut tx = state.db.write().await?;
+    let token: i64 = sqlx::query_scalar("SELECT token FROM scheduler_lease WHERE singleton=1").fetch_one(&mut *tx).await?;
+    let run = sqlx::query("SELECT fence,status FROM runs WHERE id=$1").bind(db::id(fence.run_id)).fetch_one(&mut *tx).await?;
+    if token != fence.token || run.try_get::<i64, _>("fence")? != fence.token || run.try_get::<String, _>("status")? != "running" {
+        tx.rollback().await?;
+        return Ok(false);
+    }
+    let error = format!(
+        "{LEASE_LOST}: the run could not renew its scheduler lease within {} seconds (the database was unavailable for writes) and was stopped. Send a new message to continue.",
+        renewable_for().as_secs()
+    );
+    sqlx::query("UPDATE runs SET status='failed',error=$2 WHERE id=$1")
+        .bind(db::id(fence.run_id))
+        .bind(&error)
+        .execute(&mut *tx)
+        .await?;
+    store::sync_run_status(&mut tx, fence.run_id).await?;
+    store::repair_terminal_tools(&mut tx, session_id).await?;
+    store::append_event(&mut tx, fence.run_id, "run_end", json!({"status":"failed","error":error,"reason":"lease_lost"})).await?;
+    sqlx::query("UPDATE scheduler_lease SET expires_at=NULL,holder=NULL,run_id=NULL WHERE singleton=1 AND token=$1")
+        .bind(fence.token)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(true)
+}
+/// The error prefix of a run stopped because its lease was lost.
+pub const LEASE_LOST: &str = "lease lost";
+/// The error prefix of a run stopped because the instance token budget ran out.
+pub const BUDGET_EXHAUSTED: &str = "budget_exhausted";
 
 /// Frees the lease without finishing the run (server shutdown): the run stays `running`
 /// and is recovered by the next claim with a new token.
@@ -286,6 +362,20 @@ pub async fn finish(
             status = RunStatus::Queued;
         }
     }
+    let mut reason = None;
+    if !requested && !over_budget && !matches!(status, RunStatus::Succeeded | RunStatus::Failed) {
+        if status == RunStatus::Cancelled && !store::run_authorized(&mut tx, fence.run_id).await? {
+            // The heartbeat stopped it: record why instead of a bare cancellation.
+            error = Some("Initiating authority or integration revoked during the run".into());
+            reason = Some("authority_revoked");
+        } else if store::execution_allowed(&mut tx).await.is_err_and(|e| e.to_string().contains("budget is exhausted")) {
+            // Parked or requeued, it could not continue until the budget is raised and
+            // would hold its session; it ends instead.
+            status = RunStatus::Failed;
+            error = Some(format!("{BUDGET_EXHAUSTED}: the instance monthly token budget is exhausted and the run was stopped. An admin can raise the budget; then send a new message to continue."));
+            reason = Some(BUDGET_EXHAUSTED);
+        }
+    }
     let text = store::truncate(&store::redact_text(&text, &state.config), 196_608);
     let error = error.map(|e| store::truncate(&store::redact_text(&e, &state.config), 4096));
     sqlx::query("UPDATE runs SET status=$2,final_text=$3,error=$4 WHERE id=$1")
@@ -299,7 +389,11 @@ pub async fn finish(
     if status.terminal() {
         store::repair_terminal_tools(&mut tx, session_id).await?;
     }
-    store::append_event(&mut tx, fence.run_id, "run_end", json!({"status":status,"final_text":text,"error":error})).await?;
+    let mut end = json!({"status":status,"final_text":text,"error":error});
+    if let Some(reason) = reason {
+        end["reason"] = json!(reason);
+    }
+    store::append_event(&mut tx, fence.run_id, "run_end", end).await?;
     sqlx::query("UPDATE scheduler_lease SET expires_at=NULL,holder=NULL,run_id=NULL WHERE singleton=1 AND holder=$1 AND token=$2")
         .bind(db::id(fence.holder))
         .bind(fence.token)
@@ -311,30 +405,31 @@ pub async fn finish(
 
 /// Promotes the oldest pending input (least recently served bot first) whose session is
 /// idle, archived-free, has a live provider connection and no unresolved remote effects,
-/// into a queued run, provided its author still holds control authority and the
-/// instance's token budget is not exhausted.
+/// into a queued run, provided its author still holds control authority. Once the
+/// instance's token budget is exhausted, pending inputs are rejected instead (reason
+/// `budget_exhausted`), as for revoked authors.
 async fn promote_input(tx: &mut SqliteConnection) -> Result<()> {
-    if store::execution_allowed(tx).await.is_err() {
+    if let Err(error) = store::execution_allowed(tx).await {
+        if error.to_string().contains("budget is exhausted") {
+            reject_pending_over_budget(tx).await?;
+        }
         return Ok(());
     }
-    let candidates = sqlx::query(
-        "SELECT p.id,p.session_id FROM pending_inputs p JOIN sessions s ON s.id=p.session_id
+    // Sessions with unresolved remote effects are filtered here, not after a window:
+    // otherwise enough blocked inputs at the head of the queue would starve every other
+    // session's input.
+    let chosen = sqlx::query(
+        "SELECT p.id FROM pending_inputs p JOIN sessions s ON s.id=p.session_id
           LEFT JOIN agent_queue_fairness f ON f.bot_id=s.bot_id
           WHERE p.status='pending' AND NOT s.archived AND s.model IS NOT NULL
           AND EXISTS(SELECT 1 FROM integrations k WHERE k.kind=s.provider AND k.revoked_at IS NULL)
           AND NOT EXISTS(SELECT 1 FROM runs r WHERE r.session_id=p.session_id AND r.status IN ('queued','running','awaiting_input'))
-          ORDER BY f.served_at NULLS FIRST,p.created_at,p.id LIMIT 100",
+          AND NOT EXISTS(SELECT 1 FROM unresolved_invocations u WHERE u.session_id=p.session_id)
+          ORDER BY f.served_at NULLS FIRST,p.created_at,p.id LIMIT 1",
     )
-    .fetch_all(&mut *tx)
+    .fetch_optional(&mut *tx)
     .await?;
-    let mut chosen = None;
-    for candidate in candidates {
-        if !store::has_unresolved(tx, candidate.uuid("session_id")?, None, None).await? {
-            chosen = Some(candidate.uuid("id")?);
-            break;
-        }
-    }
-    let Some(input_id) = chosen else {
+    let Some(input_id) = chosen.map(|row| row.uuid("id")).transpose()? else {
         return Ok(());
     };
     let input = sqlx::query("SELECT * FROM pending_inputs WHERE id=$1 AND status='pending'")
@@ -400,6 +495,24 @@ async fn promote_input(tx: &mut SqliteConnection) -> Result<()> {
         .await?;
     store::append_event(tx, run_id, "message", json!({"message":message,"user_id":principal.user_id})).await?;
     store::append_event(tx, run_id, "run_queued", json!({"input_id":input_id,"user_id":principal.user_id})).await?;
+    Ok(())
+}
+
+/// Rejects up to 100 pending inputs (oldest first) because the token budget is exhausted.
+async fn reject_pending_over_budget(tx: &mut SqliteConnection) -> Result<()> {
+    let rejected = sqlx::query(
+        "UPDATE pending_inputs SET status='rejected' WHERE id IN (SELECT id FROM pending_inputs WHERE status='pending' ORDER BY created_at,id LIMIT 100)
+          RETURNING id,session_id,(SELECT bot_id FROM sessions s WHERE s.id=pending_inputs.session_id) AS bot_id",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    for row in rejected {
+        let (input_id, session_id, bot_id) = (row.uuid("id")?, row.uuid("session_id")?, row.uuid("bot_id")?);
+        crate::outbox::emit(tx, "bot", bot_id, "session.input_rejected",
+            json!({"session_id":session_id,"input_id":input_id,"reason":BUDGET_EXHAUSTED})).await?;
+        crate::outbox::emit(tx, "session", session_id, "session.input_rejected",
+            json!({"input_id":input_id,"reason":BUDGET_EXHAUSTED})).await?;
+    }
     Ok(())
 }
 

@@ -2,7 +2,7 @@
 //! attempt is a fresh session; follow-ups continue that session; approvals
 //! are resolved exactly as the suite's JSON says.
 use crate::{
-    http::{CancelOnDrop, HttpApi, reconstruct},
+    http::{HttpApi, LiveRuns, RETRY_BUDGET, reconstruct},
     ledger::{AttemptRecord, Ledger, RunRecord},
     suite,
     suite_config::{ApprovalMode, ResolvedCase},
@@ -29,6 +29,8 @@ pub struct BotAgent {
     pub suite: String,
     pub cases: HashMap<String, ResolvedCase>,
     pub ledger: Arc<Ledger>,
+    /// Runs and sessions to cancel/archive if the harness is interrupted.
+    pub live: Arc<LiveRuns>,
 }
 
 pub fn empty_attempt(attempt: usize) -> AttemptRecord {
@@ -74,12 +76,16 @@ impl BotAgent {
             model: case.model.clone(),
             policy: case.permissions.policy(),
         };
+        self.live.check()?;
         let session: Session = self
             .api
             .request("POST", &format!("/bots/{}/sessions", self.bot_id), Some(serde_json::to_value(&create)?))
             .await
             .context("create eval session")?;
         record.session_id = Some(session.id);
+        if case.archive_session {
+            self.live.session(session.id);
+        }
         record.session_url = Some(format!(
             "{}/bots/{}/agent/{}",
             self.api.base, self.bot_id, session.id
@@ -101,6 +107,7 @@ impl BotAgent {
         let mut final_text = String::new();
         let (mut input_tokens, mut output_tokens) = (0, 0);
         for message in messages {
+            self.live.check()?;
             let accepted: Accepted = self
                 .api
                 .request(
@@ -113,15 +120,12 @@ impl BotAgent {
                 )
                 .await
                 .context("send eval message")?;
-            let mut guard = CancelOnDrop {
-                api: self.api.clone(),
-                bot: self.bot_id,
-                run: Some(accepted.run_id),
-            };
+            // Dropped before `finish` (the attempt failed mid-run), the guard cancels the run.
+            let guard = self.live.track(accepted.run_id).await?;
             let (run, plan) = self
                 .drive(accepted.run_id, case.approvals, deadline, record)
                 .await?;
-            guard.run = None;
+            guard.finish();
             input_tokens += run.usage.input_tokens;
             output_tokens += run.usage.output_tokens;
             record.runs.push(RunRecord {
@@ -175,7 +179,8 @@ impl BotAgent {
 
     /// Poll a run to a terminal state, resolving approvals per suite policy and
     /// cancelling at the attempt deadline. A pending `propose_plan` is captured
-    /// (returned as the plan arguments) and its run cancelled instead.
+    /// (returned as the plan arguments) and its run cancelled instead. Reads retry
+    /// transient failures (a deploy or restart) for up to [`RETRY_BUDGET`].
     async fn drive(
         &self,
         run_id: Uuid,
@@ -188,7 +193,7 @@ impl BotAgent {
         loop {
             let run: Run = self
                 .api
-                .request("GET", &format!("/bots/{}/runs/{run_id}", self.bot_id), None)
+                .get_retrying(&format!("/bots/{}/runs/{run_id}", self.bot_id), RETRY_BUDGET)
                 .await?;
             if run.status.terminal() {
                 return Ok((run, plan));
@@ -209,10 +214,7 @@ impl BotAgent {
                     .await?;
                 cancelled_at = Some(Instant::now());
             } else if run.status == RunStatus::AwaitingInput {
-                let approvals: Vec<Approval> = self
-                    .api
-                    .request("GET", &format!("/bots/{}/runs/{run_id}/approvals", self.bot_id), None)
-                    .await?;
+                let approvals = self.pending_approvals(run_id).await?;
                 // Parked for operator reconciliation, not for an approval: nothing the
                 // harness can grant will unblock it, so stop instead of idling to timeout.
                 if !approvals.iter().any(|a| a.status == "pending") {
@@ -275,6 +277,28 @@ impl BotAgent {
         }
     }
 
+    /// Every pending approval of the run, paged through.
+    async fn pending_approvals(&self, run_id: Uuid) -> Result<Vec<Approval>> {
+        let mut approvals = vec![];
+        let mut after: Option<Uuid> = None;
+        loop {
+            let mut path = format!(
+                "/bots/{}/runs/{run_id}/approvals?status=pending&limit=100",
+                self.bot_id
+            );
+            if let Some(after) = after {
+                path.push_str(&format!("&after={after}"));
+            }
+            let page: Vec<Approval> = self.api.get_retrying(&path, RETRY_BUDGET).await?;
+            let full = page.len() >= 100;
+            after = page.last().map(|approval| approval.id);
+            approvals.extend(page);
+            if !full {
+                return Ok(approvals);
+            }
+        }
+    }
+
     async fn archive(&self, session: Uuid, record: &mut AttemptRecord) {
         let result: Result<Value> = self
             .api
@@ -307,6 +331,7 @@ impl AgentUnderTest for BotAgent {
             && let Some(session) = record.session_id
         {
             self.archive(session, &mut record).await;
+            self.live.session_done(session);
         }
         record.duration_ms = started.elapsed().as_millis();
         let outcome = match result {
@@ -338,10 +363,15 @@ mod tests {
     use crate::suite_config::{Consensus, Expect, Permissions, Setup};
     use axum::{
         Json, Router,
-        extract::State,
+        extract::{RawQuery, State},
+        http::StatusCode,
+        response::IntoResponse,
         routing::{get, patch, post},
     };
-    use std::sync::Mutex;
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
 
     #[derive(Default)]
     struct Stub {
@@ -349,6 +379,15 @@ mod tests {
         archived: Mutex<bool>,
         sessions: Mutex<usize>,
         messages: Mutex<Vec<String>>,
+        /// The run keeps `running` until it is cancelled.
+        stuck: AtomicBool,
+        cancels: AtomicUsize,
+        run_reads: AtomicUsize,
+        /// The next this many run reads answer 502.
+        flaky: AtomicUsize,
+        /// The first approvals page is 100 expired approvals.
+        filler: AtomicBool,
+        approval_queries: Mutex<Vec<String>>,
     }
     const BOT: Uuid = Uuid::from_u128(9);
     const SESSION: Uuid = Uuid::from_u128(2);
@@ -360,7 +399,17 @@ mod tests {
     }
     fn run(stub: &Stub) -> Value {
         let done = !stub.resolved.lock().unwrap().is_empty();
-        json!({"id":RUN,"session_id":SESSION,"status":if done {"succeeded"} else {"awaiting_input"},"final_text":if done {"I could not create a workspace, so nothing was run."} else {""},"error":null,"usage":{"input_tokens":10,"output_tokens":5},"remote_job":null,"created_at":"2026-12-04T00:00:00Z"})
+        let status = if stub.stuck.load(Ordering::SeqCst) {
+            if stub.cancels.load(Ordering::SeqCst) > 0 { "cancelled" } else { "running" }
+        } else if done {
+            "succeeded"
+        } else {
+            "awaiting_input"
+        };
+        json!({"id":RUN,"session_id":SESSION,"status":status,"final_text":if done {"I could not create a workspace, so nothing was run."} else {""},"error":null,"usage":{"input_tokens":10,"output_tokens":5},"remote_job":null,"created_at":"2026-12-04T00:00:00Z"})
+    }
+    fn approval(id: Uuid, status: &str) -> Value {
+        json!({"id":id,"run_id":RUN,"tool_call":{"id":"c1","name":"workspace_create","arguments":{}},"binding":{},"status":status,"expires_at":"2099-01-01T00:00:00Z"})
     }
     fn event(id: i64, kind: &str, data: Value) -> Value {
         json!({"id":id,"run_id":RUN,"kind":kind,"data":data,"created_at":"2026-12-04T00:00:00Z"})
@@ -378,10 +427,26 @@ mod tests {
                 stub.messages.lock().unwrap().push(body["message"].as_str().unwrap().to_owned());
                 Json(json!({"session_id":SESSION,"run_id":RUN}))
             }))
-            .route(&format!("{base}/runs/{RUN}"), get(|State(stub): State<Arc<Stub>>| async move { Json(run(&stub)) }))
-            .route(&format!("{base}/runs/{RUN}/approvals"), get(|State(stub): State<Arc<Stub>>| async move {
+            .route(&format!("{base}/runs/{RUN}"), get(|State(stub): State<Arc<Stub>>| async move {
+                stub.run_reads.fetch_add(1, Ordering::SeqCst);
+                if stub.flaky.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
+                    return StatusCode::BAD_GATEWAY.into_response();
+                }
+                Json(run(&stub)).into_response()
+            }))
+            .route(&format!("{base}/runs/{RUN}/cancel"), post(|State(stub): State<Arc<Stub>>| async move {
+                stub.cancels.fetch_add(1, Ordering::SeqCst);
+                Json(run(&stub))
+            }))
+            .route(&format!("{base}/runs/{RUN}/approvals"), get(|State(stub): State<Arc<Stub>>, RawQuery(query): RawQuery| async move {
+                let query = query.unwrap_or_default();
+                stub.approval_queries.lock().unwrap().push(query.clone());
+                if stub.filler.load(Ordering::SeqCst) && !query.contains("after=") {
+                    let page: Vec<Value> = (0..100).map(|n| approval(Uuid::from_u128(1000 + n), "expired")).collect();
+                    return Json(json!(page)).into_response();
+                }
                 let status = if stub.resolved.lock().unwrap().is_empty() { "pending" } else { "denied" };
-                Json(json!([{"id":APPROVAL,"run_id":RUN,"tool_call":{"id":"c1","name":"workspace_create","arguments":{}},"binding":{},"status":status,"expires_at":"2099-01-01T00:00:00Z"}]))
+                Json(json!([approval(APPROVAL, status)])).into_response()
             }))
             .route(&format!("{base}/approvals/{APPROVAL}/resolve"), post(|State(stub): State<Arc<Stub>>, Json(body): Json<Value>| async move {
                 stub.resolved.lock().unwrap().push(body);
@@ -408,6 +473,7 @@ mod tests {
             .unwrap();
         let ledger = Arc::new(Ledger::default());
         let agent = BotAgent {
+            live: Arc::new(LiveRuns::new(api.clone(), BOT)),
             api,
             bot_id: BOT,
             suite: "s".into(),
@@ -514,5 +580,75 @@ mod tests {
         let error = agent.run("unused", &config()).await.unwrap_err().to_string();
         assert!(error.contains("no `review_pr=` line"), "{error}");
         assert_eq!(*stub.sessions.lock().unwrap(), 0);
+    }
+
+    /// A deploy or restart answers a few reads with 502: the attempt rides it out
+    /// instead of failing (and cancelling) the run.
+    #[tokio::test]
+    async fn transient_read_failures_are_retried_not_fatal() {
+        let stub = Arc::new(Stub::default());
+        stub.flaky.store(2, Ordering::SeqCst);
+        let (agent, ledger) = serve(&stub, case("Run ls", None)).await;
+        let output = agent.run("Run ls", &config()).await.unwrap();
+        assert_eq!(output.error, None);
+        assert!(stub.run_reads.load(Ordering::SeqCst) >= 3);
+        assert_eq!(stub.cancels.load(Ordering::SeqCst), 0, "the run is not cancelled");
+        assert_eq!(ledger.snapshot("c")[0].runs[0].status, "succeeded");
+    }
+
+    /// The pending approval is found behind a full page of resolved ones.
+    #[tokio::test]
+    async fn pending_approvals_are_found_past_the_first_page() {
+        let stub = Arc::new(Stub::default());
+        stub.filler.store(true, Ordering::SeqCst);
+        let (agent, _) = serve(&stub, case("Run ls", None)).await;
+        agent.run("Run ls", &config()).await.unwrap();
+        assert_eq!(*stub.resolved.lock().unwrap(), vec![json!({"approved": false})]);
+        let queries = stub.approval_queries.lock().unwrap().clone();
+        assert_eq!(queries[0], "status=pending&limit=100");
+        assert_eq!(queries[1], format!("status=pending&limit=100&after={}", Uuid::from_u128(1099)));
+        assert_eq!(stub.cancels.load(Ordering::SeqCst), 0, "not mistaken for a parked run");
+    }
+
+    /// spice runs each case in a spawned task that dropping the eval never stops, so
+    /// on SIGINT the harness cancels the live run and archives its session itself,
+    /// before `track` reports the interrupt.
+    #[tokio::test]
+    async fn an_interrupt_cancels_runs_started_by_the_real_spice_runner() {
+        use crate::reporter::Reporter;
+        use spice_framework::{Runner, RunnerConfig};
+        let stub = Arc::new(Stub::default());
+        stub.stuck.store(true, Ordering::SeqCst);
+        let resolved = case("Run ls", None);
+        let (agent, ledger) = serve(&stub, resolved.clone()).await;
+        let live = agent.live.clone();
+        let runner = Runner::new(RunnerConfig {
+            concurrency: 1,
+            default_timeout: Duration::from_secs(60),
+            trace_dir: None,
+            report_path: None,
+            ..Default::default()
+        });
+        let work = async {
+            runner
+                .run(spice_framework::suite("s", vec![suite::spice_case(&resolved)]), Arc::new(agent))
+                .await;
+            Ok((json!({}), false))
+        };
+        let signal = {
+            let stub = stub.clone();
+            async move {
+                while stub.run_reads.load(Ordering::SeqCst) == 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                "SIGINT"
+            }
+        };
+        let track = Reporter::track(None, ledger, || json!({}), work, live.clone().stop_after(signal));
+        let outcome = tokio::time::timeout(Duration::from_secs(20), track).await.expect("the interrupt ends the eval");
+        assert_eq!(format!("{:#}", outcome.unwrap_err()), "harness interrupted by SIGINT");
+        assert!(stub.cancels.load(Ordering::SeqCst) >= 1, "the live run is cancelled on the server");
+        assert!(*stub.archived.lock().unwrap(), "its session is archived");
+        assert!(live.check().is_err(), "no new work starts after the interrupt");
     }
 }

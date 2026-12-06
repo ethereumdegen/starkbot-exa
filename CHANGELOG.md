@@ -2,11 +2,53 @@
 
 ## Unreleased
 
+### Web: realtime replay, ended sessions, CSRF and sign-in fixes
+
+- Opening a page no longer replays the stream's retained history: snapshot GETs send `x-stream-cursor` (the stream head) and the web subscribes from it. Events are batched per stream; each resource reloads at most once per 250 ms, and `instance.activity` reloads only the list it changes. Opening a session with 200 retained events went from 1,845 API requests in 15 s to 21; 50 chat messages no longer reload `/bots` at all.
+- A tab whose session ended (sign-out elsewhere, expiry, revocation) routes to `/sign-in?next=<page>` on any 401, or on a socket close 1008 followed by a 401 from `/me`, and stops reconnecting. Other `/me` failures keep the workspace and drafts and retry.
+- Browser writes with a stale CSRF token get 403 `csrf_mismatch`; the web refetches the token from `/me` and retries once, or reloads as the other account if another tab signed in as someone else (the write is not replayed).
+- The magic-link page asks "Sign in as <email>?" before using the link and asks again before switching away from a signed-in account (`replace_session`); a used link while signed in says "You're already signed in". The code form asks the same before switching.
+- Device approval never prefills `?user_code=`; the code must be typed, with a warning to approve only a code from your own terminal.
+- The connection pill returns to the connection state after a failed reload (retried with backoff) or an error frame.
+- Desktop: the connect screen no longer claims the OS keychain (the key stays in memory for the app session); Bot Settings is read-only there.
+- `/bots` tells an admin with no model connection to connect a provider and Buildr in Admin → Connections.
+- `npm --prefix web test` runs the web transport tests (Node test runner, esbuild bundle; no new dependencies).
+
+### Clients: CLI, evals harness and desktop fixes
+
+- Evals: SIGINT/SIGTERM cancels every live bot run of the eval and archives its sessions (≤10 s) before uploading partial results; spice's case tasks used to keep the runs going. Reads while driving a run retry network errors, 5xx and 429 for up to 60 s; pending approvals are fetched with `status=pending` and paged. `collaboration` revokes its temporary key on every exit path. `reset.sh` locks per owner, refuses existing repositories without the fixture marker, and has `--adopt`.
+- Desktop: allows the unresolved-operation, resolve and release-lease routes, the approvals `status` filter, and forwards `x-stream-cursor`; a test checks every API route the web calls against the allow-list.
+- CLI: `--bot`/`STARKBOT_BOT_ID` takes a UUID or bot name (empty ignored; bot-less commands never resolve it); flag/env URLs are normalized before matching the profile; `session runs` and `approvals` page through everything (`approvals --pending`); `session list`/`task boards` print the next cursor; `watch` exits 3 failed, 4 cancelled, 130 on Ctrl-C; device login retries transient poll errors and names an unverifiable key's id for revocation.
+- API: `…/runs` and `…/runs/{id}/approvals` send `x-next-cursor` on a full page; approvals take `status=pending`.
+
+### Durability, storage and recovery (single-tenant SQLite)
+
+- A disk-full or I/O error no longer breaks every later write until a restart: a writer connection SQLite left outside its transaction is replaced on next use. `/health/ready` also runs `BEGIN IMMEDIATE; ROLLBACK` on the writer (3 s) and reports `writer` (`ok`/`busy`/`error`; not ok is 503 naming `database writer`).
+- `/health/ready` and the new admin `GET /api/v3/admin/storage` report `database_bytes`, `wal_bytes`, `disk_free_bytes`, `disk_total_bytes`, `disk_low` (under 10 % free; readiness stays 200) and Litestream replication (`replication_stale`, `replication: {enabled, status, last_sync_at, lag_seconds}`, from `LITESTREAM_STATUS_URL`).
+- Hourly retention in small batches: expired browser sessions, futureauth's expired sessions and verification codes, command receipts after 30 days, finished runs' `text_delta` events after 7 days (messages keep the text); then a `wal_checkpoint(TRUNCATE)` while no run executes. Audit tables are kept.
+- Commits use `synchronous=FULL` (durable across a host crash); `journal_size_limit` is 64 MiB.
+- A lease renewal waiting on a busy writer no longer cancels the run; only a lost lease does, and the run is then recorded `failed` ("lease lost: …", `run_end.reason` `lease_lost`). A run the heartbeat stops for revoked authority records that reason.
+- An exhausted token budget mid-run ends the run `failed` (`budget_exhausted: …`) instead of parking it; steering, approving, reconciling or resolving a paused run returns 403 `budget_exhausted`; queued inputs are rejected (`session.input_rejected`, reason `budget_exhausted`).
+- Queued inputs of sessions with unresolved remote effects no longer starve other sessions' inputs (the filter is in the queue query).
+- Shutdown waits up to 25 s for the run worker to release its lease, then closes the database so the WAL is checkpointed and removed.
+- Boot refuses a changed encryption key: the database stores a key check (HMAC-SHA256 of a constant) per key on first boot and names the mismatching key and the fix.
+- Before applying migrations to a database with data, boot writes `${DATA_DIR}/backups/pre-migrate-<from>-to-<to>-<time>.db` when free space allows (keeps 3). A database migrated by a newer build is refused with "this database was upgraded by a newer starkbot-exa (migration N); restore the pre-migrate snapshot … or run a newer image". Migrations run with foreign keys off and must leave `PRAGMA foreign_key_check` clean.
+- Admin backup download: 507 `insufficient_storage` without free space for the database plus 10 %, 409 while another download runs, and no `-journal` left after a failed snapshot.
+- Migration `0004`: a revoked Secrets Store name can be created again (unique among live entries only).
+- 400/422 request errors keep the parser's detail (field and expected type), e.g. "Unprocessable Entity: Failed to deserialize the JSON body into the target type: missing field `color`…".
+
 ### Single-tenant on SQLite, phase A: database, configuration, sign-in (in progress on `single-tenant-sqlite`)
 
 - One SQLite database (`${DATA_DIR}/starkbot.db`, WAL, one `BEGIN IMMEDIATE` writer plus a read-only pool) with a fresh schema (`0001_single_tenant.sql`); the Postgres migrations, row-level security, SQL functions and roles are gone. Conventions (TEXT RFC 3339 microsecond `Z` timestamps, TEXT UUIDs, STRICT tables, FTS5 chat search) are in `SINGLE_TENANT_PLAN.md`.
 - `INTEGRATION_ENCRYPTION_KEY` and `SECRET_STORE_ENCRYPTION_KEY` are generated once into `${DATA_DIR}/keys.json` (0600) unless set in the environment. Required settings are now `PUBLIC_URL`, `FUTUREAUTH_SECRET_KEY` and `ADMIN_EMAILS`; `DATABASE_URL`, `MIGRATION_DATABASE_URL`, `GOOGLE_CLIENT_ID`/`SECRET` and `REDIS_URL` are removed.
 - Sign-in by emailed code or magic link (futureauth) replaces Google: `ADMIN_EMAILS` are admins, email-bound invitations grant their role, `ALLOWED_EMAIL_DOMAINS` join as members, anyone else is refused with no session. Instance-wide roles (admin, member, viewer), user-bound API keys capped by role and revoked on downgrade or disable, device login, members and invitations under `/api/v3`.
+- Security: futureauth 0.6.1. Parallel `POST /api/v3/auth/code/verify` requests could bypass the 4-guess limit per code (each read the same attempt count); attempts are now claimed atomically before the code is compared, and a code or sign-in link signs in exactly one of several parallel requests.
+- Security: a call that uses Secrets Store entries can be approved or denied only by the owner of every named vault, from a browser session; other members, other admins and API keys get 403 ("only the owner of secret X can approve its use"), and dispatch re-checks that the approver still owns each vault. Previously any member, or a control-scoped key, could approve a use of someone else's granted secret.
+- Security: secret redaction is per bot, not per run. Every run of a bot, and that bot's messages, traces, event streams and session diffs, redact (as `[redacted:NAME]`) the current value of each secret granted to the bot or ever used by one of its runs, so a value an earlier run wrote into the workspace no longer leaks through a later `read`, `git show` or the diff. Old values of replaced secrets and values of deleted entries are not covered.
+- Security: sign-in sends (`/auth/code`, `/auth/magic-link`) are limited per email (1 per 30 s, 5 per hour), per client IP (20 per hour) and overall (200 per hour); `device/start` per client IP (10 per hour) and to 500 pending authorizations. Over a limit: 429 `rate_limited` with `Retry-After`. `device/poll` rejects unknown codes from a read. New `TRUST_PROXY_HEADERS=N` takes the client IP N entries from the right of `X-Forwarded-For` (Render `2`, Fly and Caddy `1`); unset, the peer address.
+- Security: verifying a code or link while signed in as a different user returns 409 `session_exists` unless the request sets `replace_session: true`; the link stays usable. New `POST /api/v3/auth/magic-link/preview {token}` returns the link's email and the current session's without using it.
+- Security: `ALLOWED_EMAIL_DOMAINS` admission refuses an address whose canonical form (lowercase, `+tag` removed) matches a disabled user.
+- A missing or revoked provider or Buildr connection on send or queue is 409 `precondition_failed` (was 503). `GET /api/v3/bots/{unknown}/secrets/grant` is 404.
 - The store core and the scheduler lease (claim, fence, heartbeat, expiry, fair queue per bot) run on SQLite. The remaining modules are temporarily out of the build (see "Port status" in `SINGLE_TENANT_PLAN.md`).
 
 ### Single-tenant on SQLite, phase B: Agent Chat, evals, team chat, task boards and realtime
@@ -33,6 +75,9 @@
 - Optional Litestream (0.5.19, checksum-verified) replication to S3-compatible storage (`LITESTREAM_REPLICA_URL`, `LITESTREAM_ACCESS_KEY_ID`/`SECRET_ACCESS_KEY`, `LITESTREAM_ENDPOINT`, `LITESTREAM_REGION`): the entrypoint restores a missing database from the replica at boot, then runs the server under `litestream replicate`. It requires both encryption keys in the environment and refuses to start when they are missing or differ from `keys.json`.
 - Deploy targets: `render.yaml` (image + persistent disk, one instance, `/health/ready`), `deploy/digitalocean/deploy.sh` (Droplet + block storage volume + Docker + Caddy via `doctl` and cloud-init, re-run to upgrade), `fly.toml` (one Machine with a volume), `docker-compose.yml` (named volume, optional Caddy for HTTPS) and a rewritten `.env.example`. Operator guide, backups, restore and upgrades: `docs/hosting.md`. DigitalOcean App Platform is not supported (no volumes).
 - CI runs the whole test suite without Postgres or Redis, lints the deploy scripts, smoke-tests the image (non-root, `/data`, `web backup`, a Litestream replicate-and-restore round trip) and publishes it; the gitleaks scan is unchanged.
+- Restore drop: a database placed at `/data/restore/starkbot.db` (plus an optional `keys.json`) is installed at the next start; the replaced database, its `-wal`/`-shm`, Litestream state and keys move to `/data/backups/replaced-<time>/`. This is the restore path on Render and Fly.io and the way to roll back across a migration with a pre-migrate snapshot. The documented restores now delete `-wal`/`-shm` first, copy keys only when the backup has them, then fix owner and mode.
+- Litestream runs with its control socket; the server gets `LITESTREAM_STATUS_URL` and reports the last replica sync (`replication_stale` after 5 minutes) instead of failing silently.
+- The entrypoint compares environment keys with `keys.json` without surrounding whitespace, as the server does. The Fly.io backup command runs as `starkbot` (`fly ssh console -u starkbot`; as root it broke admin downloads). The Droplet script installs Docker over SSH when cloud-init failed on the first boot, so a re-run recovers. Docs cover both Render shapes (image Blueprint, Dockerfile service) and recommend Auto-Deploy "After CI Checks Pass". CI also runs the arm64 image under QEMU and the entrypoint tests.
 
 ### Bots can use Secrets Store entries in approved commands
 

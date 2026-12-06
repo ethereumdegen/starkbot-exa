@@ -3,7 +3,7 @@ import { Link, Navigate, NavLink, useParams } from 'react-router-dom';
 import { z } from 'zod';
 import { ApiError, INSTANCE, api, native, serverOrigin } from './transport';
 import { date, integrationSchema, memberSchema, policySchema, roleSchema, type Member } from './models';
-import { API, ErrorNotice, Loading, SecondarySidebar, useAction, useBotScope, useResource, useWorkspace } from './state';
+import { API, ErrorNotice, instanceEvents, Loading, SecondarySidebar, useAction, useBotScope, useResource, useWorkspace } from './state';
 const membersSchema=z.array(memberSchema);
 const integrationsSchema=z.array(integrationSchema);
 const invitationsSchema=z.array(z.object({id:z.string().uuid(),email:z.string(),role:roleSchema,created_at:z.string(),expires_at:z.string(),accepted_at:z.string().nullish(),revoked_at:z.string().nullish()}));
@@ -24,7 +24,7 @@ export function AdminPage() {
     </SecondarySidebar><section className="main-panel settings-page">{section==='members'?<Members/>:section==='connections'?<><h1>Connections</h1><Integrations/></>:section==='usage'?<Usage/>:section==='backup'?<Backup/>:<h1>Admin section not found</h1>}</section></main>;
 }
 function Members() {
-  const {me,refreshAuthority}=useWorkspace();const members=useResource(`${API}/members`,membersSchema,'instance',INSTANCE);
+  const {me,refreshAuthority}=useWorkspace();const members=useResource(`${API}/members`,membersSchema,'instance',INSTANCE,undefined,instanceEvents.members);
   const action=useAction();
   // The server keeps one enabled admin; say so plainly instead of echoing the raw conflict.
   const update=(member:Member,change:{role?:string;disabled?:boolean},question:string)=>{if(!confirm(question))return;void action.run(async()=>{try{await api(`${API}/members/${member.id}`,'PATCH',change,undefined,memberSchema);}catch(reason){if(reason instanceof ApiError&&reason.status===409&&reason.message.includes('retain an enabled admin'))throw new Error('This is the last enabled admin. Make another member an admin before demoting or disabling this one.');throw reason;}await Promise.all([members.refresh(),member.id===me.user.id?refreshAuthority():undefined]);});};

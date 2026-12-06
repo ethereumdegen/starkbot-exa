@@ -3,7 +3,7 @@ import { Link, useLocation, useParams } from 'react-router-dom';
 import { z } from 'zod';
 import { api, ApiError, errorText, INSTANCE, serverOrigin, uuid } from './transport';
 import { boardListSchema, boardSnapshot, channelListSchema, channelSnapshot, date, memberSchema, messageSchema, sessionSchema, type ChatMessage } from './models';
-import { API, ErrorNotice, Loading, useAction, useMobileNavigation, useMountedNavigate, useResource, useWorkspace } from './state';
+import { API, ErrorNotice, instanceEvents, Loading, useAction, useMobileNavigation, useMountedNavigate, useResource, useWorkspace } from './state';
 import { BotSelect } from './Bots';
 import { ChatComposer } from './ChatComposer';
 import { ChatNavigation, ChatSearch } from './ChatNavigation';
@@ -35,7 +35,7 @@ export function ChatPage() {
   const {channelId} = useParams();
   const navigate = useMountedNavigate();const location=useLocation();
   const members = useResource(`${API}/members`, membersSchema);
-  const channels = useResource(`${API}/channels?limit=100`, channelListSchema, 'instance', INSTANCE, 'channels');
+  const channels = useResource(`${API}/channels?limit=100`, channelListSchema, 'instance', INSTANCE, 'channels', instanceEvents.channels);
   const [starting,setStarting] = useState<{message?:ChatMessage}>();
   const [drawer,setDrawer] = useState(false);
   const [search,setSearch] = useState(false);

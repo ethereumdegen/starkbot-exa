@@ -7,8 +7,8 @@ One starkbot instance is one team. Everyone admitted to the instance shares its 
 starkbot uses [futureauth](https://github.com/ethereumdegen/futureauth-sdk) to verify email addresses. There are no passwords.
 
 1. On `/sign-in` you enter your email. futureauth sends a one-time **code** (`POST /api/v3/auth/code`) or a **magic link** (`POST /api/v3/auth/magic-link`).
-2. You enter the code, or open the link (it lands on `/sign-in/verify` and posts the token to `/api/v3/auth/magic-link/verify`). Too many wrong codes get 429.
-3. Once futureauth has verified the email, starkbot discards futureauth's own session, applies the admission policy below, and issues its own browser session.
+2. You enter the code, or open the link. The link lands on `/sign-in/verify`, which does nothing on load: it shows "Sign in as <email>?" (from the preview below) and posts the token to `/api/v3/auth/magic-link/verify` only when you click. A link that was already used, opened while you are signed in, just says you're already signed in. Too many wrong codes get 429.
+3. If this browser is already signed in as a **different** user, verifying returns 409 `session_exists` naming both addresses and changes nothing (the link stays usable); the page asks you, and only an explicit `replace_session: true` switches accounts. `POST /api/v3/auth/magic-link/preview {token}` returns the link's address and the current session's without using the link up. This stops a link sent by someone else from silently signing you in to their account.
 
 ### Who may join
 
@@ -19,12 +19,29 @@ Admission is decided at every sign-in, in this order:
 | Email listed in `ADMIN_EMAILS` | Admitted as an enabled admin (restored if demoted or disabled). These users cannot be changed from the members page. |
 | Existing enabled user | Keeps their role |
 | Valid, unexpired invitation for the email | Gets the invitation's role (re-enables a disabled user) |
-| New user whose email domain is in `ALLOWED_EMAIL_DOMAINS` | Joins as member |
+| New user whose email domain is in `ALLOWED_EMAIL_DOMAINS` | Joins as member, unless the address matches a disabled user once both are lowercased and any `+tag` is removed from the local part (`bob+x@example.com` is `bob@example.com`) |
 | Anyone else (including disabled users without an invitation) | 403 `not_admitted`; no session is created |
 
 Invitations are made by admins on **Admin → Members & invitations** (`/admin/members`). They are bound to one email (case-insensitive), single-use and expire after 7 days; issuing a new one for the same email revokes the previous. Every admission settles that email's outstanding invitations (the used one accepted, the rest revoked), so an old invitation cannot later restore access an admin removed.
 
 Sign-in routes require `Origin` to match `PUBLIC_URL` exactly when the header is present.
+
+### Removing an admin
+
+Removing an email from `ADMIN_EMAILS` does **not** demote that user: they stay an enabled admin, because an existing user keeps their role. To remove an admin, first take them out of `ADMIN_EMAILS` (otherwise their next sign-in restores them), then demote or disable them on **Admin → Members & invitations**. If the admin to remove is compromised and is the last enabled admin (the members page refuses to demote the last one), add a new trusted email to `ADMIN_EMAILS` and redeploy, sign in with it, then demote or disable the compromised admin.
+
+### Rate limits
+
+Unauthenticated endpoints are rate-limited in server memory (a restart resets the counters); over the limit they return 429 `rate_limited` with `Retry-After`:
+
+| Endpoint | Limits |
+| --- | --- |
+| `POST /api/v3/auth/code`, `POST /api/v3/auth/magic-link` (shared) | Per email: 1 per 30 s and 5 per hour. Per client IP: 20 per hour. Overall: 200 per hour. |
+| `POST /api/v3/device/start` | Per client IP: 10 per hour. At most 500 pending device authorizations in total. |
+
+The 30-second email limit also means a resend can replace a still-valid code at most once per 30 s, so nobody can keep someone else's code invalid by resending. `device/poll` checks the device code with a read before taking the write lock.
+
+The client IP is the TCP peer address, unless `TRUST_PROXY_HEADERS` is set to the number of trusted proxies that append to `X-Forwarded-For`; then it is that many entries from the right (the address the outermost trusted proxy saw; anything further left is client-supplied). Use `2` on Render (Cloudflare and Render's proxy both append), `1` on Fly and behind the bundled Caddy (`true` means `1`). Leave it unset without such a proxy, or clients could choose their own IP with that header; set it too low and every client shares a proxy's IP.
 
 ## Roles and capabilities
 
@@ -55,7 +72,8 @@ Effective authority is the role **intersected with** the credential's scope (see
 ## Browser sessions and CSRF
 
 - The browser session is the `starkbot_session` cookie: HttpOnly, `SameSite=Lax`, `Secure` on HTTPS, valid 30 days. Only a SHA-256 hash of the token is stored.
-- Unsafe requests (POST, PUT, PATCH, DELETE) with the cookie must send `x-csrf-token` (returned by sign-in, `GET /api/v3/me` and `GET /api/v3/auth/csrf`; derived from the session secret) **and**, when an `Origin` header is present, exactly the `PUBLIC_URL` origin.
+- Unsafe requests (POST, PUT, PATCH, DELETE) with the cookie must send `x-csrf-token` (returned by sign-in, `GET /api/v3/me` and `GET /api/v3/auth/csrf`; derived from the session secret) **and**, when an `Origin` header is present, exactly the `PUBLIC_URL` origin. A missing or stale token gets 403 `csrf_mismatch`. The web app then refetches it from `/me` and retries once, but only if `/me` still names the same user; if another account signed in from another tab, the tab reloads as that account and the write is not replayed.
+- When a session ends (sign-out elsewhere, expiry, revocation, a disabled user), any 401, or a realtime close with 1008 followed by a 401 from `/me`, clears the tab and routes to `/sign-in?next=<page>`; the socket stops reconnecting.
 - **Account** (`/account`) lists your signed-in browsers; revoke one, or sign out everywhere (`POST /api/v3/auth/sessions/revoke-all`).
 - Some actions are **browser-only**: an API key gets 403 even with enough scope. These are minting keys, approving devices, managing members and invitations, revoking keys, managing secrets and grants, creating and renaming bots, and managing skills.
 
@@ -75,7 +93,7 @@ Keys let the CLI, the eval harness and scripts act as you. Create them on **Acco
 `starkbot login --device` lets the CLI get a key without pasting one:
 
 1. The CLI calls `POST /api/v3/device/start` and prints a verification URL (`${PUBLIC_URL}/device`) and a 12-character code. The CLI refuses a verification URL on another origin.
-2. You open the URL in a browser signed in to the instance and approve the code, choosing the key's scope (default `control`, capped by your role). Approval needs a browser session; API keys cannot approve devices.
+2. You open the URL in a browser signed in to the instance and **type** the code shown in your terminal (the page never prefills it from the URL, so a link someone sends you cannot pre-arm an approval), choosing the key's scope (default `control`, capped by your role). Only approve a code you just saw in your own terminal. Approval needs a browser session; API keys cannot approve devices.
 3. The CLI polls `POST /api/v3/device/poll` (at most every 5 seconds; faster gets 429) and receives a 90-day key once. If your authority changed between approval and polling, no key is minted.
 
 Device codes expire after 10 minutes. Neither the URL nor the polling output carries a bearer credential.
@@ -93,9 +111,9 @@ Each user has a personal vault (`/secrets`) of named values, encrypted with AES-
 How a bot uses a granted secret ([agent.md](agent.md#secrets-in-commands)):
 
 - **Names only to the model.** `secrets_list` returns names, descriptions and whether each entry is usable (`use` scope and a valid, unreserved environment variable name). No tool returns a value.
-- **Exact approval, every time.** A `bash`, `build`, `test` or `serve` call naming `secrets` always pauses for a human's exact-action approval, which shows the names and binds each entry's id and version into the digest. Instance policy and auto mode never grant secret use; plan mode refuses it.
+- **Exact approval by the owner, every time.** A `bash`, `build`, `test` or `serve` call naming `secrets` always pauses for an exact-action approval, which shows the names and binds each entry's id and version into the digest. Only the owner of **every** named secret's vault may resolve it, from a signed-in browser: other members, other admins and API keys get 403 ("only the owner of secret X can approve its use"), and dispatch re-checks that the approver still owns each vault. Granting lets the bot *ask* to use your secrets; only you can approve each use. Instance policy and auto mode never grant secret use; plan mode refuses it.
 - **Decrypted only at dispatch.** Inside the dispatch checkpoint the server re-resolves the grant, decrypts the entries and records one `secret_access_audit` row per entry (secret, bot, run, tool call, approval, approver, time). The values travel to Buildr only in the request body's `env`; Buildr exports them in the script it sends on stdin, never in a URL, the recorded command or its run tables, and refuses reserved names (`PATH`, `HOME`, `LD_*`, …) and values outside 8–16384 bytes.
-- **Redacted twice.** Buildr replaces each value with `[redacted:NAME]` in command output, run rows and logs. Independently, the values join the run's redaction set: tool results, events, messages, stored context, checkpoints and the final text are scrubbed, and a resumed run reloads the set from its audit rows. Redaction only matches the value as written; a command can still transform and print it (for example base64), so approve only commands you trust with the secret. An approved command has the secret in its environment and can send it anywhere its network reaches.
+- **Redacted twice.** Buildr replaces each value with `[redacted:NAME]` in command output, run rows and logs. Independently, the server redacts as `[redacted:NAME]` the current value of every secret granted to the bot, or ever used by one of its runs (`secret_access_audit`), from every run of that bot (tool results, events, messages, stored context, checkpoints, the final text) and from that bot's API output (messages, traces and event streams, session diffs). So a value a command wrote into a file is still scrubbed when a later run `read`s it or `git show`s it. Limits: redaction only matches the value as written; a command can still transform and print it (for example base64), so approve only commands you trust with the secret. Only values the server can still decrypt are known: after a secret's value is replaced, its old value is no longer redacted, and after its row is deleted, neither is its value. An approved command has the secret in its environment and can send it anywhere its network reaches; a `serve` process keeps it until stopped.
 
 ### Encryption keys
 

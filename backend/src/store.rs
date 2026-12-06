@@ -103,13 +103,26 @@ pub fn truncate(s: &str, max: usize) -> String {
     }
     format!("{}\n[output truncated]", &s[..end])
 }
-pub fn redact_text(text: &str, config: &Config) -> String {
+/// Replaces each Secrets Store value in `config.named_secrets` (longest first) with
+/// `[redacted:NAME]`, and each other `config.secrets` value with `[REDACTED]`.
+fn redact_values(text: &str, config: &Config) -> String {
     let mut out = text.to_owned();
+    let mut named: Vec<&(String, String)> = config.named_secrets.iter().filter(|(_, value)| !value.is_empty()).collect();
+    named.sort_by_key(|(_, value)| std::cmp::Reverse(value.len()));
+    for (name, value) in named {
+        if out.contains(value.as_str()) {
+            out = out.replace(value.as_str(), &format!("[redacted:{name}]"));
+        }
+    }
     for secret in &config.secrets {
-        if !secret.is_empty() {
+        if !secret.is_empty() && out.contains(secret.as_str()) {
             out = out.replace(secret, "[REDACTED]");
         }
     }
+    out
+}
+pub fn redact_text(text: &str, config: &Config) -> String {
+    let mut out = redact_values(text, config);
     // Control/Buildr keys and common provider keys must not survive traces even when not server-held.
     for prefix in ["sbe_", "bsk_", "sk-", "sk-ant-"] {
         let mut offset = 0;
@@ -161,22 +174,15 @@ pub fn sanitize(value: &Value, config: &Config) -> Value {
         value
     }
 }
-/// `value` with every exact occurrence of a `secrets` entry in its strings replaced by
-/// `[REDACTED]`; nothing is truncated or reshaped, so durable recovery state (tool
-/// checkpoints) stays replayable while never holding a secret value.
-pub fn mask_secrets(value: &Value, secrets: &[String]) -> Value {
+/// `value` with every exact occurrence of a redaction-set value in its strings replaced
+/// (`[redacted:NAME]` for Secrets Store values, `[REDACTED]` otherwise); nothing is
+/// truncated or reshaped, so durable recovery state (tool checkpoints) stays replayable
+/// while never holding a secret value.
+pub fn mask_secrets(value: &Value, config: &Config) -> Value {
     match value {
-        Value::String(s) => {
-            let mut out = s.clone();
-            for secret in secrets.iter().filter(|secret| !secret.is_empty()) {
-                if out.contains(secret.as_str()) {
-                    out = out.replace(secret.as_str(), "[REDACTED]");
-                }
-            }
-            Value::String(out)
-        }
-        Value::Array(items) => Value::Array(items.iter().map(|item| mask_secrets(item, secrets)).collect()),
-        Value::Object(map) => Value::Object(map.iter().map(|(key, item)| (key.clone(), mask_secrets(item, secrets))).collect()),
+        Value::String(s) => Value::String(redact_values(s, config)),
+        Value::Array(items) => Value::Array(items.iter().map(|item| mask_secrets(item, config)).collect()),
+        Value::Object(map) => Value::Object(map.iter().map(|(key, item)| (key.clone(), mask_secrets(item, config))).collect()),
         other => other.clone(),
     }
 }

@@ -12,9 +12,10 @@
 # root-only file (/opt/starkbot/.env, mode 0600), never into cloud-init user data (which
 # any process on the Droplet can read from the metadata service), and the unit starts.
 #
-# Re-running is safe: existing resources are reused, the compose file, unit and
-# environment are rewritten, and the unit restarts, pulling the image (that is how you
-# upgrade). Nothing is ever deleted.
+# Re-running is safe: existing resources are reused, Docker is installed over SSH when
+# missing (which also recovers a Droplet whose first cloud-init run failed), the compose
+# file, unit and environment are rewritten, and the unit restarts, pulling the image
+# (that is how you upgrade). Nothing is ever deleted.
 #
 # The env file is .env.example filled in (FUTUREAUTH_SECRET_KEY and ADMIN_EMAILS
 # required). PUBLIC_URL, DATA_DIR and the STARKBOT_*/COMPOSE_PROFILES compose settings
@@ -120,7 +121,7 @@ if [ -z "$ssh_key" ] || [ ! -f "$ssh_key" ]; then
     die "no SSH public key found; pass --ssh-key"
 fi
 fingerprint=$(ssh-keygen -E md5 -lf "$ssh_key" | awk '{print $2}' | sed 's/^MD5://')
-if doctl compute ssh-key list --format FingerPrint --no-header | grep -qx "$fingerprint"; then
+if grep -qx "$fingerprint" <<<"$(doctl compute ssh-key list --format FingerPrint --no-header)"; then
     log "SSH key $fingerprint is already in DigitalOcean"
 else
     log "importing SSH key $ssh_key"
@@ -286,14 +287,24 @@ until remote true 2>/dev/null; do
 done
 log "waiting for cloud-init to finish"
 # shellcheck disable=SC2016 # $? is evaluated by the remote shell
-remote 'cloud-init status --wait >/dev/null; rc=$?; [ "$rc" -eq 0 ] || [ "$rc" -eq 2 ]' \
-    || die "cloud-init failed on the Droplet (ssh root@$ip cloud-init status --long)"
+if ! remote 'cloud-init status --wait >/dev/null; rc=$?; [ "$rc" -eq 0 ] || [ "$rc" -eq 2 ]'; then
+    # cloud-init runs once per Droplet, so a failed first boot (an apt outage, say) is
+    # never retried by it: the steps below install everything it would have, idempotently.
+    echo "warning: cloud-init failed on the Droplet (ssh root@$ip cloud-init status --long); installing over SSH instead" >&2
+fi
+log "installing Docker (skipped when present)"
+remote 'command -v docker >/dev/null && docker compose version >/dev/null 2>&1 || {
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get -o DPkg::Lock::Timeout=600 update -q &&
+    apt-get -o DPkg::Lock::Timeout=600 install -y -q docker.io docker-compose-v2
+}' || die "installing Docker on the Droplet failed; fix the cause (ssh root@$ip) and re-run"
+remote 'systemctl enable --now docker.service >/dev/null 2>&1' || die "docker.service did not start on the Droplet"
 
 env_tmp=$(mktemp)
 trap 'rm -f "$env_tmp"' EXIT
 chmod 600 "$env_tmp"
 {
-    grep -v -E '^(export[[:space:]]+)?(PUBLIC_URL|DATA_DIR|STARKBOT_IMAGE|STARKBOT_DATA|STARKBOT_DOMAIN|STARKBOT_PORT|COMPOSE_PROFILES)=' "$env_file" || true
+    grep -v -E '^(export[[:space:]]+)?(PUBLIC_URL|DATA_DIR|STARKBOT_IMAGE|STARKBOT_DATA|STARKBOT_DOMAIN|STARKBOT_PORT|COMPOSE_PROFILES|TRUST_PROXY_HEADERS)=' "$env_file" || true
     echo
     echo "# Set by deploy/digitalocean/deploy.sh"
     echo "PUBLIC_URL=$public_url"
@@ -302,6 +313,8 @@ chmod 600 "$env_tmp"
     echo "STARKBOT_PORT=127.0.0.1:8080"
     echo "STARKBOT_DOMAIN=$site"
     echo "COMPOSE_PROFILES=https"
+    # Caddy appends X-Forwarded-For; the app port is bound to 127.0.0.1 only.
+    echo "TRUST_PROXY_HEADERS=1"
 } >"$env_tmp"
 
 log "installing configuration"

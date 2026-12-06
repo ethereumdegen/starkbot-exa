@@ -17,13 +17,16 @@ pub mod model_catalog;
 pub mod openapi;
 pub mod outbox;
 mod prompts;
+pub mod ratelimit;
 pub mod realtime;
 pub mod runtime;
 pub mod scheduler;
 pub mod secret_use;
 pub mod settle;
 pub mod skills;
+pub mod storage;
 pub mod store;
+pub mod stream_cursor;
 pub mod team;
 pub mod validate;
 pub mod worker;
@@ -50,6 +53,8 @@ pub struct AppState {
     pub todos: Arc<std::sync::Mutex<std::collections::HashMap<uuid::Uuid, (u64, Vec<starkbot_core::TodoPhase>)>>>,
     /// In-process realtime: outbox wake hints, socket capacity, presence leases.
     pub realtime: Arc<realtime::Hub>,
+    /// In-memory rate limits for sign-in sends and device starts.
+    pub limits: Arc<ratelimit::Limits>,
     /// The run's Buildr client and tool executor. `None` on the instance state: a run
     /// gets them from its pinned Buildr connection (`integrations::state_for_run`).
     pub buildr: Option<BuildrClient>,
@@ -60,9 +65,11 @@ pub struct AppState {
     pub scheduler_done: CancellationToken,
 }
 impl AppState {
-    /// Opens and migrates the database and creates futureauth's tables.
+    /// Opens and migrates the database, verifies the encryption keys against the database's
+    /// key checks, and creates futureauth's tables.
     pub async fn open(config: config::Config) -> anyhow::Result<Self> {
         let db = db::Db::open(&config.data_dir).await?;
+        keys::verify_checks(&db, &config.encryption_key, &config.secrets_encryption_key).await?;
         let futureauth = FutureAuth::new(
             db.writer.clone(),
             FutureAuthConfig {
@@ -83,6 +90,7 @@ impl AppState {
             shutdown: CancellationToken::new(),
             todos: Arc::default(),
             realtime: Arc::new(realtime::Hub::new()),
+            limits: Arc::default(),
             buildr: None,
             executor: None,
             wake: Arc::new(Notify::new()),
@@ -90,11 +98,12 @@ impl AppState {
         })
     }
 }
-/// The application: starts the background tasks (run worker, realtime publisher) and
-/// returns the router.
+/// The application: starts the background tasks (run worker, realtime publisher, hourly
+/// retention) and returns the router.
 pub fn app(state: AppState) -> Router {
     worker::start(state.clone());
     realtime::start(state.clone());
+    storage::start(state.clone());
     routes(state)
 }
 /// The router alone, without background tasks (tests drive the worker explicitly).
@@ -174,6 +183,7 @@ pub fn routes(state: AppState) -> Router {
             }
         })
         .layer(axum::extract::DefaultBodyLimit::max(98_304))
+        .layer(axum::middleware::from_fn_with_state(state.clone(), stream_cursor::layer))
         .layer(axum::middleware::map_response(health::normalize_error))
         .layer(tower_http::set_header::SetResponseHeaderLayer::if_not_present(
             header::X_CONTENT_TYPE_OPTIONS,
@@ -204,6 +214,8 @@ mod exec_tests;
 #[cfg(test)]
 mod secret_use_tests;
 #[cfg(test)]
+mod security_tests;
+#[cfg(test)]
 mod instance_tests;
 #[cfg(test)]
 mod api_tests;
@@ -223,3 +235,7 @@ mod realtime_port_tests;
 mod identity_port_tests;
 #[cfg(test)]
 mod recovery_tests;
+#[cfg(test)]
+mod web_contract_tests;
+#[cfg(test)]
+mod durability_tests;

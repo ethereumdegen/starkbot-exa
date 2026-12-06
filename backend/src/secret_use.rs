@@ -3,13 +3,18 @@
 //! `metadata` grants let the bot see names; `use` grants let a shell call (`bash`,
 //! `build`, `test`, `serve`) name entries in `secrets`, which the runtime decrypts at
 //! dispatch and sends as Buildr `env` under the same name. Every such call needs an exact
-//! approval naming the secrets (bound into its digest by [`binding`]); each injection is
-//! audited ([`audit`]) and the values join the run's redaction set ([`run_values`]).
-//! The model receives names, never values.
+//! approval naming the secrets (bound into its digest by [`binding`]) that only the owner
+//! of every named vault may give ([`approver_owns`]); each injection is audited
+//! ([`audit`]). Every run of the bot, and the bot's API output, redact the values of all
+//! secrets granted to it or ever used by it ([`bot_values`]). The model receives names,
+//! never values.
 use crate::{
-    AppState, bots,
+    AppState,
+    auth::{ApiError, ApiResult, Principal},
+    bots,
     db::{self, RowExt},
 };
+use axum::http::StatusCode;
 use aes_gcm::{
     Nonce,
     aead::{Aead, Payload},
@@ -25,6 +30,8 @@ use uuid::Uuid;
 pub(crate) struct Granted {
     pub id: Uuid,
     pub vault_id: Uuid,
+    /// The vault's owner: the only user who may approve this entry's use.
+    pub owner_user_id: Uuid,
     pub name: String,
     pub description: Option<String>,
     pub key_version: i64,
@@ -36,7 +43,7 @@ pub(crate) struct Granted {
 /// The bot's granted entries, by name.
 pub(crate) async fn granted(tx: &mut SqliteConnection, bot_id: Uuid) -> Result<Vec<Granted>> {
     let rows = sqlx::query(
-        "SELECT e.id,e.vault_id,e.name,e.metadata,e.key_version,e.ciphertext,g.scope FROM secret_entries e
+        "SELECT e.id,e.vault_id,v.owner_user_id,e.name,e.metadata,e.key_version,e.ciphertext,g.scope FROM secret_entries e
            JOIN bot_secret_grants g ON g.vault_id=e.vault_id AND g.bot_id=$1 AND g.revoked_at IS NULL AND (g.expires_at IS NULL OR g.expires_at>$2)
            JOIN secret_vaults v ON v.id=e.vault_id
            JOIN users u ON u.id=v.owner_user_id AND u.disabled_at IS NULL AND u.role<>'viewer'
@@ -52,6 +59,7 @@ pub(crate) async fn granted(tx: &mut SqliteConnection, bot_id: Uuid) -> Result<V
             Ok(Granted {
                 id: row.uuid("id")?,
                 vault_id: row.uuid("vault_id")?,
+                owner_user_id: row.uuid("owner_user_id")?,
                 name: row.try_get("name")?,
                 description: metadata["description"].as_str().map(str::to_owned).filter(|d| !d.trim().is_empty()),
                 key_version: row.try_get("key_version")?,
@@ -177,25 +185,79 @@ pub(crate) async fn audit(
     Ok(())
 }
 
-/// The current values of the entries `run_id` injected, so a resumed run redacts them
-/// again. An entry that can no longer be decrypted is skipped with a warning.
-pub(crate) async fn run_values(state: &AppState, tx: &mut SqliteConnection, run_id: Uuid) -> Result<Vec<String>> {
+/// Refuses resolving an approval whose `binding` names secrets unless `principal` is a
+/// browser session of the user who owns the vault of every named secret. Members, other
+/// admins and API keys get 403; a name that no longer resolves gets 409.
+pub(crate) async fn approver_owns(tx: &mut SqliteConnection, principal: &Principal, binding: &Value) -> ApiResult<()> {
+    let Some(secrets) = binding["secrets"].as_array().filter(|secrets| !secrets.is_empty()) else {
+        return Ok(());
+    };
+    for secret in secrets {
+        let name = secret["name"].as_str().unwrap_or_default();
+        let Some(id) = secret["secret_id"].as_str() else {
+            return Err(ApiError::conflict(format!("secret {name} is no longer granted to this bot; deny this approval")));
+        };
+        let owner: Option<String> = sqlx::query_scalar("SELECT v.owner_user_id FROM secret_entries e JOIN secret_vaults v ON v.id=e.vault_id WHERE e.id=$1")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        if principal.credential_kind != "session" || owner != Some(principal.user_id.to_string()) {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                format!("only the owner of secret {name} can approve its use, from a signed-in browser"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The bot's redaction set: `(name, current value)` of every entry whose vault is granted
+/// to `bot_id` now, or that any run of the bot ever injected (`secret_access_audit`),
+/// including revoked entries while their ciphertext remains. An entry that can no longer
+/// be decrypted is skipped with a warning. A value overwritten by a replace, or an entry
+/// whose row is gone, is no longer known and cannot be redacted.
+pub(crate) async fn bot_values(state: &AppState, tx: &mut SqliteConnection, bot_id: Uuid) -> Result<Vec<(String, String)>> {
     let rows = sqlx::query(
-        "SELECT DISTINCT e.id,e.vault_id,e.name,e.ciphertext FROM secret_access_audit a JOIN secret_entries e ON e.id=a.secret_id
-          WHERE a.run_id=$1 AND a.operation='use'",
+        "SELECT e.id,e.vault_id,e.name,e.ciphertext FROM secret_entries e
+          WHERE e.vault_id IN (SELECT vault_id FROM bot_secret_grants WHERE bot_id=$1 AND revoked_at IS NULL)
+             OR e.id IN (SELECT secret_id FROM secret_access_audit WHERE bot_id=$1 AND operation='use')",
     )
-    .bind(db::id(run_id))
+    .bind(db::id(bot_id))
     .fetch_all(&mut *tx)
     .await?;
     let mut values = Vec::with_capacity(rows.len());
     for row in rows {
         let name: String = row.try_get("name")?;
         match decrypt_value(state, row.uuid("vault_id")?, row.uuid("id")?, &name, &row.try_get::<String, _>("ciphertext")?) {
-            Ok(value) => values.push(value),
-            Err(error) => tracing::warn!(%run_id, secret = %name, "an injected secret cannot rejoin the run's redaction set: {error}"),
+            Ok(value) => values.push((name, value)),
+            Err(error) => tracing::warn!(%bot_id, secret = %name, "a secret cannot join the bot's redaction set: {error}"),
         }
     }
     Ok(values)
+}
+
+/// `config` whose redaction set also holds the bot's secret values ([`bot_values`]), for
+/// API output of the bot's sessions and workspace.
+pub(crate) async fn bot_redaction(state: &AppState, bot_id: Uuid) -> ApiResult<std::sync::Arc<crate::config::Config>> {
+    let mut tx = state.db.read().await?;
+    let values = bot_values(state, &mut tx, bot_id).await.map_err(|e| ApiError::unavailable(e.to_string()))?;
+    tx.commit().await?;
+    Ok(with_values(&state.config, values))
+}
+
+/// `config` plus `values` in its named redaction set (deduplicated).
+pub(crate) fn with_values(config: &std::sync::Arc<crate::config::Config>, values: Vec<(String, String)>) -> std::sync::Arc<crate::config::Config> {
+    if values.is_empty() {
+        return config.clone();
+    }
+    let mut next = (**config).clone();
+    for (name, value) in values {
+        if !value.is_empty() && !next.named_secrets.iter().any(|(_, known)| *known == value) {
+            next.named_secrets.push((name, value));
+        }
+    }
+    std::sync::Arc::new(next)
 }
 
 /// The backend-owned `secrets_list` tool (Read).

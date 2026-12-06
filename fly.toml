@@ -21,6 +21,8 @@ kill_timeout = "60s"
   # The exact external origin: https://<app>.fly.dev, or your custom domain.
   PUBLIC_URL = "https://starkbot-exa.fly.dev"
   DATA_DIR = "/data"
+  # Fly's proxy appends X-Forwarded-For: rate limits use the real client IP.
+  TRUST_PROXY_HEADERS = "1"
   RUST_LOG = "info"
 
 [mounts]

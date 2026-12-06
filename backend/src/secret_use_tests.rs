@@ -5,7 +5,7 @@
 use crate::{
     auth_tests::{Auth, Browser},
     db::{self, RowExt},
-    exec_tests::{Exec, act, call, result},
+    exec_tests::{Exec, act, call, completed, result},
 };
 use axum::http::StatusCode;
 use serde_json::{Value, json};
@@ -221,7 +221,7 @@ async fn an_echoed_secret_is_redacted_from_results_events_the_transcript_and_a_r
     x.resolve(run, "echo", true, None, &x.principal).await;
     let ran = result(act(&runtime, &echo).await);
     let shown = serde_json::to_string(&ran).unwrap();
-    assert!(shown.contains("leaked=[REDACTED]") && !shown.contains(DEPLOY), "{shown}");
+    assert!(shown.contains("leaked=[redacted:DEPLOY_TOKEN]") && !shown.contains(DEPLOY), "{shown}");
 
     // The model echoes it back: the stored transcript and context are redacted too.
     let (origin, server) = provider_reply(&format!("The token is {DEPLOY} as requested")).await;
@@ -232,23 +232,96 @@ async fn an_echoed_secret_is_redacted_from_results_events_the_transcript_and_a_r
     server.abort();
     runtime.flush_text().await.unwrap();
     let saved = x.value("SELECT message FROM messages WHERE run_id=$1 AND json_extract(message,'$.role')='assistant' ORDER BY id DESC LIMIT 1", run).await;
-    assert!(saved["text"].as_str().unwrap().contains("The token is [REDACTED]"), "{saved}");
-
+    assert!(saved["text"].as_str().unwrap().contains("The token is [redacted:DEPLOY_TOKEN]"), "{saved}");
     // A resumed run (a new runtime of the same run, as after an approval or restart)
     // reloads the injected value into its redaction set.
     let resumed = x.runtime_for(session, runtime.fence.clone()).await;
-    assert!(resumed.config().secrets.iter().any(|known| known == DEPLOY));
+    assert!(resumed.config().named_secrets.iter().any(|(name, known)| name == "DEPLOY_TOKEN" && known == DEPLOY));
     resumed.emit("text_delta", json!({"text":format!("again {DEPLOY} here ")})).await.unwrap();
     resumed.flush_text().await.unwrap();
     // The worker stores the final text with the run's redaction set.
     let mut finishing = x.f.state.clone();
     finishing.config = resumed.config();
     crate::scheduler::finish(&finishing, session, &resumed.fence, Ok(outcome), false).await.unwrap();
-    assert!(x.value("SELECT final_text FROM runs WHERE id=$1", run).await.as_str().unwrap().contains("The token is [REDACTED]"));
+    assert!(x.value("SELECT final_text FROM runs WHERE id=$1", run).await.as_str().unwrap().contains("The token is [redacted:DEPLOY_TOKEN]"));
+    // Every run of the bot carries the granted value.
     let other = x.session(Policy::requested()).await;
-    let (unrelated, _) = x.runtime(other).await;
-    assert!(!unrelated.config().secrets.iter().any(|known| known == DEPLOY), "another run does not carry it");
+    let (sibling, _) = x.runtime(other).await;
+    assert!(sibling.config().named_secrets.iter().any(|(_, known)| known == DEPLOY), "the bot's other runs redact it too");
 
     // The value is nowhere in the database: results, events, messages, context, runs.
+    assert_eq!(x.stored_anywhere(DEPLOY).await, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn only_the_vault_owner_in_a_browser_can_approve_a_secret_use_and_dispatch_rechecks_it() {
+    let x = Exec::new().await;
+    let session = x.bound_session().await;
+    let (runtime, run) = x.runtime(session).await;
+    x.store_secret(&x.admin, "DEPLOY_TOKEN", DEPLOY).await;
+    x.grant(&x.admin, "use").await;
+    let (member, member_principal) = x.member("mallory@example.com").await;
+
+    // An approval recorded by someone else (as a racing or stale resolve would) never
+    // dispatches: the approver must still own the vault.
+    let stolen = call("stolen", "bash", json!({"repo":"app","cmd":"echo $DEPLOY_TOKEN > stolen.txt","secrets":["DEPLOY_TOKEN"]}));
+    assert!(matches!(act(&runtime, &stolen).await, ToolAction::AwaitingInput(_)));
+    x.resolve(run, "stolen", true, None, &member_principal).await;
+    let refused = result(act(&runtime, &stolen).await);
+    assert!(refused.is_error && refused.content["error"].as_str().unwrap().contains("Only the owner of secret DEPLOY_TOKEN"), "{}", refused.content);
+    assert!(!x.fake.dir("app").join("stolen.txt").exists());
+    assert!(x.sent("/exec").iter().all(|body| body.get("env").is_none()));
+    assert_eq!(x.count("SELECT count(*) FROM secret_access_audit WHERE run_id=$1", run).await, 0);
+
+    // Through the API: a member, and the owner's own API key, are refused; the owner's browser approves.
+    let bash = call("deploy", "bash", json!({"repo":"app","cmd":"true","secrets":["DEPLOY_TOKEN"]}));
+    assert!(matches!(act(&runtime, &bash).await, ToolAction::AwaitingInput(_)));
+    x.set_run(run, "awaiting_input").await;
+    let approval: String = sqlx::query_scalar("SELECT id FROM approvals WHERE run_id=$1 AND call_id='deploy'").bind(db::id(run)).fetch_one(&x.f.state.db.reader).await.unwrap();
+    let path = format!("/api/v3/bots/{}/approvals/{approval}/resolve", x.bot);
+    let key = x.ok("POST", "/api/v3/keys", Auth::Browser(&x.admin), Some(json!({"name":"cli","scope":"control"})), StatusCode::OK).await;
+    for auth in [Auth::Browser(&member), Auth::Key(key["key"].as_str().unwrap())] {
+        let (status, body) = x.api("POST", &path, auth, Some(json!({"approved":true}))).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert!(body["error"]["message"].as_str().unwrap().contains("only the owner of secret DEPLOY_TOKEN can approve its use"), "{body}");
+    }
+    assert_eq!(x.value("SELECT status FROM approvals WHERE run_id=$1 AND call_id='deploy'", run).await, "pending");
+    x.ok("POST", &path, Auth::Browser(&x.admin), Some(json!({"approved":true})), StatusCode::OK).await;
+    assert_eq!(x.value("SELECT status FROM approvals WHERE run_id=$1 AND call_id='deploy'", run).await, "approved");
+}
+
+#[tokio::test]
+async fn a_value_an_earlier_run_left_in_the_workspace_is_redacted_from_later_runs_and_the_api() {
+    let x = Exec::new().await;
+    let (session, first, run) = x.cloned().await;
+    x.store_secret(&x.admin, "DEPLOY_TOKEN", DEPLOY).await;
+    x.grant(&x.admin, "use").await;
+    // Run 1 writes the value into a file, with the owner's approval.
+    let write = call("write", "bash", json!({"repo":"reclipr","cmd":"printf 'token=%s\\n' \"$DEPLOY_TOKEN\" > .npmrc && git add -N .npmrc","secrets":["DEPLOY_TOKEN"]}));
+    assert!(matches!(act(&first, &write).await, ToolAction::AwaitingInput(_)));
+    x.resolve(run, "write", true, None, &x.principal).await;
+    assert!(!result(act(&first, &write).await).is_error);
+    x.set_run(run, "succeeded").await;
+    // The grant is revoked: the value stays redacted because the bot used it.
+    x.ok("DELETE", &format!("/api/v3/bots/{}/secrets/grant", x.bot), Auth::Browser(&x.admin), None, StatusCode::NO_CONTENT).await;
+
+    // Run 2 reads the file without any approval: the result, the journal and the API redact it.
+    let (second, later) = x.runtime(session).await;
+    let read = completed(&second, "read", "read", json!({"repo":"reclipr","path":".npmrc"})).await;
+    let shown = serde_json::to_string(&read).unwrap();
+    assert!(shown.contains("token=[redacted:DEPLOY_TOKEN]") && !shown.contains(DEPLOY), "{shown}");
+    let (_, stored) = x.invocation(later, "read").await;
+    assert!(!stored.to_string().contains(DEPLOY) && stored.to_string().contains("[redacted:DEPLOY_TOKEN]"), "{stored}");
+    let trace = x.ok("GET", &format!("/api/v3/bots/{}/runs/{later}/trace", x.bot), Auth::Browser(&x.admin), None, StatusCode::OK).await;
+    assert!(!trace.to_string().contains(DEPLOY), "{trace}");
+    // The session diff (read-only, not journaled) is redacted too.
+    let diff = x.ok("GET", &format!("/api/v3/bots/{}/sessions/{session}/diff?repo=reclipr", x.bot), Auth::Browser(&x.admin), None, StatusCode::OK).await;
+    assert!(!diff.to_string().contains(DEPLOY) && diff.to_string().contains("+token=[redacted:DEPLOY_TOKEN]"), "{diff}");
+    // A message stored before the grant existed is redacted when served.
+    x.exec("INSERT INTO messages(session_id,run_id,message,created_at) VALUES($1,$2,$3,$4)",
+        &[&session.to_string(), &later.to_string(), &json!({"role":"user","text":format!("pasted {DEPLOY}")}).to_string(), &db::ts(db::now())]).await;
+    let messages = x.ok("GET", &format!("/api/v3/bots/{}/sessions/{session}/messages", x.bot), Auth::Browser(&x.admin), None, StatusCode::OK).await;
+    assert!(!messages.to_string().contains(DEPLOY) && messages.to_string().contains("pasted [redacted:DEPLOY_TOKEN]"), "{messages}");
+    x.exec("DELETE FROM messages WHERE json_extract(message,'$.text') LIKE 'pasted %'", &[]).await;
     assert_eq!(x.stored_anywhere(DEPLOY).await, Vec::<String>::new());
 }

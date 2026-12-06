@@ -2,13 +2,67 @@
 //! base64 of 32 random bytes. When a key is not set in the environment it is generated once
 //! into `${DATA_DIR}/keys.json` (mode 0600, written atomically) and read back on every later
 //! boot. Environment values always win and are never written to the file.
+//!
+//! The database remembers which keys its data was encrypted with: a key-check value
+//! (HMAC-SHA256 of a constant under each key) in `instance_meta`, written on the first boot
+//! that has none. A later boot with a different key refuses to start ([`verify_checks`]).
 use anyhow::{Context, bail};
 use base64::{Engine, engine::general_purpose::STANDARD};
+use hmac::{Hmac, Mac};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use std::{io::Write, path::Path};
 
 pub const KEYS_FILE: &str = "keys.json";
+const CHECK_MESSAGE: &[u8] = b"starkbot-exa encryption key check v1";
+
+/// The key-check value of a base64 key: hex HMAC-SHA256 of a fixed message.
+pub fn check_value(key: &str) -> anyhow::Result<String> {
+    let bytes = STANDARD.decode(key.trim()).context("key is not base64")?;
+    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(&bytes).context("key length")?;
+    mac.update(CHECK_MESSAGE);
+    Ok(hex::encode(mac.finalize().into_bytes()))
+}
+
+/// Compares the active keys with the checks stored in the database; stores any missing
+/// check (fresh or older databases). A mismatch is an error naming the key and the fix.
+pub async fn verify_checks(db: &crate::db::Db, integration: &str, secret_store: &str) -> anyhow::Result<()> {
+    let mut tx = db.write().await?;
+    let mut mismatched = Vec::new();
+    for (name, key) in [("INTEGRATION_ENCRYPTION_KEY", integration), ("SECRET_STORE_ENCRYPTION_KEY", secret_store)] {
+        let expected = check_value(key).with_context(|| format!("{name} is invalid"))?;
+        let row = format!("key_check.{name}");
+        let stored: Option<String> = sqlx::query_scalar("SELECT value FROM instance_meta WHERE name=$1")
+            .bind(&row)
+            .fetch_optional(&mut *tx)
+            .await?;
+        match stored {
+            Some(stored) if stored == expected => {}
+            Some(_) => mismatched.push(name),
+            None => {
+                sqlx::query("INSERT INTO instance_meta(name,value,updated_at) VALUES($1,$2,$3)")
+                    .bind(&row)
+                    .bind(&expected)
+                    .bind(crate::db::ts(crate::db::now()))
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+    }
+    if !mismatched.is_empty() {
+        tx.rollback().await?;
+        bail!(
+            "{} does not match the key this database's encrypted data was written with. Refusing to start: \
+             stored connection secrets and Secrets Store values would be unreadable. Restore the previous value: \
+             an environment variable overrides {KEYS_FILE} in DATA_DIR, so either unset the variable to use the \
+             file, set it to the previous value, or restore the {KEYS_FILE} that belongs to this database (for \
+             example from the backup's keys file).",
+            mismatched.join(" and ")
+        );
+    }
+    tx.commit().await?;
+    Ok(())
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Keys {
@@ -176,5 +230,35 @@ mod tests {
         assert!(error.contains("INTEGRATION_ENCRYPTION_KEY"), "{error}");
         std::fs::write(dir.0.join(KEYS_FILE), b"not json").unwrap();
         assert!(load(&dir.0, None, None).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_changed_key_is_refused_at_boot_by_the_stored_key_check() {
+        let dir = TempDir::new();
+        let db = crate::db::Db::open(&dir.0).await.unwrap();
+        let generated = load(&dir.0, None, None).unwrap();
+        // First boot (fresh or a database from before key checks): the checks are written.
+        verify_checks(&db, &generated.integration, &generated.secret_store).await.unwrap();
+        let stored: Vec<String> = sqlx::query_scalar("SELECT name FROM instance_meta ORDER BY name").fetch_all(&db.reader).await.unwrap();
+        assert_eq!(stored, ["key_check.INTEGRATION_ENCRYPTION_KEY", "key_check.SECRET_STORE_ENCRYPTION_KEY"]);
+        verify_checks(&db, &generated.integration, &generated.secret_store).await.unwrap();
+        // An environment key now overrides keys.json with a different value.
+        let other = STANDARD.encode([3u8; 32]);
+        let keys = load(&dir.0, Some(other), None).unwrap();
+        let error = verify_checks(&db, &keys.integration, &keys.secret_store).await.unwrap_err().to_string();
+        assert!(error.starts_with("INTEGRATION_ENCRYPTION_KEY does not match"), "{error}");
+        assert!(!error.contains("SECRET_STORE_ENCRYPTION_KEY") && error.contains("unset the variable"), "{error}");
+        // A restored database without its keys.json: a regenerated pair is refused too.
+        std::fs::remove_file(dir.0.join(KEYS_FILE)).unwrap();
+        let regenerated = load(&dir.0, None, None).unwrap();
+        let error = verify_checks(&db, &regenerated.integration, &regenerated.secret_store).await.unwrap_err().to_string();
+        assert!(error.starts_with("INTEGRATION_ENCRYPTION_KEY and SECRET_STORE_ENCRYPTION_KEY"), "{error}");
+        // The original keys still pass; nothing was overwritten.
+        verify_checks(&db, &generated.integration, &generated.secret_store).await.unwrap();
+
+        // The server's boot path runs the check.
+        let f = crate::auth_tests::Fixture::new(&[]).await;
+        let checks: i64 = sqlx::query_scalar("SELECT count(*) FROM instance_meta WHERE name LIKE 'key_check.%'").fetch_one(&f.state.db.reader).await.unwrap();
+        assert_eq!(checks, 2);
     }
 }

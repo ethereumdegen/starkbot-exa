@@ -3,7 +3,7 @@ import { Link, useLocation, useParams, useSearchParams } from 'react-router-dom'
 import { z } from 'zod';
 import { api, errorText, INSTANCE, uuid, type Data } from './transport';
 import { boardListSchema, boardSnapshot, date, memberSchema, noteDetail, sessionSchema, type Note } from './models';
-import { API, ErrorNotice, Loading, SecondarySidebar, useAction, useMobileNavigation, useMountedNavigate, useResource, useWorkspace } from './state';
+import { API, ErrorNotice, instanceEvents, Loading, SecondarySidebar, useAction, useMobileNavigation, useMountedNavigate, useResource, useWorkspace } from './state';
 import { BotSelect } from './Bots';
 import './Boards.css';
 const boardsSchema=boardListSchema,membersSchema=z.array(memberSchema),sessionsSchema=z.array(sessionSchema);
@@ -13,7 +13,7 @@ type Move = {note:Note;payload:Data;error?:string};
 export function BoardsPage() {
  const {command,realtime,canWrite}=useWorkspace();const {boardId}=useParams();const [params]=useSearchParams();const navigate=useMountedNavigate();const location=useLocation();
  const selectNote=(id?:string)=>{const next=new URLSearchParams(params);if(id)next.set('note',id);else next.delete('note');navigate({pathname:location.pathname,search:next.toString(),hash:location.hash});};
- const boards=useResource(`${API}/boards?limit=100`,boardsSchema,'instance',INSTANCE,'boards');const board=useResource(boardId?`${API}/boards/${boardId}?limit=100`:null,boardSnapshot,'board',boardId,'notes');
+ const boards=useResource(`${API}/boards?limit=100`,boardsSchema,'instance',INSTANCE,'boards',instanceEvents.boards);const board=useResource(boardId?`${API}/boards/${boardId}?limit=100`:null,boardSnapshot,'board',boardId,'notes');
  const currentBoard=board.data&&board.data.board.id===boardId?board.data:undefined;
  const [phone,setPhone]=useState(()=>window.matchMedia('(max-width:800px), (max-width:1000px) and (pointer:coarse)').matches);
  const [view,setView]=useState(()=>window.matchMedia('(max-width:800px), (max-width:1000px) and (pointer:coarse)').matches?'kanban':'canvas');const [zoom,setZoom]=useState(1);const [showArchived,setShowArchived]=useState(false);const [moves,setMoves]=useState<Record<string,Move>>({});const [viewport,setViewport]=useState({x:0,y:0,width:0,height:0});const [dragging,setDragging]=useState<Record<string,{x:number;y:number;user:string;until:number}>>({});const canvas=useRef<HTMLDivElement>(null);const action=useAction();const dragAt=useRef(0);const cancelPointer=useRef<(()=>void)|null>(null);const positionedCanvas=useRef('');

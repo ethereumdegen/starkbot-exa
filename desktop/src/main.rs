@@ -34,6 +34,7 @@ struct ApiResponse {
     data: Value,
     next_cursor: Option<String>,
     prev_cursor: Option<String>,
+    stream_cursor: Option<String>,
 }
 
 fn origin(value: &str) -> Result<String> {
@@ -109,6 +110,11 @@ fn allow_request(method: &str, path: &str) -> Result<()> {
         (true, "GET" | "PATCH", ["sessions", id]) => is_uuid(id),
         (true, "GET", ["workspace" | "skills" | "evals"]) => true,
         (true, "GET", ["evals", id]) => is_uuid(id),
+        // Unsticking a session: its unresolved remote operations, resolving one, and
+        // releasing a shared-workspace checkout lease.
+        (true, "GET", ["sessions", id, "unresolved"]) => is_uuid(id),
+        (true, "POST", ["runs", id, "resolve"]) => is_uuid(id),
+        (true, "POST", ["workspace", "release-lease"]) => true,
         (
             true,
             "GET",
@@ -163,6 +169,7 @@ fn allow_request(method: &str, path: &str) -> Result<()> {
             (true, ["sessions", _, "diff"], "repo") => !value.is_empty() && value.len() <= 201,
             (true, ["runs", _, "approvals"], "after") => is_uuid(&value),
             (true, ["runs", _, "approvals"], "limit") => is_limit(&value, 100),
+            (true, ["runs", _, "approvals"], "status") => value == "pending",
             (true, ["sessions", "read-state"], "after") => is_uuid(&value),
             (true, ["sessions", "read-state"], "limit") => is_limit(&value, 100),
             (true, ["sessions"] | ["sessions", _, "runs"], "after") => is_uuid(&value),
@@ -202,16 +209,16 @@ async fn request(
     }
     let response = request.send().await.context("API request failed")?;
     let status = response.status();
-    let next_cursor = response
-        .headers()
-        .get("x-next-cursor")
-        .map(|value| value.to_str().map(str::to_owned))
-        .transpose()?;
-    let prev_cursor = response
-        .headers()
-        .get("x-prev-cursor")
-        .map(|value| value.to_str().map(str::to_owned))
-        .transpose()?;
+    let header = |name: &str| {
+        response
+            .headers()
+            .get(name)
+            .map(|value| value.to_str().map(str::to_owned))
+            .transpose()
+    };
+    let next_cursor = header("x-next-cursor")?;
+    let prev_cursor = header("x-prev-cursor")?;
+    let stream_cursor = header("x-stream-cursor")?;
     let mut bytes = Vec::new();
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
@@ -233,6 +240,7 @@ async fn request(
         data,
         next_cursor,
         prev_cursor,
+        stream_cursor,
     })
 }
 /// Invoke rejection is a string, so HTTP errors use an explicitly versionless
@@ -749,6 +757,170 @@ mod tests {
             ("POST", format!("{api}/approvals/{id}/resolve")),
         ] {
             assert!(allow_request(method, &path).is_err(), "{method} {path}");
+        }
+    }
+
+    /// Every API path template the web app builds (`{x}` = a path parameter), with
+    /// the requests desktop must proxy for it: (method, concrete path incl. the queries
+    /// the web sends). An empty list keeps the route out of desktop, for the reason given.
+    const WEB_ROUTES: &[(&str, &[(&str, &str)], &str)] = &[
+        ("/api/v3/me", &[("GET", "/api/v3/me")], ""),
+        ("/api/v3/bots", &[("GET", "/api/v3/bots")], "creating bots stays in the browser"),
+        ("/api/v3/bots/{x}", &[("GET", "/api/v3/bots/{x}")], "bot settings stay in the browser"),
+        ("/api/v3/bots/{x}/{x}", &[("POST", "/api/v3/bots/{x}/sessions/{x}/messages"), ("POST", "/api/v3/bots/{x}/sessions/{x}/inputs"), ("POST", "/api/v3/bots/{x}/runs/{x}/steer")], ""),
+        ("/api/v3/bots/{x}/approvals/{x}/resolve", &[("POST", "/api/v3/bots/{x}/approvals/{x}/resolve")], ""),
+        ("/api/v3/bots/{x}/evals", &[("GET", "/api/v3/bots/{x}/evals?limit=100")], ""),
+        ("/api/v3/bots/{x}/evals/{x}", &[("GET", "/api/v3/bots/{x}/evals/{x}")], ""),
+        ("/api/v3/bots/{x}/runs/{x}/approvals", &[("GET", "/api/v3/bots/{x}/runs/{x}/approvals?limit=100"), ("GET", "/api/v3/bots/{x}/runs/{x}/approvals?limit=100&after={x}"), ("GET", "/api/v3/bots/{x}/runs/{x}/approvals?status=pending&limit=100")], ""),
+        ("/api/v3/bots/{x}/runs/{x}/cancel", &[("POST", "/api/v3/bots/{x}/runs/{x}/cancel")], ""),
+        ("/api/v3/bots/{x}/runs/{x}/reconcile", &[("POST", "/api/v3/bots/{x}/runs/{x}/reconcile")], ""),
+        ("/api/v3/bots/{x}/runs/{x}/resolve", &[("POST", "/api/v3/bots/{x}/runs/{x}/resolve")], ""),
+        ("/api/v3/bots/{x}/runs/{x}/trace", &[("GET", "/api/v3/bots/{x}/runs/{x}/trace?limit=100"), ("GET", "/api/v3/bots/{x}/runs/{x}/trace?limit=1000&after=7")], ""),
+        ("/api/v3/bots/{x}/secrets/grant", &[], "secret grants stay in the browser"),
+        ("/api/v3/bots/{x}/sessions", &[("GET", "/api/v3/bots/{x}/sessions?limit=100"), ("GET", "/api/v3/bots/{x}/sessions?limit=100&after={x}"), ("POST", "/api/v3/bots/{x}/sessions")], ""),
+        ("/api/v3/bots/{x}/sessions/read-state", &[("GET", "/api/v3/bots/{x}/sessions/read-state?limit=100"), ("GET", "/api/v3/bots/{x}/sessions/read-state?limit=100&after={x}")], ""),
+        ("/api/v3/bots/{x}/sessions/{x}", &[("GET", "/api/v3/bots/{x}/sessions/{x}"), ("PATCH", "/api/v3/bots/{x}/sessions/{x}")], ""),
+        ("/api/v3/bots/{x}/sessions/{x}/checkouts", &[("GET", "/api/v3/bots/{x}/sessions/{x}/checkouts")], ""),
+        ("/api/v3/bots/{x}/sessions/{x}/diff", &[("GET", "/api/v3/bots/{x}/sessions/{x}/diff")], ""),
+        ("/api/v3/bots/{x}/sessions/{x}/inputs", &[("GET", "/api/v3/bots/{x}/sessions/{x}/inputs"), ("POST", "/api/v3/bots/{x}/sessions/{x}/inputs")], ""),
+        ("/api/v3/bots/{x}/sessions/{x}/inputs/{x}", &[("DELETE", "/api/v3/bots/{x}/sessions/{x}/inputs/{x}")], ""),
+        ("/api/v3/bots/{x}/sessions/{x}/messages", &[("GET", "/api/v3/bots/{x}/sessions/{x}/messages?tail=true&limit=100"), ("GET", "/api/v3/bots/{x}/sessions/{x}/messages?tail=true&limit=100&before=7"), ("POST", "/api/v3/bots/{x}/sessions/{x}/messages")], ""),
+        ("/api/v3/bots/{x}/sessions/{x}/plans", &[("GET", "/api/v3/bots/{x}/sessions/{x}/plans")], ""),
+        ("/api/v3/bots/{x}/sessions/{x}/read", &[("GET", "/api/v3/bots/{x}/sessions/{x}/read"), ("POST", "/api/v3/bots/{x}/sessions/{x}/read")], ""),
+        ("/api/v3/bots/{x}/sessions/{x}/runs", &[("GET", "/api/v3/bots/{x}/sessions/{x}/runs?limit=100"), ("GET", "/api/v3/bots/{x}/sessions/{x}/runs?limit=100&after={x}")], ""),
+        ("/api/v3/bots/{x}/sessions/{x}/skills", &[("GET", "/api/v3/bots/{x}/sessions/{x}/skills")], ""),
+        ("/api/v3/bots/{x}/sessions/{x}/todo", &[("GET", "/api/v3/bots/{x}/sessions/{x}/todo"), ("PUT", "/api/v3/bots/{x}/sessions/{x}/todo")], ""),
+        ("/api/v3/bots/{x}/sessions/{x}/unresolved", &[("GET", "/api/v3/bots/{x}/sessions/{x}/unresolved")], ""),
+        ("/api/v3/bots/{x}/skills", &[("GET", "/api/v3/bots/{x}/skills")], ""),
+        ("/api/v3/bots/{x}/skills/{x}", &[], "skill toggles stay in the browser"),
+        ("/api/v3/bots/{x}/workspace", &[("GET", "/api/v3/bots/{x}/workspace")], ""),
+        ("/api/v3/bots/{x}/workspace/release-lease", &[("POST", "/api/v3/bots/{x}/workspace/release-lease")], ""),
+        ("/api/v3/boards", &[("GET", "/api/v3/boards?limit=100"), ("GET", "/api/v3/boards?limit=100&after={x}")], ""),
+        ("/api/v3/boards/{x}", &[("GET", "/api/v3/boards/{x}"), ("GET", "/api/v3/boards/{x}?before={x}")], ""),
+        ("/api/v3/notes/{x}", &[("GET", "/api/v3/notes/{x}")], ""),
+        ("/api/v3/channels", &[("GET", "/api/v3/channels?limit=100"), ("GET", "/api/v3/channels?limit=100&after={x}")], ""),
+        ("/api/v3/channels/{x}", &[("GET", "/api/v3/channels/{x}")], ""),
+        ("/api/v3/channels/{x}/messages", &[("GET", "/api/v3/channels/{x}/messages?before=7")], ""),
+        ("/api/v3/chat/search", &[("GET", "/api/v3/chat/search?q=term&before={x}&limit=50")], ""),
+        ("/api/v3/commands", &[("POST", "/api/v3/commands")], ""),
+        ("/api/v3/integrations", &[("GET", "/api/v3/integrations"), ("POST", "/api/v3/integrations")], ""),
+        ("/api/v3/integrations/{x}", &[("DELETE", "/api/v3/integrations/{x}")], ""),
+        ("/api/v3/budget", &[("GET", "/api/v3/budget"), ("PUT", "/api/v3/budget")], ""),
+        ("/api/v3/policy", &[("GET", "/api/v3/policy"), ("PUT", "/api/v3/policy")], ""),
+        ("/api/v3/settings", &[("GET", "/api/v3/settings")], ""),
+        ("/api/v3/usage", &[("GET", "/api/v3/usage")], ""),
+        ("/api/v3/models", &[("GET", "/api/v3/models")], ""),
+        ("/api/v3/members", &[("GET", "/api/v3/members")], ""),
+        ("/api/v3/members/{x}", &[], "role changes stay in the browser"),
+        ("/api/v3/invitations", &[("GET", "/api/v3/invitations")], "inviting stays in the browser"),
+        ("/api/v3/invitations/{x}", &[], "invitations stay in the browser"),
+        ("/api/v3/keys", &[("GET", "/api/v3/keys")], "issuing keys stays in the browser"),
+        ("/api/v3/keys/{x}", &[], "revoking keys stays in the browser"),
+        ("/api/v3/secrets", &[], "secrets stay in the browser"),
+        ("/api/v3/secrets/{x}", &[], "secrets stay in the browser"),
+        ("/api/v3/skills", &[], "account skills stay in the browser"),
+        ("/api/v3/skills/{x}", &[], "account skills stay in the browser"),
+        ("/api/v3/admin/backup", &[], "backups stay in the browser"),
+        ("/api/v3/device/approve", &[], "an API key cannot approve devices"),
+        ("/api/v3/realtime", &[], "proxied by starkbot_realtime_connect, not starkbot_api"),
+        ("/api/v3/auth/{x}", &[], "browser sign-in"),
+        ("/api/v3/auth/code/verify", &[], "browser sign-in"),
+        ("/api/v3/auth/csrf", &[], "browser sign-in"),
+        ("/api/v3/auth/magic-link/preview", &[], "browser sign-in"),
+        ("/api/v3/auth/magic-link/verify", &[], "browser sign-in"),
+        ("/api/v3/auth/sessions", &[], "browser sessions"),
+        ("/api/v3/auth/sessions/{x}", &[], "browser sessions"),
+        ("/api/v3/auth/sessions/revoke-all", &[], "browser sessions"),
+        ("/api/v3/auth/sign-out", &[], "browser sign-in"),
+    ];
+
+    /// The path (before any query) of each API string literal in `web/src`: template
+    /// literals and quoted strings starting with `${base}`, `${API}`, a skills path
+    /// helper or `/api/v3`, with every interpolation or `{name}` reduced to `{x}`.
+    fn web_api_templates() -> std::collections::BTreeMap<String, String> {
+        fn scan(directory: &std::path::Path, found: &mut std::collections::BTreeMap<String, String>) {
+            for entry in std::fs::read_dir(directory).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    scan(&path, found);
+                    continue;
+                }
+                if !matches!(path.extension().and_then(|e| e.to_str()), Some("ts" | "tsx")) {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap();
+                for (index, quote) in text.char_indices().filter(|(_, c)| matches!(c, '`' | '\'' | '"')) {
+                    if let Some(template) = template_at(&text[index + 1..], quote) {
+                        found.entry(template).or_insert_with(|| path.display().to_string());
+                    }
+                }
+            }
+        }
+        let mut found = std::collections::BTreeMap::new();
+        scan(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../web/src"), &mut found);
+        found
+    }
+    fn template_at(text: &str, quote: char) -> Option<String> {
+        let mut out = String::new();
+        let mut chars = text.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                c if c == quote || c == '?' || c.is_whitespace() => break,
+                '$' | '{' => {
+                    if c == '$' && chars.next() != Some('{') {
+                        return None;
+                    }
+                    let (mut depth, mut expression) = (1, String::new());
+                    for c in chars.by_ref() {
+                        depth += match c {
+                            '{' => 1,
+                            '}' => -1,
+                            _ => 0,
+                        };
+                        if depth == 0 {
+                            break;
+                        }
+                        expression.push(c);
+                    }
+                    out.push_str(match expression.as_str() {
+                        _ if !out.is_empty() => "{x}",
+                        "base" => "/api/v3/bots/{x}",
+                        "API" => "/api/v3",
+                        "accountSkillsPath" => "/api/v3/skills",
+                        e if e.starts_with("botSkillsPath(") => "/api/v3/bots/{x}/skills",
+                        _ => return None,
+                    });
+                }
+                c => out.push(c),
+            }
+        }
+        let out = out.trim_end_matches('/');
+        (out.starts_with("/api/v3/")).then(|| out.to_owned())
+    }
+
+    /// The web app and desktop share one UI: every API route the web calls is either
+    /// proxied natively or deliberately kept in the browser. A new web call fails here
+    /// until it is classified, so the allow-list cannot silently drift behind the UI.
+    #[test]
+    fn every_web_api_route_is_classified_and_native_ones_are_allowed() {
+        let id = Uuid::new_v4().to_string();
+        let known: std::collections::HashSet<&str> = WEB_ROUTES.iter().map(|(t, ..)| *t).collect();
+        let used = web_api_templates();
+        let unclassified: Vec<String> = used
+            .iter()
+            .filter(|(template, _)| !known.contains(template.as_str()))
+            .map(|(template, file)| format!("{template} ({file})"))
+            .collect();
+        assert!(unclassified.is_empty(), "classify these web API routes in WEB_ROUTES: {unclassified:#?}");
+        for (template, native, reason) in WEB_ROUTES {
+            assert!(used.contains_key(*template), "{template} is no longer called by web/src; remove it");
+            assert!(!native.is_empty() || !reason.is_empty(), "{template}: give a reason it is browser-only");
+            for (method, path) in *native {
+                let path = path.replace("{x}", &id);
+                if let Err(error) = allow_request(method, &path) {
+                    panic!("desktop refuses {method} {path}, which the web calls: {error}");
+                }
+            }
         }
     }
 }

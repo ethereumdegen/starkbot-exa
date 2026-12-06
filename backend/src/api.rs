@@ -126,6 +126,23 @@ impl Page {
             .map(|n| n.unwrap_or(0).max(0))
     }
 }
+/// `x-next-cursor` for a newest/oldest-first UUID page: the last row's id when the page
+/// is full (there may be more), so clients can follow `?after=` until it is absent.
+fn next_page(rows: &[SqliteRow], limit: i64) -> ApiResult<HeaderMap> {
+    let mut headers = HeaderMap::new();
+    if let Some(last) = rows.last().filter(|_| rows.len() as i64 >= limit) {
+        let cursor = last.uuid("id")?.to_string();
+        headers.insert("x-next-cursor", HeaderValue::from_str(&cursor).map_err(|_| ApiError::bad("invalid cursor"))?);
+    }
+    Ok(headers)
+}
+/// A run's approvals page; `status=pending` returns only the unresolved ones.
+#[derive(Default, Deserialize, utoipa::IntoParams)]
+pub struct ApprovalPage {
+    pub limit: Option<i64>,
+    pub after: Option<String>,
+    pub status: Option<String>,
+}
 #[derive(Default, Deserialize, utoipa::IntoParams)]
 pub struct MessagePage {
     pub limit: Option<i64>,
@@ -263,7 +280,10 @@ async fn append_context(c: &mut SqliteConnection, session: Uuid, message: &Value
         .await?;
     Ok(())
 }
+/// Requeues a run (steering, a resolved approval). Refused with 403 `budget_exhausted`
+/// once the token budget is exhausted: the run could not take another model turn.
 async fn set_run_queued(c: &mut SqliteConnection, run: Uuid) -> ApiResult<()> {
+    execution_allowed(c).await?;
     sqlx::query("UPDATE runs SET status='queued',error=NULL WHERE id=$1").bind(db::id(run)).execute(&mut *c).await?;
     store::sync_run_status(c, run).await.map_err(failed("could not record the run status"))?;
     Ok(())
@@ -458,23 +478,28 @@ pub async fn update_session(
     Ok(Json(session))
 }
 
+/// The session's runs, newest first (`after` = a run id). A full page carries
+/// `x-next-cursor` (the last run's id) to pass as the next `after`.
 #[utoipa::path(get,path="/api/v3/bots/{bot_id}/sessions/{session_id}/runs",params(("bot_id"=Uuid,Path),("session_id"=Uuid,Path),Page),responses((status=200,body=[Run]),(status=404,body=ErrorBody)),tag="Agent Chat",security(("cookie"=[]),("bearer"=[])))]
 pub async fn session_runs(
     State(state): State<AppState>,
     principal: Principal,
     Path(SessionPath { bot_id, session_id: id }): Path<SessionPath>,
     Query(page): Query<Page>,
-) -> ApiResult<Json<Vec<Run>>> {
+) -> ApiResult<Response> {
     let mut tx = principal.read(&state).await?;
     session_in(&mut tx, bot_id, id).await?;
+    let limit = page.limit(100);
     let rows = sqlx::query("SELECT * FROM runs WHERE session_id=$1 AND ($2 IS NULL OR (created_at,id)<(SELECT created_at,id FROM runs WHERE id=$2 AND session_id=$1)) ORDER BY created_at DESC,id DESC LIMIT $3")
         .bind(db::id(id))
         .bind(db::opt_id(page.uuid()?))
-        .bind(page.limit(100))
+        .bind(limit)
         .fetch_all(&mut *tx)
         .await?;
     tx.commit().await?;
-    Ok(Json(rows.iter().map(store::run).collect::<Result<_, _>>()?))
+    let headers = next_page(&rows, limit)?;
+    let runs: Vec<Run> = rows.iter().map(store::run).collect::<Result<_, _>>()?;
+    Ok((headers, Json(runs)).into_response())
 }
 
 /// Transcript page. Forward from `after` (a message id), or the tail (`tail=true`,
@@ -518,6 +543,9 @@ pub async fn messages(
             headers.insert(name, HeaderValue::from_str(&cursor).map_err(|_| ApiError::bad("invalid cursor"))?);
         }
     }
+    // Stored messages were redacted when written; the bot's current Secrets Store values
+    // are redacted again here, covering values granted after the message was stored.
+    let redaction = crate::secret_use::bot_redaction(&state, bot_id).await?;
     let messages: Vec<Value> = rows
         .iter()
         .map(|row| -> ApiResult<Value> {
@@ -527,7 +555,7 @@ pub async fn messages(
                 .as_ref()
                 .and_then(|data| data["invoke_skill"].as_str())
                 .map(str::to_owned);
-            let mut safe = store::sanitize_message(&message, &state.config);
+            let mut safe = store::sanitize_message(&message, &redaction);
             safe.user_id = row.opt_uuid("user_id")?;
             let mut value = serde_json::to_value(safe)?;
             if let Some(name) = invoke_skill {
@@ -657,7 +685,13 @@ pub async fn trace(
     Query(page): Query<Page>,
 ) -> ApiResult<Json<Vec<Event>>> {
     owned_run(&state, &principal, bot_id, run_id).await?;
-    Ok(Json(store::events(&state.db, run_id, page.cursor()?, page.limit(1000)).await?))
+    // Events were redacted when written; the bot's current secret values are masked again.
+    let redaction = crate::secret_use::bot_redaction(&state, bot_id).await?;
+    let mut events = store::events(&state.db, run_id, page.cursor()?, page.limit(1000)).await?;
+    for event in &mut events {
+        event.data = store::mask_secrets(&event.data, &redaction);
+    }
+    Ok(Json(events))
 }
 
 /// Server-sent events: each `data` is Event JSON and `id` its cursor (resume with
@@ -672,6 +706,7 @@ pub async fn events(
     headers: HeaderMap,
 ) -> ApiResult<Response> {
     owned_run(&state, &principal, bot_id, run_id).await?;
+    let redaction = crate::secret_use::bot_redaction(&state, bot_id).await?;
     let mut after = page.cursor()?;
     if page.after.is_none()
         && let Some(last) = headers.get("last-event-id")
@@ -696,8 +731,9 @@ pub async fn events(
             let Ok(batch) = batch else { break };
             if !batch.is_empty() {
                 drop(tx);
-                for event in batch {
+                for mut event in batch {
                     after = event.id;
+                    event.data = store::mask_secrets(&event.data, &redaction);
                     if let Ok(data) = serde_json::to_string(&event) {
                         yield Ok::<_, Infallible>(SseEvent::default().id(event.id.to_string()).event(event.kind).data(data));
                     }
@@ -848,24 +884,34 @@ pub async fn cancel(
     Ok(Json(run))
 }
 
-/// The run's exact-action approvals, oldest first (`after` = an approval id). A pending
-/// approval past its expiry reads as `expired`.
-#[utoipa::path(get,path="/api/v3/bots/{bot_id}/runs/{run_id}/approvals",params(("bot_id"=Uuid,Path),("run_id"=Uuid,Path),Page),responses((status=200,body=[Approval]),(status=404,body=ErrorBody)),tag="Agent Chat",security(("cookie"=[]),("bearer"=[])))]
+/// The run's exact-action approvals, oldest first (`after` = an approval id);
+/// `status=pending` lists only unresolved ones. A full page carries `x-next-cursor`.
+/// A pending approval past its expiry reads as `expired`.
+#[utoipa::path(get,path="/api/v3/bots/{bot_id}/runs/{run_id}/approvals",params(("bot_id"=Uuid,Path),("run_id"=Uuid,Path),ApprovalPage),responses((status=200,body=[Approval]),(status=404,body=ErrorBody)),tag="Agent Chat",security(("cookie"=[]),("bearer"=[])))]
 pub async fn approvals(
     State(state): State<AppState>,
     principal: Principal,
     Path(RunPath { bot_id, run_id: id }): Path<RunPath>,
-    Query(page): Query<Page>,
-) -> ApiResult<Json<Vec<Approval>>> {
+    Query(query): Query<ApprovalPage>,
+) -> ApiResult<Response> {
+    let pending = match query.status.as_deref() {
+        None => false,
+        Some("pending") => true,
+        Some(_) => return Err(ApiError::bad("status must be pending")),
+    };
+    let page = Page { limit: query.limit, after: query.after };
+    let limit = page.limit(100);
     let mut tx = principal.read(&state).await?;
     run_in(&mut tx, bot_id, id).await?;
-    let rows = sqlx::query("SELECT * FROM approvals WHERE run_id=$1 AND ($2 IS NULL OR (created_at,id)>(SELECT created_at,id FROM approvals WHERE id=$2 AND run_id=$1)) ORDER BY created_at,id LIMIT $3")
+    let rows = sqlx::query("SELECT * FROM approvals WHERE run_id=$1 AND (NOT $4 OR status='pending') AND ($2 IS NULL OR (created_at,id)>(SELECT created_at,id FROM approvals WHERE id=$2 AND run_id=$1)) ORDER BY created_at,id LIMIT $3")
         .bind(db::id(id))
         .bind(db::opt_id(page.uuid()?))
-        .bind(page.limit(100))
+        .bind(limit)
+        .bind(pending)
         .fetch_all(&mut *tx)
         .await?;
     tx.commit().await?;
+    let headers = next_page(&rows, limit)?;
     let now = db::now();
     let mut result = Vec::with_capacity(rows.len());
     for row in rows {
@@ -887,7 +933,7 @@ pub async fn approvals(
             expires_at,
         });
     }
-    Ok(Json(result))
+    Ok((headers, Json(result)).into_response())
 }
 
 /// Approve or deny a paused run's exact-action approval (control authority) and resume
@@ -938,6 +984,9 @@ pub async fn resolve(
     if digest != approval.try_get::<String, _>("digest")? {
         return Err(ApiError::conflict("approval no longer matches exact workspace/repository/action"));
     }
+    // Using a Secrets Store entry is its owner's decision alone: a call naming secrets is
+    // resolved only from a browser session of the user who owns every named vault.
+    crate::secret_use::approver_owns(&mut tx, &principal, &binding).await?;
     let expired = approval.time("expires_at")? <= db::now();
     let approved = input.approved && !expired;
     if approved
@@ -1769,11 +1818,19 @@ pub async fn reconcile(
 }
 /// Queue `session_id`'s run paused awaiting input again when it has no pending approval
 /// (the session's unresolved operations were just settled, so nothing holds it), like
-/// resolving an approval. Returns the queued run.
+/// resolving an approval. Returns the queued run. Refused with 403 `budget_exhausted`
+/// when there is such a run and the token budget is exhausted.
 async fn resume_paused_run(c: &mut SqliteConnection, session_id: Uuid) -> ApiResult<Option<Uuid>> {
+    let resumable = "status='awaiting_input' AND NOT cancel_requested AND NOT EXISTS(SELECT 1 FROM approvals a WHERE a.run_id=runs.id AND a.status='pending')";
+    let paused: bool = sqlx::query_scalar(&format!("SELECT EXISTS(SELECT 1 FROM runs WHERE session_id=$1 AND {resumable})"))
+        .bind(db::id(session_id))
+        .fetch_one(&mut *c)
+        .await?;
+    if paused {
+        execution_allowed(c).await?;
+    }
     let run = sqlx::query(
-        "UPDATE runs SET status='queued',error=NULL WHERE session_id=$1 AND status='awaiting_input' AND NOT cancel_requested
-          AND NOT EXISTS(SELECT 1 FROM approvals a WHERE a.run_id=runs.id AND a.status='pending') RETURNING id",
+        &format!("UPDATE runs SET status='queued',error=NULL WHERE session_id=$1 AND {resumable} RETURNING id"),
     )
     .bind(db::id(session_id))
     .fetch_optional(&mut *c)
