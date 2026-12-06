@@ -33,6 +33,7 @@ pub fn document() -> utoipa::openapi::OpenApi {
         crate::bots::BotDoc::openapi(),
         crate::skills::SkillDoc::openapi(),
         crate::integrations::IntegrationDoc::openapi(),
+        crate::chatgpt::ChatgptDoc::openapi(),
         crate::collaboration::CollaborationDoc::openapi(),
         crate::realtime::RealtimeDoc::openapi(),
         crate::api::AgentChatDoc::openapi(),

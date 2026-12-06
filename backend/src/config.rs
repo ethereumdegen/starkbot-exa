@@ -23,6 +23,17 @@ pub struct Config {
     pub openai_base_url: String,
     pub anthropic_key: Option<String>,
     pub anthropic_base_url: String,
+    /// OpenAI's OAuth issuer for the ChatGPT plan connection (`https://auth.openai.com`).
+    /// `OPENAI_AUTH_BASE_URL` may only replace it with an HTTP loopback origin (local
+    /// stubs for testing); anything else is refused at startup.
+    pub openai_auth_base_url: String,
+    /// The Responses API base used with the ChatGPT plan (`https://api.openai.com/v1`).
+    /// Only a loopback `OPENAI_BASE_URL` (local stubs) replaces it; plan usage is defined
+    /// for OpenAI's public endpoint only.
+    pub chatgpt_api_base_url: String,
+    /// Run-scoped: the pinned ChatGPT plan connection `(id, version)` whose access token
+    /// the run uses ([`crate::chatgpt::provider`]). `None` on the instance configuration.
+    pub chatgpt_connection: Option<(uuid::Uuid, i64)>,
     /// `INTEGRATION_ENCRYPTION_KEY`: environment, else generated into `keys.json`.
     pub encryption_key: String,
     /// `SECRET_STORE_ENCRYPTION_KEY`: environment, else generated into `keys.json`.
@@ -96,6 +107,31 @@ fn origin(name: &str, value: &str) -> anyhow::Result<String> {
         "{name} must be an http(s) origin, got {value:?}"
     );
     Ok(url.origin().ascii_serialization())
+}
+/// An `http://127.0.0.1…`/`http://localhost…`/`http://[::1]…` URL without credentials,
+/// query or fragment: a local stub, never a production destination.
+fn is_loopback_http(value: &str) -> bool {
+    reqwest::Url::parse(value).is_ok_and(|url| {
+        url.scheme() == "http"
+            && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+    })
+}
+/// The ChatGPT plan issuer override: its production value, or a loopback origin (stubs).
+fn loopback_override(name: &str, value: &str) -> anyhow::Result<String> {
+    let value = value.trim_end_matches('/');
+    if value == crate::chatgpt::ISSUER {
+        return Ok(value.into());
+    }
+    anyhow::ensure!(
+        is_loopback_http(value) && reqwest::Url::parse(value).is_ok_and(|url| url.path() == "/"),
+        "{name} may only be {} or an http loopback origin for local stubs, got {value:?}",
+        crate::chatgpt::ISSUER
+    );
+    Ok(value.into())
 }
 impl Config {
     /// Reads the environment and resolves the encryption keys (generating
@@ -181,6 +217,15 @@ impl Config {
                 .unwrap_or_else(|| "https://api.openai.com/v1".into()),
             anthropic_base_url: optional("ANTHROPIC_BASE_URL")
                 .unwrap_or_else(|| "https://api.anthropic.com/v1".into()),
+            openai_auth_base_url: match optional("OPENAI_AUTH_BASE_URL") {
+                Some(value) => loopback_override("OPENAI_AUTH_BASE_URL", value.trim())?,
+                None => crate::chatgpt::ISSUER.into(),
+            },
+            chatgpt_api_base_url: optional("OPENAI_BASE_URL")
+                .map(|value| value.trim().trim_end_matches('/').to_owned())
+                .filter(|value| is_loopback_http(value))
+                .unwrap_or_else(|| crate::chatgpt::RESOURCE.into()),
+            chatgpt_connection: None,
             encryption_key: keys.integration,
             secrets_encryption_key: keys.secret_store,
             secure_cookies,
@@ -200,6 +245,8 @@ impl Config {
             },
         })
     }
+    /// The API-key provider configuration (`openai`, `anthropic`); the ChatGPT plan is
+    /// built by [`crate::chatgpt::provider`].
     pub fn provider(&self, provider: &str, model: &str) -> anyhow::Result<ProviderConfig> {
         let (key, base) = match provider {
             "openai" => (&self.openai_key, &self.openai_base_url),
@@ -212,6 +259,7 @@ impl Config {
             api_key: key
                 .clone()
                 .ok_or_else(|| anyhow::anyhow!("{provider} API key is not configured"))?,
+            bearer: None,
             base_url: base.clone(),
             max_output_tokens: 8192,
         })
@@ -310,6 +358,20 @@ mod tests {
         for bad in ["0", "59", "86401", "1h"] {
             let error = run_secs(Some(bad)).unwrap_err().to_string();
             assert!(error.starts_with("STARKBOT_MAX_RUN_SECS must be an integer from 60 to 86400"), "{error}");
+        }
+    }
+
+    #[test]
+    fn chatgpt_plan_endpoints_are_openai_unless_a_loopback_stub_is_configured() {
+        let dir = TempDir::new();
+        let production = config(&dir, &[("OPENAI_BASE_URL", "https://proxy.example.com/v1")]).unwrap();
+        assert_eq!(production.openai_auth_base_url, "https://auth.openai.com");
+        assert_eq!(production.chatgpt_api_base_url, "https://api.openai.com/v1", "plan usage never goes to another host");
+        let stubbed = config(&dir, &[("OPENAI_AUTH_BASE_URL", "http://127.0.0.1:4010/"), ("OPENAI_BASE_URL", "http://127.0.0.1:4010/v1/")]).unwrap();
+        assert_eq!((stubbed.openai_auth_base_url.as_str(), stubbed.chatgpt_api_base_url.as_str()), ("http://127.0.0.1:4010", "http://127.0.0.1:4010/v1"));
+        for bad in ["https://auth.example.com", "http://10.0.0.5:4010", "http://127.0.0.1:4010/path"] {
+            let error = config(&dir, &[("OPENAI_AUTH_BASE_URL", bad)]).unwrap_err().to_string();
+            assert!(error.contains("OPENAI_AUTH_BASE_URL"), "{error}");
         }
     }
 }

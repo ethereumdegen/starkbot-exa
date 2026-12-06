@@ -146,6 +146,7 @@ fn config(url: &str) -> AgentConfig {
             provider: "openai".into(),
             model: "gpt-test".into(),
             api_key: "unused-test-key".into(),
+            bearer: None,
             base_url: url.into(),
             max_output_tokens: 1024,
         },

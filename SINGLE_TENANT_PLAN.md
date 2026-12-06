@@ -144,22 +144,26 @@ Channels and boards are instance-wide. Response JSON keeps the v2 field names, m
 - Browser writes with a missing/stale `x-csrf-token` are 403 `csrf_mismatch` (distinct from `forbidden`).
 - The credential is re-checked every 2 s: revoked, expired, disabled or downgraded (any role/version change) → close 1008. A 401/403 on a socket command also closes it.
 
-### Connections, settings and usage (`integrations.rs`)
+### Connections, settings and usage (`integrations.rs`, `chatgpt.rs`)
 
-Instance-level connections, one live per kind (`buildr`, `openai`, `anthropic`). A secret is verified upstream (Buildr `whoami`; the provider's models list) with no transaction held, then stored AES-256-GCM-encrypted with `Config::encryption_key` (AAD binds id, kind and version) and never returned. A run pins the live connections (id + version) when queued; `integrations::state_for_run` decrypts exactly those into a run-scoped `AppState` (`buildr`, `executor`, provider key). Revoking bumps `version`, so pinned runs stop instead of switching funding.
+Instance-level connections, one live per kind (`buildr`, `openai`, `anthropic`, `chatgpt`). A secret is verified upstream (Buildr `whoami`; the provider's models list) with no transaction held, then stored AES-256-GCM-encrypted with `Config::encryption_key` (AAD binds id, kind and version) and never returned. A run pins the live connections (id + version) when queued; `integrations::state_for_run` decrypts exactly those into a run-scoped `AppState` (`buildr`, `executor`, provider key, or `Config::chatgpt_connection`). Revoking bumps `version`, so pinned runs stop instead of switching funding.
+
+The ChatGPT plan (`chatgpt.rs`, migration `0005_chatgpt_plan.sql`): OpenAI's Sign in with ChatGPT plan usage for open-source self-hosted apps. The instance's `ext_agent_host_id` (`urn:uuid:…`) lives in `instance_meta` (`chatgpt.ext_agent_host_id`); `chatgpt_registrations` keeps issued client ids (saved before the code exchange); `chatgpt_attempts` holds 10-minute single-use sign-ins bound to the admin's browser session (state/nonce hashed, PKCE verifier encrypted). The `chatgpt` row's ciphertext is `{access_token, refresh_token}`; refreshes re-encrypt it at the same version (single-flight, `chatgpt::access_token`), so pinned runs continue; a refused refresh sets `metadata.status='needs_reconnect'` and clears the tokens. Session provider `chatgpt` streams `POST {api}/responses` with the bearer access token (`starkbot_agent::BearerSource`), `store:false`, `stream:true`, tools in one namespace, no `max_output_tokens`. A new session with no provider defaults to the plan's first listed model while it is connected and usable.
 
 | Method | Path | Role | Notes |
 | --- | --- | --- | --- |
 | GET | `/api/v3/integrations` | viewer | live connections: `{id, kind, name, metadata, version, created_at}` |
-| POST | `/api/v3/integrations` | admin (admin scope) | `{kind, name?, secret}` → 201; 400 bad kind/secret or provider refusal, 409 a live one exists, 502 upstream verification failed |
-| DELETE | `/api/v3/integrations/{id}` | admin | 204; 404 when not live |
-| GET | `/api/v3/models` | viewer | curated catalog; `configured` = a live provider connection |
+| POST | `/api/v3/integrations` | admin (admin scope) | `{kind, name?, secret}` → 201; 400 bad kind/secret (including `chatgpt`) or provider refusal, 409 a live one exists, 502 upstream verification failed |
+| DELETE | `/api/v3/integrations/{id}` | admin | 204; 404 when not live. `chatgpt`: revokes the refresh token at OpenAI first; 200 `{remote_revocation:"unconfirmed", message}` when OpenAI did not confirm |
+| POST | `/api/v3/integrations/chatgpt/start` | admin, browser | `{new_account?}` → `{authorize_url, redirect_uri, expires_at, registration: new\|saved}` |
+| POST | `/api/v3/integrations/chatgpt/complete` | admin, browser (the attempt's session) | `{callback_url}` → 201 connection; 400 `chatgpt_callback_invalid`/`_attempt_unknown`/`_attempt_expired`/`_access_denied`/`_registration_incomplete`/`_identity_invalid`/`_plan_not_allowed`/`_code_rejected`, 403 `chatgpt_attempt_forbidden`, 409 `chatgpt_attempt_used`/`_account_mismatch`, 502 OpenAI unavailable |
+| GET | `/api/v3/models` | viewer | curated catalog plus the ChatGPT plan's models (`chatgpt`, first when connected); `configured` = a usable live provider connection |
 | GET | `/api/v3/settings` | viewer | `{budget, policy}` |
 | GET/PUT | `/api/v3/budget` | viewer / admin | `{monthly_token_limit: u64 or null}` (UTC calendar month, input+output tokens) |
 | GET/PUT | `/api/v3/policy` | viewer / admin | instance effect policy (`allow_provision`, `allow_write`, `allow_shell`, `allow_publish`, `allow_public_preview`); sessions can only narrow it |
 | GET | `/api/v3/usage` | viewer | `{period_start, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, total_tokens, monthly_token_limit, limit_reached, accounting}` |
 
-Instance stream events: `integration.created`, `integration.revoked`, `budget.updated`, `policy.updated`.
+Instance stream events: `integration.created`, `integration.updated` (a ChatGPT plan connection needs re-connection), `integration.revoked`, `budget.updated`, `policy.updated`.
 
 ### Bots and the secrets store (`bots.rs`)
 

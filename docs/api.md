@@ -27,7 +27,7 @@ The required role is the minimum instance role (`viewer` < `member` < `admin`). 
 | You | `/api/v3/me` | |
 | Device login | `/api/v3/device/start`, `/device/poll` (public), `/device/approve` (browser) | |
 | Team | `/api/v3/members[/{user_id}]`, `/invitations[/{id}]`, `/keys[/{id}]` | Members list for everyone; changes admin, browser-only; keys are your own (admins see all) |
-| Connections and settings | `/api/v3/integrations[/{id}]`, `/models`, `/settings`, `/budget`, `/policy`, `/usage` | Read: viewer. Change: admin |
+| Connections and settings | `/api/v3/integrations[/{id}]`, `/integrations/chatgpt/start`, `/integrations/chatgpt/complete`, `/models`, `/settings`, `/budget`, `/policy`, `/usage` | Read: viewer. Change: admin; connecting the ChatGPT plan is admin, browser-only ([agent.md](agent.md#chatgpt-plan)) |
 | Bots and Secrets Store | `/api/v3/bots[/{bot}]`, `/secrets[/{id}]`, `/bots/{bot}/secrets/grant` | Secrets and grants browser-only |
 | Skills | `/api/v3/skills[/{id}]`, `/bots/{bot}/skills[/{skill_id}]`, `/bots/{bot}/sessions/{session}/skills` | Library and toggles browser-only |
 | Agent Chat | `/api/v3/bots/{bot}/sessions/...`, `/bots/{bot}/runs/{run}/...`, `/bots/{bot}/approvals/{id}/resolve`, `/bots/{bot}/workspace` | Read: viewer. Act: member. Another bot's id gets 404. |

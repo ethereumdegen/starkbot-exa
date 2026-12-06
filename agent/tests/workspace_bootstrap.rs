@@ -107,6 +107,7 @@ async fn mutation_batched_after_workspace_create_waits_for_repository_instructio
             provider: "openai".into(),
             model: "gpt-6-luna".into(),
             api_key: "unused-test-key".into(),
+            bearer: None,
             base_url: "http://127.0.0.1:1/v1".into(),
             max_output_tokens: 1024,
         },

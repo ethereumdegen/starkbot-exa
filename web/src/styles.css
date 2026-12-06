@@ -129,3 +129,14 @@
   .page>form{min-width:0;width:100%}
   .page h1,.page p,.page .eyebrow{overflow-wrap:anywhere}
 }
+/* ChatGPT plan connection (Admin › Connections) and "Using ChatGPT plan" hints. */
+.chatgpt-plan-card{grid-column:1/-1}
+.chatgpt-plan-card .inline-actions{display:flex;flex-wrap:wrap;gap:.5rem}
+button.chatgpt-button{background:#000;color:#fff;border-color:#000;font-weight:650;border-radius:999px;padding:.6rem 1.1rem}
+button.chatgpt-button:hover{border-color:#fff}
+.chatgpt-account{border-top:1px solid var(--line);padding-top:.75rem;margin-top:.75rem}
+.chatgpt-account h3{margin:.2rem 0}
+.chatgpt-paste{border:1px dashed var(--line);border-radius:10px;padding:1rem;margin-top:1rem;display:flex;flex-direction:column;gap:.5rem}
+.chatgpt-paste input{width:100%;font-family:ui-monospace,monospace;font-size:.8rem}
+.plan-usage{font-size:.8rem;color:var(--muted);margin:.4rem 0}
+.plan-usage-limit{display:flex;align-items:center;gap:.75rem;flex-wrap:wrap;font-size:.85rem;color:var(--muted)}

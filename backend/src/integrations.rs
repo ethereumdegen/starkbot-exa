@@ -1,9 +1,9 @@
-//! Instance-level connections (OpenAI, Anthropic, Buildr; one live connection per kind)
-//! and the instance settings (token budget, effect policy). Secrets are authenticated
-//! encrypted values (`Config::encryption_key`) and never HTTP data. Every connection is
-//! verified upstream before it is stored, and a run pins the exact connections (id and
-//! version) it was queued with: revoking or replacing one stops the run instead of
-//! switching its funding.
+//! Instance-level connections (OpenAI, Anthropic, Buildr, and the ChatGPT plan of
+//! `chatgpt.rs`; one live connection per kind) and the instance settings (token budget,
+//! effect policy). Secrets are authenticated encrypted values (`Config::encryption_key`)
+//! and never HTTP data. Every connection is verified upstream before it is stored, and a
+//! run pins the exact connections (id and version) it was queued with: revoking or
+//! replacing one stops the run instead of switching its funding.
 use crate::{
     AppState,
     auth::{ApiError, ApiResult, Principal},
@@ -87,9 +87,9 @@ pub struct Budget {
     pub monthly_token_limit: Option<u64>,
 }
 
-const CONNECTION_COLUMNS: &str = "id,kind,name,metadata,version,created_at";
+pub(crate) const CONNECTION_COLUMNS: &str = "id,kind,name,metadata,version,created_at";
 
-fn connection_view(row: &SqliteRow) -> ApiResult<Value> {
+pub(crate) fn connection_view(row: &SqliteRow) -> ApiResult<Value> {
     Ok(json!({
         "id": row.uuid("id")?,
         "kind": row.try_get::<String,_>("kind")?,
@@ -112,13 +112,13 @@ fn associated_data(id: Uuid, kind: &str, version: i64) -> String {
     format!("starkbot:integration:v1:{id}:{kind}:{version}")
 }
 
-pub fn encrypt_secret(state: &AppState, id: Uuid, kind: &str, secret: &str) -> ApiResult<String> {
+/// AES-256-GCM under `Config::encryption_key`, bound to `aad`: `v1:base64(nonce‖ciphertext)`.
+pub(crate) fn seal(state: &AppState, aad: &str, plaintext: &str) -> ApiResult<String> {
     let cipher = encryption_cipher(state)?;
     let mut nonce = [0u8; 12];
     rand::rngs::OsRng.fill_bytes(&mut nonce);
-    let aad = associated_data(id, kind, 1);
     let encrypted = cipher
-        .encrypt(Nonce::from_slice(&nonce), Payload { msg: secret.as_bytes(), aad: aad.as_bytes() })
+        .encrypt(Nonce::from_slice(&nonce), Payload { msg: plaintext.as_bytes(), aad: aad.as_bytes() })
         .map_err(|_| ApiError::unavailable("integration encryption failed"))?;
     let mut bytes = Vec::with_capacity(nonce.len() + encrypted.len());
     bytes.extend_from_slice(&nonce);
@@ -126,9 +126,9 @@ pub fn encrypt_secret(state: &AppState, id: Uuid, kind: &str, secret: &str) -> A
     Ok(format!("v1:{}", STANDARD.encode(bytes)))
 }
 
-fn decrypt_secret(state: &AppState, row: &SqliteRow) -> ApiResult<String> {
+/// Decrypts a [`seal`]ed value bound to `aad`.
+pub(crate) fn open(state: &AppState, aad: &str, ciphertext: &str) -> ApiResult<String> {
     let invalid = || ApiError::unavailable("stored integration credential is invalid; reconnect the integration");
-    let ciphertext: String = row.try_get("secret_ciphertext")?;
     let encoded = ciphertext
         .strip_prefix("v1:")
         .ok_or_else(|| ApiError::unavailable("unsupported integration encryption version; reconnect the integration"))?;
@@ -136,11 +136,27 @@ fn decrypt_secret(state: &AppState, row: &SqliteRow) -> ApiResult<String> {
     if bytes.len() < 28 {
         return Err(invalid());
     }
-    let aad = associated_data(row.uuid("id")?, &row.try_get::<String, _>("kind")?, row.try_get("version")?);
     let decrypted = encryption_cipher(state)?
         .decrypt(Nonce::from_slice(&bytes[..12]), Payload { msg: &bytes[12..], aad: aad.as_bytes() })
         .map_err(|_| ApiError::unavailable("integration credential could not be decrypted; check the encryption key"))?;
     String::from_utf8(decrypted).map_err(|_| ApiError::unavailable("stored integration credential is invalid"))
+}
+
+/// A new connection's ciphertext (its first version).
+pub fn encrypt_secret(state: &AppState, id: Uuid, kind: &str, secret: &str) -> ApiResult<String> {
+    encrypt_secret_at(state, id, kind, 1, secret)
+}
+
+/// The ciphertext of connection `id` at `version` (a ChatGPT plan connection re-encrypts
+/// its rotated tokens at its unchanged version).
+pub(crate) fn encrypt_secret_at(state: &AppState, id: Uuid, kind: &str, version: i64, secret: &str) -> ApiResult<String> {
+    seal(state, &associated_data(id, kind, version), secret)
+}
+
+pub(crate) fn decrypt_secret(state: &AppState, row: &SqliteRow) -> ApiResult<String> {
+    let ciphertext: String = row.try_get("secret_ciphertext")?;
+    let aad = associated_data(row.uuid("id")?, &row.try_get::<String, _>("kind")?, row.try_get("version")?);
+    open(state, &aad, &ciphertext)
 }
 
 /// The operator fixes the Buildr destination; callers cannot supply a credential destination.
@@ -233,11 +249,12 @@ async fn provider_metadata(kind: &str, secret: &str) -> ApiResult<Value> {
     Ok(json!({"origin":origin,"verified_at":Utc::now(),"verification":"authenticated_models_list"}))
 }
 
-/// Curated model choices are available without connections; access depends on the provider account.
+/// Curated model choices are available without connections; access depends on the provider
+/// account. A ChatGPT plan connection adds its account's own model list.
 #[utoipa::path(
     get, path="/api/v3/models",
     responses(
-        (status=200,description="Curated tool-capable models. Configured means a live instance connection, not model entitlement. Availability is account-dependent.",body=crate::model_catalog::ModelCatalog),
+        (status=200,description="Curated tool-capable models, plus the connected ChatGPT plan's models (`chatgpt`, listed by OpenAI's models endpoint for that account). Configured means a usable live instance connection, not model entitlement. The default is the ChatGPT plan while it is connected and usable.",body=crate::model_catalog::ModelCatalog),
         (status=401,description="Authentication required")
     ),
     tag="Integrations"
@@ -250,9 +267,11 @@ async fn models(State(state): State<AppState>, principal: Principal) -> ApiResul
     )
     .fetch_one(&mut *tx)
     .await?;
-    let catalog = crate::model_catalog::catalog(configured.try_get("openai")?, configured.try_get("anthropic")?);
+    let (openai, anthropic) = (configured.try_get("openai")?, configured.try_get("anthropic")?);
     tx.commit().await?;
-    Ok(Json(catalog))
+    // The plan's model list is fetched with no transaction held.
+    let chatgpt = crate::chatgpt::catalog_entry(&state).await?;
+    Ok(Json(crate::model_catalog::catalog(openai, anthropic, chatgpt)))
 }
 
 /// List live instance connections. Credentials and encrypted ciphertext are never returned.
@@ -294,6 +313,11 @@ async fn create_integration(
     Json(input): Json<ConnectionInput>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     principal.admin()?;
+    if input.kind == crate::chatgpt::KIND {
+        return Err(ApiError::bad(
+            "connect a ChatGPT plan with Continue with ChatGPT (POST /api/v3/integrations/chatgpt/start), not a pasted secret",
+        ));
+    }
     if !matches!(input.kind.as_str(), "buildr" | "openai" | "anthropic") {
         return Err(ApiError::bad("kind must be buildr, openai or anthropic"));
     }
@@ -336,21 +360,33 @@ async fn create_integration(
     Ok((StatusCode::CREATED, Json(result)))
 }
 
-/// Administrators revoke a connection without deleting credential history.
+/// Administrators revoke a connection without deleting credential history. Disconnecting a
+/// ChatGPT plan first revokes its renewable session at OpenAI and clears its tokens; when
+/// OpenAI does not confirm the revocation the connection is still removed and the 200
+/// body says so (disconnect the app in ChatGPT Settings).
 #[utoipa::path(
     delete, path="/api/v3/integrations/{id}",
     params(("id"=Uuid,Path)),
     responses(
+        (status=200,description="ChatGPT plan disconnected locally, remote revocation unconfirmed: `{remote_revocation:\"unconfirmed\", message}`",body=Value),
         (status=204,description="Connection revoked"),
         (status=403,description="Current administrator authority required"),
         (status=404,description="Live connection not found")
     ),
     tag="Integrations"
 )]
-async fn revoke_integration(State(state): State<AppState>, principal: Principal, Path(id): Path<Uuid>) -> ApiResult<StatusCode> {
+async fn revoke_integration(State(state): State<AppState>, principal: Principal, Path(id): Path<Uuid>) -> ApiResult<axum::response::Response> {
+    use axum::response::IntoResponse;
     principal.admin()?;
+    let kind: Option<String> = sqlx::query_scalar("SELECT kind FROM integrations WHERE id=$1 AND revoked_at IS NULL")
+        .bind(db::id(id))
+        .fetch_optional(&state.db.reader)
+        .await?;
+    if kind.as_deref() == Some(crate::chatgpt::KIND) {
+        return crate::chatgpt::disconnect(&state, &principal, id).await;
+    }
     let mut tx = principal.write(&state).await?;
-    let changed = sqlx::query("UPDATE integrations SET revoked_at=$2,version=version+1 WHERE id=$1 AND revoked_at IS NULL")
+    let changed = sqlx::query("UPDATE integrations SET revoked_at=$2,version=version+1 WHERE id=$1 AND revoked_at IS NULL AND kind<>'chatgpt'")
         .bind(db::id(id))
         .bind(db::ts(db::now()))
         .execute(&mut *tx)
@@ -360,10 +396,10 @@ async fn revoke_integration(State(state): State<AppState>, principal: Principal,
     }
     emit_instance(&mut tx, "integration.revoked", json!({"id":id})).await?;
     tx.commit().await?;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
-async fn emit_instance(tx: &mut SqliteConnection, kind: &str, data: Value) -> ApiResult<()> {
+pub(crate) async fn emit_instance(tx: &mut SqliteConnection, kind: &str, data: Value) -> ApiResult<()> {
     crate::outbox::emit(tx, "instance", db::INSTANCE, kind, data)
         .await
         .map_err(|_| ApiError::unavailable("instance event could not be persisted"))?;
@@ -550,7 +586,7 @@ async fn resolve_session_state(
     run_id: Option<Uuid>,
 ) -> ApiResult<AppState> {
     if require_provider
-        && (!matches!(session.provider.as_deref(), Some("openai" | "anthropic"))
+        && (!matches!(session.provider.as_deref(), Some("openai" | "anthropic" | "chatgpt"))
             || session.model.as_deref().is_none_or(str::is_empty))
     {
         return Err(ApiError::bad("configure a provider and model in this session before sending"));
@@ -646,6 +682,7 @@ fn scoped_connections(
     config.buildr_api_key = None;
     config.openai_key = None;
     config.anthropic_key = None;
+    config.chatgpt_connection = None;
     // Buildr configuration is intentionally not required for provider-only conversation.
     config.openai_base_url = "https://api.openai.com/v1".into();
     config.anthropic_base_url = "https://api.anthropic.com/v1".into();
@@ -666,10 +703,21 @@ fn scoped_connections(
     };
     if let Some(provider) = provider {
         let key = decrypt_secret(state, provider)?;
-        config.secrets.push(key.clone());
         match provider_kind {
-            Some("openai") => config.openai_key = Some(key),
-            Some("anthropic") => config.anthropic_key = Some(key),
+            Some("openai") => {
+                config.secrets.push(key.clone());
+                config.openai_key = Some(key);
+            }
+            Some("anthropic") => {
+                config.secrets.push(key.clone());
+                config.anthropic_key = Some(key);
+            }
+            // The run reads (and refreshes) the plan's access token through the pinned
+            // connection; every token currently held joins the redaction set.
+            Some(crate::chatgpt::KIND) => {
+                config.secrets.extend(crate::chatgpt::usable_tokens(provider, &key)?);
+                config.chatgpt_connection = Some((provider.uuid("id")?, provider.try_get("version")?));
+            }
             _ => return Err(ApiError::bad("unsupported session provider")),
         }
     }

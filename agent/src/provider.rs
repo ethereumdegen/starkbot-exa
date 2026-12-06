@@ -16,6 +16,13 @@ pub(crate) const MAX_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
 const MAX_ITEMS: usize = 128;
 const TEXT_BATCH_BYTES: usize = 4096;
 const TEXT_BATCH_DELAY: Duration = Duration::from_millis(50);
+/// The namespace the ChatGPT plan route groups function tools in (preview limitation:
+/// function tools must be grouped in namespaces or supplied as `additional_tools`).
+const CHATGPT_TOOL_NAMESPACE: &str = "starkbot";
+/// Whether `provider` speaks the OpenAI Responses API (API key or ChatGPT plan).
+fn responses_api(provider: &str) -> bool {
+    matches!(provider, "openai" | "chatgpt")
+}
 
 struct TextBuffer {
     text: String,
@@ -136,10 +143,14 @@ fn unique_calls(calls: &[ToolCall]) -> Result<()> {
     Ok(())
 }
 fn endpoint(config: &ProviderConfig) -> Result<reqwest::Url> {
-    if !matches!(config.provider.as_str(), "openai" | "anthropic") {
-        bail!("Unsupported provider; choose openai or anthropic");
+    if !matches!(config.provider.as_str(), "openai" | "anthropic" | "chatgpt") {
+        bail!("Unsupported provider; choose openai, anthropic or chatgpt");
     }
-    if config.api_key.is_empty() {
+    if config.provider == "chatgpt" {
+        if config.bearer.is_none() {
+            bail!("ChatGPT plan connection is not configured");
+        }
+    } else if config.api_key.is_empty() {
         bail!("Provider API key is not configured");
     }
     if config.model.trim().is_empty() || config.model.len() > 200 {
@@ -176,7 +187,7 @@ fn endpoint(config: &ProviderConfig) -> Result<reqwest::Url> {
     let path = format!(
         "{}/{}",
         url.path().trim_end_matches('/'),
-        if config.provider == "openai" {
+        if responses_api(&config.provider) {
             "responses"
         } else {
             "messages"
@@ -195,10 +206,14 @@ pub(crate) fn request_body(
     if !pending_tools(messages)?.is_empty() {
         bail!("Cannot request a provider turn with unresolved tool calls");
     }
-    if config.provider == "openai" {
+    if responses_api(&config.provider) {
+        // The ChatGPT plan route rejects system messages (instructions or developer
+        // messages instead) and accepts function tools only inside a namespace.
+        let chatgpt = config.provider == "chatgpt";
         let mut input = Vec::new();
         for message in messages {
             match message.role.as_str() {
+                "system" if chatgpt => input.push(json!({"role":"developer","content":[{"type":"input_text","text":message.text}]})),
                 "user" | "system" => input.push(json!({"role":message.role,"content":[{"type":"input_text","text":message.text}]})),
                 "assistant" => {
                     if let Some(items) = message.provider_data.as_ref().filter(|v| v["provider"] == "openai").and_then(|v| v["reasoning"].as_array()) {
@@ -208,16 +223,29 @@ pub(crate) fn request_body(
                         input.push(json!({"role":"assistant","content":[{"type":"output_text","text":message.text}]}));
                     }
                     for call in &message.tool_calls {
-                        input.push(json!({"type":"function_call","call_id":call.id,"name":call.name,"arguments":call.arguments.to_string()}));
+                        let mut item = json!({"type":"function_call","call_id":call.id,"name":call.name,"arguments":call.arguments.to_string()});
+                        if chatgpt {
+                            item["namespace"] = json!(CHATGPT_TOOL_NAMESPACE);
+                        }
+                        input.push(item);
                     }
                 }
                 "tool" => input.push(json!({"type":"function_call_output","call_id":message.tool_call_id,"output":message.text})),
                 _ => bail!("Unsupported message role"),
             }
         }
-        let tools: Vec<_> = tools.iter().map(|tool| json!({"type":"function","name":tool.name,"description":tool.description,"parameters":tool.parameters,"strict":false})).collect();
+        let functions: Vec<_> = tools.iter().map(|tool| json!({"type":"function","name":tool.name,"description":tool.description,"parameters":tool.parameters,"strict":false})).collect();
+        if chatgpt {
+            // Plan usage: `store:false`, `stream:true`, and none of the unsupported fields
+            // (`max_output_tokens`, `temperature`, `metadata`, `previous_response_id`, …).
+            let mut body = json!({"model":config.model,"instructions":instructions,"input":input,"stream":true,"store":false,"include":["reasoning.encrypted_content"]});
+            if !functions.is_empty() {
+                body["tools"] = json!([{"type":"namespace","name":CHATGPT_TOOL_NAMESPACE,"description":"starkbot agent tools","tools":functions}]);
+            }
+            return Ok(body);
+        }
         Ok(
-            json!({"model":config.model,"instructions":instructions,"input":input,"tools":tools,
+            json!({"model":config.model,"instructions":instructions,"input":input,"tools":functions,
             "max_output_tokens":config.max_output_tokens,"stream":true,"store":false,"include":["reasoning.encrypted_content"]}),
         )
     } else if config.provider == "anthropic" {
@@ -266,7 +294,7 @@ pub(crate) fn request_body(
             json!({"model":config.model,"system":instructions,"messages":output,"tools":tools,"max_tokens":config.max_output_tokens,"stream":true}),
         )
     } else {
-        bail!("Unsupported provider; choose openai or anthropic");
+        bail!("Unsupported provider; choose openai, anthropic or chatgpt");
     }
 }
 
@@ -283,7 +311,10 @@ pub(crate) async fn generate(
     let mut parser = if config.provider == "anthropic" {
         Parser::Anthropic(Anthropic::default())
     } else {
-        Parser::Openai(Responses::default())
+        Parser::Openai(Responses {
+            chatgpt: config.provider == "chatgpt",
+            ..Responses::default()
+        })
     };
     let mut text_buffer = TextBuffer::new();
     let mut result = generate_inner(
@@ -336,11 +367,12 @@ async fn generate_inner(
 ) -> Result<()> {
     let url = endpoint(config)?;
     let mut body = request_body(config, instructions, messages, tools)?;
-    body[if config.provider == "openai" {
-        "max_output_tokens"
-    } else {
-        "max_tokens"
-    }] = json!(output_tokens.min(config.max_output_tokens).max(1));
+    // The ChatGPT plan route does not accept an output token limit.
+    match config.provider.as_str() {
+        "openai" => body["max_output_tokens"] = json!(output_tokens.min(config.max_output_tokens).max(1)),
+        "anthropic" => body["max_tokens"] = json!(output_tokens.min(config.max_output_tokens).max(1)),
+        _ => {}
+    }
     let body = serde_json::to_vec(&body)?;
     if body.len() > 8 * 1024 * 1024 {
         bail!("Provider request exceeds the byte limit");
@@ -356,30 +388,51 @@ async fn generate_inner(
         .header("content-type", "application/json")
         .header("accept", "text/event-stream")
         .body(body);
-    request = if config.provider == "anthropic" {
-        request
+    request = match (config.provider.as_str(), &config.bearer) {
+        ("anthropic", _) => request
             .header("x-api-key", &config.api_key)
-            .header("anthropic-version", "2023-06-01")
-    } else {
-        request.bearer_auth(&config.api_key)
+            .header("anthropic-version", "2023-06-01"),
+        ("chatgpt", Some(source)) => {
+            let token = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => bail!("Provider request cancelled"),
+                token = source.bearer() => token?,
+            };
+            request.bearer_auth(token)
+        }
+        _ => request.bearer_auth(&config.api_key),
     };
     let response = tokio::select! {
         biased;
         _ = cancel.cancelled() => bail!("Provider request cancelled"),
         result = request.send() => result.map_err(|_| anyhow!("Provider connection failed"))?,
     };
+    let chatgpt = config.provider == "chatgpt";
     if !response.status().is_success() {
+        if chatgpt {
+            let status = response.status().as_u16();
+            let request_id = response
+                .headers()
+                .get("x-request-id")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| safe_identifier(v, 160))
+                .map(str::to_owned);
+            let body = error_body(response, cancel).await;
+            bail!("{}", chatgpt_failure(Some(status), &body, request_id.as_deref()));
+        }
         bail!(
             "Provider request failed (HTTP {})",
             response.status().as_u16()
         );
     }
-    if response
+    let content_type = response
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
-        .is_none_or(|v| v.split(';').next().unwrap_or("").trim() != "text/event-stream")
-    {
+        .map(|v| v.split(';').next().unwrap_or("").trim().to_ascii_lowercase());
+    // The ChatGPT plan's direct route may stream valid SSE without a Content-Type; the
+    // events are still validated and `response.completed` is still required.
+    if content_type.as_deref() != Some("text/event-stream") && !(chatgpt && content_type.is_none()) {
         bail!("Provider did not return text/event-stream");
     }
     let mut stream = response.bytes_stream();
@@ -535,12 +588,114 @@ fn responses_message(output: &[Value]) -> Result<Message> {
     Ok(message)
 }
 
+/// A short machine-readable identifier from a provider response, or `None` (error
+/// bodies can echo submitted input; only identifiers are surfaced).
+fn safe_identifier(value: &str, max: usize) -> Option<&str> {
+    (!value.is_empty()
+        && value.len() <= max
+        && value.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+        && value.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':' | '-' | '[' | ']')))
+    .then_some(value)
+}
+
+/// The JSON error body of a failed request (at most 64 KiB, 10 s); `Null` otherwise.
+async fn error_body(response: reqwest::Response, cancel: &CancellationToken) -> Value {
+    let read = async {
+        let mut stream = response.bytes_stream();
+        let mut bytes = Vec::new();
+        while let Some(Ok(chunk)) = stream.next().await {
+            if bytes.len() + chunk.len() > 64 * 1024 {
+                return Value::Null;
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+    };
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Value::Null,
+        value = tokio::time::timeout(Duration::from_secs(10), read) => value.unwrap_or(Value::Null),
+    }
+}
+
+/// The run error for a failed ChatGPT plan request (HTTP status and/or a Responses or
+/// admission error body), following OpenAI's "Errors and recovery" guidance. Plan
+/// usage errors stop inference; nothing switches to another billing path.
+pub(crate) fn chatgpt_failure(status: Option<u16>, body: &Value, request_id: Option<&str>) -> String {
+    let mut detail = body;
+    for _ in 0..4 {
+        if detail["error"].is_object() {
+            detail = &detail["error"];
+        } else if detail["response"]["error"].is_object() {
+            detail = &detail["response"]["error"];
+        } else {
+            break;
+        }
+    }
+    // OAuth errors use a string `error`, Responses errors `error.code`. An admission
+    // `detail` string is diagnostic text, not a code, and is not echoed.
+    let code = detail["error"].as_str().or(detail["code"].as_str()).and_then(|code| safe_identifier(code, 100));
+    let param = detail["param"].as_str().and_then(|param| safe_identifier(param, 100));
+    let manage = crate::CHATGPT_MANAGE_USAGE_URL;
+    let mut message = match code {
+        Some("subscription_sharing_usage_limit_exceeded") => format!(
+            "ChatGPT plan usage limit reached. The limit can apply to the whole plan or to this app; new requests on the plan stop until it resets or the limit changes. Manage usage: {manage}"
+        ),
+        Some("subscription_sharing_usage_unavailable") => {
+            format!("ChatGPT plan usage could not be checked right now; try again shortly. Manage usage: {manage}")
+        }
+        Some("subscription_sharing_user_not_eligible") => {
+            "ChatGPT plan usage is not available for the connected ChatGPT account, workspace or policy.".into()
+        }
+        Some("subscription_sharing_unsupported_capability") => format!(
+            "This request uses something ChatGPT plan usage does not support{}.",
+            param.map(|param| format!(" ({param})")).unwrap_or_default()
+        ),
+        Some("subscription_sharing_route_not_supported") => "ChatGPT plan usage does not support this API route.".into(),
+        Some("subscription_sharing_invalid_user") => {
+            "ChatGPT could not validate the connected account; an admin may need to reconnect ChatGPT in Admin › Connections.".into()
+        }
+        Some("subscription_sharing_user_unavailable") => {
+            "The connected ChatGPT account or workspace is temporarily unavailable; try again shortly.".into()
+        }
+        Some("chatpass_v2_scope_not_authorized" | "chatpass_v2_invalid_authorization_context") => {
+            "The ChatGPT permission granted to starkbot does not authorize this request; reconnect ChatGPT and allow plan usage.".into()
+        }
+        Some("model_not_found") => "This model is not available on the connected ChatGPT plan; choose another plan model.".into(),
+        _ => match status {
+            Some(401) => "ChatGPT did not accept the connection's identity or plan permission; an admin may need to reconnect ChatGPT in Admin › Connections.".into(),
+            Some(403) => "A ChatGPT policy or permission check (for example the serving region) refused this request.".into(),
+            Some(429) => format!("ChatGPT plan request rate or usage limit reached. Manage usage: {manage}"),
+            Some(503) => "ChatGPT plan usage is temporarily unavailable; try again shortly.".into(),
+            Some(status) if status >= 500 => "ChatGPT is temporarily unavailable; try again shortly.".into(),
+            Some(400 | 422) => "ChatGPT rejected this request's format or options.".into(),
+            _ => "ChatGPT could not complete this request.".into(),
+        },
+    };
+    let mut facts = Vec::new();
+    if let Some(status) = status {
+        facts.push(format!("HTTP {status}"));
+    }
+    if let Some(code) = code {
+        facts.push(code.to_owned());
+    }
+    if let Some(request_id) = request_id {
+        facts.push(format!("request {request_id}"));
+    }
+    if !facts.is_empty() {
+        message = format!("{message} ({})", facts.join(", "));
+    }
+    message
+}
+
 struct Responses {
     items: BTreeMap<u64, Value>,
     text: String,
     message: Message,
     usage: Usage,
     terminal: bool,
+    /// ChatGPT plan stream: failures carry plan-specific recovery messages.
+    chatgpt: bool,
 }
 impl Default for Responses {
     fn default() -> Self {
@@ -550,6 +705,7 @@ impl Default for Responses {
             message: Message::text("assistant", ""),
             usage: Usage::default(),
             terminal: false,
+            chatgpt: false,
         }
     }
 }
@@ -609,7 +765,11 @@ impl Responses {
             };
         }
         match string(&value, "type")? {
+            "error" | "response.failed" if self.chatgpt => bail!("{}", chatgpt_failure(None, &value, None)),
             "error" | "response.failed" => bail!("Provider reported a response error"),
+            "response.incomplete" if self.chatgpt => {
+                bail!("ChatGPT stopped before completing the response")
+            }
             "response.incomplete" => {
                 bail!("Provider response was incomplete or reached its output token limit")
             }
@@ -952,6 +1112,7 @@ mod tests {
             provider: provider.into(),
             model: "test".into(),
             api_key: "secret".into(),
+            bearer: None,
             base_url: "http://127.0.0.1:1/v1".into(),
             max_output_tokens: 1024,
         }
@@ -986,6 +1147,40 @@ mod tests {
         assert_eq!(body["input"][1]["encrypted_content"], "opaque");
         assert_eq!(body["input"][2]["call_id"], "a");
         assert_eq!(body["input"][4]["call_id"], "a");
+    }
+
+    #[test]
+    fn chatgpt_requests_follow_the_plan_route_limits() {
+        let mut call = Message::text("assistant", "");
+        call.tool_calls.push(tool_call("a", "read", "{\"path\":\"x\"}").unwrap());
+        let mut result = Message::text("tool", "ok");
+        result.tool_call_id = Some("a".into());
+        let messages = vec![Message::text("system", "summary"), Message::text("user", "hi"), call, result];
+        let tools = [ToolDefinition { name: "read".into(), description: "Read".into(), parameters: json!({"type":"object"}) }];
+        let body = request_body(&config("chatgpt"), "policy", &messages, &tools).unwrap();
+        assert_eq!((&body["store"], &body["stream"]), (&json!(false), &json!(true)));
+        for field in ["max_output_tokens", "temperature", "top_p", "metadata", "previous_response_id", "user", "truncation"] {
+            assert!(body.get(field).is_none(), "{field} is unsupported on the plan route");
+        }
+        assert_eq!(body["input"][0]["role"], "developer", "system messages are rejected");
+        assert_eq!(body["input"][2]["namespace"], CHATGPT_TOOL_NAMESPACE);
+        assert_eq!(body["tools"][0]["type"], "namespace");
+        assert_eq!(body["tools"][0]["tools"][0]["name"], "read");
+        let plain = request_body(&config("chatgpt"), "policy", &messages[1..2], &[]).unwrap();
+        assert!(plain.get("tools").is_none(), "no empty namespace");
+    }
+
+    #[test]
+    fn chatgpt_failures_name_the_recovery() {
+        let limit = json!({"type":"response.failed","response":{"status":"failed","error":{"code":"subscription_sharing_usage_limit_exceeded","message":"echoed input"}}});
+        let mut parser = Responses { chatgpt: true, ..Responses::default() };
+        let error = parser.accept(event(limit)).unwrap_err().to_string();
+        assert!(error.contains("usage limit") && error.contains(crate::CHATGPT_MANAGE_USAGE_URL), "{error}");
+        assert!(!error.contains("echoed input"), "server messages are not echoed");
+        let admission = chatgpt_failure(Some(429), &json!({"error":{"code":"subscription_sharing_usage_limit_exceeded","param":null}}), Some("req_1"));
+        assert!(admission.contains("Manage usage") && admission.contains("HTTP 429") && admission.contains("req_1"), "{admission}");
+        let detail = chatgpt_failure(Some(401), &json!({"detail":"Bearer sk-secret was rejected"}), None);
+        assert!(detail.contains("reconnect") && !detail.contains("sk-secret"), "{detail}");
     }
 
     #[test]

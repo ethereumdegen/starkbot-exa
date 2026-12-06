@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Connections: run bots on a ChatGPT plan
+
+- **Continue with ChatGPT** in **Admin → Connections** connects the instance to an admin's ChatGPT plan through OpenAI's Sign in with ChatGPT plan usage for open-source, self-hosted apps (`POST /api/v3/integrations/chatgpt/start`, then paste the `http://127.0.0.1:1455/auth/callback?…` address the browser can't open into `…/chatgpt/complete`). Admin browser sessions only; the sign-in is single use, expires after 10 minutes and belongs to the session that started it.
+- Follows OpenAI's parameters: `client_id=dynamic_agent_client` for the first registration (the issued client id is saved before the code exchange and reused), `agent_name_hint=starkbot`, the instance's own `ext_agent_host_id` (`urn:uuid:`, generated once), scopes `openid profile email offline_access resource.invoke chatgpt.tokens.use.direct`, `resource=https://api.openai.com/v1`, PKCE S256, state and nonce. The ID token is verified against OpenAI's JWKS (issuer, audience, expiry, nonce) and the granted `chatgpt.tokens.use.direct` scope is required; declined consent or a missing plan permission connects nothing and says so.
+- New connection kind `chatgpt` and session provider `chatgpt` (**ChatGPT plan**). Its access and refresh tokens are encrypted like other connection secrets, renewed before expiry one renewal at a time, and never returned, logged or shown to the model (JWT-shaped strings are also redacted). A refused renewal marks the connection **Needs re-connection** without deleting it. Disconnect revokes the session at OpenAI. Migration `0005_chatgpt_plan.sql`.
+- Runs on the plan stream the Responses API with the bearer access token, `store:false`, `stream:true`, tools grouped in one namespace and no unsupported fields; they pin the connection like an API key. Usage-limit errors fail the run with "ChatGPT plan usage limit reached … Manage usage: https://chatgpt.com/settings/usage" and a **Manage usage** button. The model picker lists the connected account's own models; new sessions default to the plan while it is connected. Sessions on `openai` keep using the API key.
+- `OPENAI_AUTH_BASE_URL` (and a loopback `OPENAI_BASE_URL` for plan calls) can point at local stubs for tests; only http loopback origins are accepted.
+
 ### Web: realtime replay, ended sessions, CSRF and sign-in fixes
 
 - Opening a page no longer replays the stream's retained history: snapshot GETs send `x-stream-cursor` (the stream head) and the web subscribes from it. Events are batched per stream; each resource reloads at most once per 250 ms, and `instance.activity` reloads only the list it changes. Opening a session with 200 retained events went from 1,845 API requests in 15 s to 21; 50 chat messages no longer reload `/bots` at all.

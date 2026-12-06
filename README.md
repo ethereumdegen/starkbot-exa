@@ -77,7 +77,7 @@ In the futureauth dashboard, set your project's magic-link callback to `<your UR
 
 1. **Sign in** at `/sign-in` with an email from `ADMIN_EMAILS`.
 2. **Connect services** in **Admin → Connections**:
-   - an OpenAI or Anthropic API key, so bots can think;
+   - **Continue with ChatGPT** to run bots on your ChatGPT plan (after approving, paste the `http://127.0.0.1:1455/…` address your browser can't open back into the page), or an OpenAI or Anthropic API key, so bots can think. Teammates' runs on the ChatGPT plan use your plan; see [docs/agent.md](docs/agent.md#chatgpt-plan);
    - a Buildr API key, so bots can work on code. Install the Buildr GitHub App on the repositories they should reach.
 3. **Create a bot** in **Bots → New bot**, open its Agent Chat and ask for something, e.g. *"clone my-app, fix the failing test and open a PR"*.
 4. **Invite your team** in **Admin → Members & invitations**. Invitations are tied to an email address; the person accepts by signing in with it.

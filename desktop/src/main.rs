@@ -805,6 +805,8 @@ mod tests {
         ("/api/v3/commands", &[("POST", "/api/v3/commands")], ""),
         ("/api/v3/integrations", &[("GET", "/api/v3/integrations"), ("POST", "/api/v3/integrations")], ""),
         ("/api/v3/integrations/{x}", &[("DELETE", "/api/v3/integrations/{x}")], ""),
+        ("/api/v3/integrations/chatgpt/start", &[], "connecting the ChatGPT plan stays in the browser"),
+        ("/api/v3/integrations/chatgpt/complete", &[], "connecting the ChatGPT plan stays in the browser"),
         ("/api/v3/budget", &[("GET", "/api/v3/budget"), ("PUT", "/api/v3/budget")], ""),
         ("/api/v3/policy", &[("GET", "/api/v3/policy"), ("PUT", "/api/v3/policy")], ""),
         ("/api/v3/settings", &[("GET", "/api/v3/settings")], ""),

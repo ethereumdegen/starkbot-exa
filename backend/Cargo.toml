@@ -42,6 +42,8 @@ aes-gcm.workspace = true
 rand.workspace = true
 futureauth = { version = "0.6.1", default-features = false, features = ["sqlite", "axum-integration"] }
 hmac = "0.12"
+# RS256 verification of OpenAI ID tokens (already built for rustls).
+ring = "0.17"
 # Free disk space (statvfs) without unsafe code.
 rustix = { version = "1", features = ["fs"] }
 

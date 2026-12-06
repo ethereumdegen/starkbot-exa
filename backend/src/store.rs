@@ -140,6 +140,23 @@ pub fn redact_text(text: &str, config: &Config) -> String {
             }
         }
     }
+    // JWTs (`eyJ<header>.<payload>.<signature>`), such as the ChatGPT plan's access token,
+    // which rotates during a run and so cannot all be listed in `config.secrets`.
+    let mut offset = 0;
+    while let Some(found) = out[offset..].find("eyJ") {
+        let start = offset + found;
+        let token_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.');
+        let end = out[start..].find(|c: char| !token_char(c)).map(|n| start + n).unwrap_or(out.len());
+        let candidate = out[start..end].trim_end_matches('.');
+        let parts: Vec<&str> = candidate.split('.').collect();
+        if parts.len() == 3 && parts[..2].iter().all(|part| part.len() >= 8) && candidate.len() >= 40 {
+            let end = start + candidate.len();
+            out.replace_range(start..end, "[REDACTED]");
+            offset = start + 10;
+        } else {
+            offset = start + 3;
+        }
+    }
     out
 }
 pub fn sanitize(value: &Value, config: &Config) -> Value {
