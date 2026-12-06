@@ -18,9 +18,8 @@ Supported targets: [Render](#render), [DigitalOcean Droplet](#digitalocean-dropl
 
 | Tag | Built from | Moves? |
 | --- | --- | --- |
-| `single-tenant-<sha10>` | each push to `single-tenant-sqlite` (first 10 hex digits of the commit) | no; pin this for controlled upgrades |
-| `single-tenant` | the latest push to `single-tenant-sqlite` | yes |
-| `latest`, `sha-<sha10>` | pushes to `main`, once this branch is merged | `latest` moves |
+| `sha-<sha10>` | each push to `main` (first 10 hex digits of the commit) | no; pin this for controlled upgrades |
+| `latest` | the latest push to `main` | yes |
 | `<version>`, `<major>.<minor>` | `v*` git tags (`v1.4.0` → `1.4.0`, `1.4`) | `<major>.<minor>` moves |
 
 The image runs `/usr/local/bin/web` as uid 10001 with `DATA_DIR=/data` (a declared volume, owned by 10001), `PORT=8080`, `HOST=0.0.0.0`. It contains the server, the web assets, the optional `litestream` binary and the entrypoint; there is no `migrate` binary.
@@ -95,7 +94,7 @@ Cost: a disk needs a paid instance. The blueprint uses `0.5c-512mb` ($7/month) a
 Notes:
 
 - `numInstances: 1`. A service with a disk cannot scale out, and deploys stop the old instance before starting the new one (a short downtime on each deploy).
-- An image-backed service does not redeploy when a new tag is pushed. Deploy from the dashboard (**Manual Deploy**, which pulls the tag again), from a deploy hook, or pin `image.url` to `single-tenant-<sha10>` and change it to upgrade.
+- An image-backed service does not redeploy when a new tag is pushed. Deploy from the dashboard (**Manual Deploy**, which pulls the tag again), from a deploy hook, or pin `image.url` to `sha-<sha10>` and change it to upgrade.
 - If the GHCR package is private, add registry credentials in Render and reference them under `image.creds`.
 
 ## DigitalOcean Droplet
@@ -109,7 +108,7 @@ Notes:
    deploy/digitalocean/deploy.sh --env-file starkbot.env --region nyc3 [--domain bot.example.com]
    ```
 
-   Options: `--name` (default `starkbot-exa`), `--volume` (default `<name>-data`), `--size` (default `s-1vcpu-1gb`, the smallest sensible size: the agent's tools run remotely on Buildr), `--volume-size` in GB (default 10, only on creation), `--image` (default `…:single-tenant`), `--ssh-key` (default `~/.ssh/id_ed25519.pub`, else `id_rsa.pub`).
+   Options: `--name` (default `starkbot-exa`), `--volume` (default `<name>-data`), `--size` (default `s-1vcpu-1gb`, the smallest sensible size: the agent's tools run remotely on Buildr), `--volume-size` in GB (default 10, only on creation), `--image` (default `…:latest`), `--ssh-key` (default `~/.ssh/id_ed25519.pub`, else `id_rsa.pub`).
 3. With `--domain`, create an A record for it pointing at the Droplet's IP (the script prints it and warns while DNS does not match). Without one, the site is `https://<ip-with-dashes>.sslip.io`.
 
 What it does, reusing whatever already exists by name:
@@ -119,7 +118,7 @@ What it does, reusing whatever already exists by name:
 - creates the Droplet (Ubuntu 24.04 LTS, monitoring enabled) with the volume attached and cloud-init user data that installs Docker (`docker.io`, `docker-compose-v2`), mounts the volume at `/data` (fstab, owned by uid 10001), installs this repository's `docker-compose.yml` to `/opt/starkbot/` and enables the `starkbot` systemd unit (`docker compose pull` then `up -d`; both containers have `restart: unless-stopped`);
 - waits for SSH and cloud-init, installs Docker over SSH when it is missing (cloud-init runs only on the first boot, so a failed first run, e.g. an apt outage, is recovered by re-running the script), then copies the environment over SSH to `/opt/starkbot/.env` (root-only, 0600) with `PUBLIC_URL`, `STARKBOT_IMAGE`, `STARKBOT_DATA=/data`, `STARKBOT_DOMAIN` and `COMPOSE_PROFILES=https` (Caddy) added, and restarts the unit. Secrets never go into the user data, which any process on the Droplet can read from the metadata service.
 
-Only Caddy publishes ports (80 and 443); the app listens on 127.0.0.1:8080. Re-running the script is the upgrade path: it rewrites the compose file, unit and environment and restarts, which pulls the image again (pass `--image …:single-tenant-<sha10>` to pin). It never deletes anything.
+Only Caddy publishes ports (80 and 443); the app listens on 127.0.0.1:8080. Re-running the script is the upgrade path: it rewrites the compose file, unit and environment and restarts, which pulls the image again (pass `--image …:sha-<sha10>` to pin). It never deletes anything.
 
 Cost (DigitalOcean list prices): `s-1vcpu-1gb` $6/month, a 10 GB volume $1/month, volume snapshots $0.06/GB/month.
 
@@ -314,7 +313,7 @@ The older image must have the restore drop itself (images built from this reposi
 | --- | --- |
 | Compose | `docker compose pull && docker compose up -d` (or change `STARKBOT_IMAGE` first) |
 | Droplet | re-run `deploy/digitalocean/deploy.sh` with the same arguments (optionally `--image`) |
-| Fly.io | `fly deploy --ha=false` (or `fly deploy --ha=false --image ghcr.io/ethereumdegen/starkbot-exa:single-tenant-<sha10>`) |
+| Fly.io | `fly deploy --ha=false` (or `fly deploy --ha=false --image ghcr.io/ethereumdegen/starkbot-exa:sha-<sha10>`) |
 | Render | **Manual Deploy** (pulls the tag again), or change `image.url` |
 
 Each upgrade restarts the single instance: expect a few seconds of downtime. The server stops gracefully on SIGTERM (the run worker releases its lease and running work stays recoverable); the Compose file and `fly.toml` allow 60 seconds for it.

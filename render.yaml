@@ -8,7 +8,7 @@
 # out. Deploys stop the old instance before starting the new one (a few seconds of
 # downtime), because a disk attaches to one instance at a time.
 # The image does not redeploy by itself when a new tag is pushed: deploy manually, from a
-# deploy hook, or pin `image.url` to an immutable single-tenant-<sha10> tag and edit it.
+# deploy hook, or pin `image.url` to an immutable sha-<sha10> tag and edit it.
 # A deploy that brings new migrations first snapshots the database to
 # /data/backups/pre-migrate-*.db; Render's Rollback cannot cross a migration
 # (docs/hosting.md, "Upgrades and rollback").
@@ -18,7 +18,7 @@
 # disk, plan, health check and environment; replace `runtime` and `image` with:
 #     runtime: docker
 #     repo: https://github.com/ethereumdegen/starkbot-exa
-#     branch: single-tenant-sqlite
+#     branch: main
 #     dockerfilePath: ./Dockerfile
 #     autoDeployTrigger: checksPass   # deploy a push only after CI passes
 # autoDeployTrigger applies only to Git-backed services, so the image shape omits it.
@@ -27,7 +27,7 @@ services:
     name: starkbot-exa
     runtime: image
     image:
-      url: ghcr.io/ethereumdegen/starkbot-exa:single-tenant
+      url: ghcr.io/ethereumdegen/starkbot-exa:latest
     plan: 0.5c-512mb
     region: oregon
     numInstances: 1

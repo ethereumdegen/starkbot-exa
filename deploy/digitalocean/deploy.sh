@@ -35,7 +35,7 @@ Usage: deploy/digitalocean/deploy.sh --env-file FILE [options]
   --volume-size GB    volume size on creation (default: 10)
   --domain DOMAIN     public hostname with an A record pointing at the Droplet
                       (default: <ip>.sslip.io)
-  --image REF         container image (default: ghcr.io/ethereumdegen/starkbot-exa:single-tenant)
+  --image REF         container image (default: ghcr.io/ethereumdegen/starkbot-exa:latest)
   --ssh-key FILE      SSH public key (default: ~/.ssh/id_ed25519.pub, else ~/.ssh/id_rsa.pub)
   -h, --help          this help
 EOF
@@ -46,7 +46,7 @@ region=nyc3
 size=s-1vcpu-1gb
 volume_size=10
 domain=
-image=ghcr.io/ethereumdegen/starkbot-exa:single-tenant
+image=ghcr.io/ethereumdegen/starkbot-exa:latest
 env_file=
 ssh_key=
 volume_name=

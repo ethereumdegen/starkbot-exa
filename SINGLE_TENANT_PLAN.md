@@ -1,8 +1,8 @@
 # Single-tenant starkbot-exa on SQLite
 
-Branch `single-tenant-sqlite`. Production (`main`, multi-tenant Postgres) is untouched until we switch.
+Merged into `main` on 2026-12-06; this document records the port's decisions. It replaced the multi-tenant Postgres build; production runs on Render (see `docs/hosting.md`).
 
-**Keeping up with `main`:** merge `origin/main` into this branch at every phase boundary (last: `eb01c54` and `4636b62`, through `4636b62`: re-issued uncertain pull requests, Resolve, Release lease; the Postgres function from upstream migration `0016` became the view in `0003_unresolved_operations.sql`, upstream's `recovery_tests.rs` became the SQLite `recovery_tests.rs`). Files rewritten here (backend modules, schema, auth) take this branch's side and get upstream's changes ported by meaning, not text; everything else merges normally.
+**Upstream changes folded in before the merge:** `72bfc17` (prompts in RON), `4b61fdf` (`buildr_workspaces`), `803d16d` (bot color picker), `eb01c54` (re-issued uncertain pull requests, Resolve, Release lease; upstream migration `0016`'s function became the view in `0003_unresolved_operations.sql`) and `4636b62` (pull requests from a hibernated workspace). Rewritten files (backend modules, schema, auth) got upstream's changes ported by meaning.
 
 ## Decisions
 

@@ -7,7 +7,7 @@ name: starkbot-exa
 
 services:
   starkbot:
-    image: ${STARKBOT_IMAGE:-ghcr.io/ethereumdegen/starkbot-exa:single-tenant}
+    image: ${STARKBOT_IMAGE:-ghcr.io/ethereumdegen/starkbot-exa:latest}
     restart: unless-stopped
     env_file: .env
     environment:

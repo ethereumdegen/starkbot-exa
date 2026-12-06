@@ -58,10 +58,9 @@ jobs:
         run: cargo build --locked --release --workspace
   # Builds the image, smoke-tests it (deploy/docker/smoke.sh, including Litestream restore),
   # and publishes ghcr.io/ethereumdegen/starkbot-exa for linux/amd64 and linux/arm64 on
-  # pushes to single-tenant-sqlite (single-tenant-<sha10>, single-tenant), main (latest,
-  # sha-<sha10>) and v* tags (<version>, <major>.<minor>). The Rust stage cross-compiles
-  # on the runner (Dockerfile, --platform=$BUILDPLATFORM); QEMU only runs the final
-  # stage's package install for arm64. See docs/hosting.md, "Building the image".
+  # pushes to main (latest, sha-<sha10>) and v* tags (<version>, <major>.<minor>). The Rust
+  # stage cross-compiles on the runner (Dockerfile, --platform=$BUILDPLATFORM); QEMU only
+  # runs the final stage's package install for arm64. See docs/hosting.md, "Building the image".
   image:
     needs: offline
     runs-on: ubuntu-latest
@@ -115,8 +114,6 @@ jobs:
           images: ghcr.io/ethereumdegen/starkbot-exa
           flavor: latest=false
           tags: |
-            type=raw,value=single-tenant-${{ steps.commit.outputs.sha10 }},enable=${{ github.ref == 'refs/heads/single-tenant-sqlite' }}
-            type=raw,value=single-tenant,enable=${{ github.ref == 'refs/heads/single-tenant-sqlite' }}
             type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
             type=raw,value=sha-${{ steps.commit.outputs.sha10 }},enable=${{ github.ref == 'refs/heads/main' }}
             type=semver,pattern={{version}}

@@ -15,7 +15,7 @@ primary_region = "iad"
 kill_timeout = "60s"
 
 [build]
-  image = "ghcr.io/ethereumdegen/starkbot-exa:single-tenant"
+  image = "ghcr.io/ethereumdegen/starkbot-exa:latest"
 
 [env]
   # The exact external origin: https://<app>.fly.dev, or your custom domain.
