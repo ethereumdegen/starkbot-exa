@@ -4,35 +4,34 @@ import {providerIssue, usableProvider} from '../src/providerStatus';
 import {approvalSecrets, secretsAwaitingOthers, waitingText} from '../src/approvalSecrets';
 import type {ModelCatalog} from '../src/models';
 
-const openai = {id: 'openai', name: 'OpenAI', configured: false, models: [{id: 'gpt-6-luna', name: 'GPT-6 Luna'}]};
-const plan = {id: 'chatgpt', name: 'ChatGPT plan', configured: true, models: [{id: 'gpt-6.2-sol', name: 'GPT-6.2 Sol'}]};
-const catalog = (providers: ModelCatalog['providers'], default_provider = 'chatgpt', default_model = 'gpt-6.2-sol'): ModelCatalog => ({default_provider, default_model, providers});
+const openai = {id: 'openai', name: 'OpenAI', configured: false, models: [{id: 'gpt-6-luna', name: 'GPT-6 Luna'}, {id: 'gpt-6.2-sol', name: 'GPT-6.2 Sol'}]};
+const anthropic = {id: 'anthropic', name: 'Anthropic', configured: true, models: [{id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5'}]};
+const catalog = (providers: ModelCatalog['providers'], default_provider = 'openai', default_model = 'gpt-6-luna'): ModelCatalog => ({default_provider, default_model, providers});
 
 test('a provider missing from the catalog is unconfigured, with a reason', () => {
-  const issue = providerIssue(catalog([openai], 'openai', 'gpt-6-luna'), 'chatgpt', true);
-  assert.equal(issue?.reason, 'The ChatGPT plan is not connected.');
+  const issue = providerIssue(catalog([openai, anthropic]), 'mistral', true);
+  assert.equal(issue?.reason, 'mistral API key is not connected.');
   assert.equal(issue?.switchTo, undefined, 'started sessions are locked');
-  assert.equal(providerIssue(undefined, 'chatgpt', false), null, 'no verdict while loading');
+  assert.equal(providerIssue(undefined, 'openai', false), null, 'no verdict while loading');
 });
 
-test('an unconfigured provider shows its notice; a usable one has no issue', () => {
-  const disconnected = {...plan, configured: false, models: [], notice: 'Not connected: an admin can use Continue with ChatGPT in Admin → Connections.'};
-  assert.equal(providerIssue(catalog([disconnected, openai]), 'chatgpt', false)?.reason, disconnected.notice);
-  assert.equal(providerIssue(catalog([plan]), 'chatgpt', false), null);
+test('an unconfigured provider says why; a usable one has no issue', () => {
   assert.equal(providerIssue(catalog([openai]), 'openai', false)?.reason, 'OpenAI API key is not connected.');
+  assert.equal(providerIssue(catalog([anthropic]), 'anthropic', false), null);
 });
 
 test('a connected provider with no models is not usable and says why', () => {
-  const empty = {...plan, models: []};
+  const empty = {...anthropic, models: []};
   assert.equal(usableProvider(empty), false);
-  assert.equal(providerIssue(catalog([empty]), 'chatgpt', false)?.reason, 'ChatGPT plan offers no models to this app.');
+  assert.equal(providerIssue(catalog([empty]), 'anthropic', false)?.reason, 'Anthropic offers no models to this app.');
 });
 
-test('an unstarted session on an unconfigured provider offers the usable default provider', () => {
-  assert.deepEqual(providerIssue(catalog([plan, openai]), 'openai', false)?.switchTo, {id: 'chatgpt', name: 'ChatGPT plan', model: 'gpt-6.2-sol'});
+test('an unstarted session on an unconfigured provider offers a usable provider', () => {
+  // The default provider, with the default model.
+  assert.deepEqual(providerIssue(catalog([{...openai, configured: true}, {...anthropic, configured: false}]), 'anthropic', false)?.switchTo, {id: 'openai', name: 'OpenAI', model: 'gpt-6-luna'});
   // Not the default provider: its first model.
-  assert.deepEqual(providerIssue(catalog([plan, openai], 'openai', 'gpt-6-luna'), 'openai', false)?.switchTo, {id: 'chatgpt', name: 'ChatGPT plan', model: 'gpt-6.2-sol'});
-  assert.equal(providerIssue(catalog([{...plan, models: []}, openai]), 'openai', false)?.switchTo, undefined, 'nothing usable to switch to');
+  assert.deepEqual(providerIssue(catalog([openai, anthropic]), 'openai', false)?.switchTo, {id: 'anthropic', name: 'Anthropic', model: 'claude-sonnet-5-5'});
+  assert.equal(providerIssue(catalog([openai, {...anthropic, models: []}]), 'openai', false)?.switchTo, undefined, 'nothing usable to switch to');
 });
 
 const ada = {user_id: 'u-ada', name: 'Ada', email: 'ada@example.com'};

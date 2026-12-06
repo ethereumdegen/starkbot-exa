@@ -11,15 +11,13 @@ export function usableProvider(provider: Provider): boolean {
 }
 
 /** `null` while the catalog loads or when `provider` is usable. A provider missing from the
- *  catalog counts as unconfigured (for example a disconnected ChatGPT plan). */
+ *  catalog counts as unconfigured. */
 export function providerIssue(catalog: ModelCatalog | undefined, provider: string, locked: boolean): ProviderIssue | null {
   if (!catalog || !provider) return null;
   const entry = catalog.providers.find(item => item.id === provider);
   if (entry && usableProvider(entry)) return null;
-  const name = entry?.name || (provider === 'chatgpt' ? 'ChatGPT plan' : provider);
-  const reason = entry?.notice || (!entry || !entry.configured
-    ? provider === 'chatgpt' ? 'The ChatGPT plan is not connected.' : `${name} API key is not connected.`
-    : `${name} offers no models to this app.`);
+  const name = entry?.name || provider;
+  const reason = !entry || !entry.configured ? `${name} API key is not connected.` : `${name} offers no models to this app.`;
   const candidates = catalog.providers.filter(item => item.id !== provider && usableProvider(item));
   const target = candidates.find(item => item.id === catalog.default_provider) || candidates[0];
   if (locked || !target) return {reason};

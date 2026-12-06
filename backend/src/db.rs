@@ -607,6 +607,58 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn upgrading_removes_the_chatgpt_plan_and_keeps_other_connections() {
+        let dir = TempDir::new();
+        let pool = database_at(&dir.0, 5).await;
+        let now = ts(now());
+        for sql in [
+            "INSERT INTO users(id,futureauth_user_id,email,display_name,role,created_at) VALUES('u','fa','a@example.com','A','admin',$1)",
+            "INSERT INTO bots(id,name,color,created_by,created_at,updated_at) VALUES('b','b','#000000','u',$1,$1)",
+            "INSERT INTO integrations(id,kind,name,secret_ciphertext,metadata,created_by,created_at) VALUES('plan','chatgpt','ChatGPT','v1:plan','{\"email\":\"a@example.com\"}','u',$1)",
+            "INSERT INTO integrations(id,kind,name,secret_ciphertext,metadata,version,created_by,created_at) VALUES('oa','openai','OpenAI','v1:oa','{\"origin\":\"https://api.openai.com\"}',2,'u',$1)",
+            "INSERT INTO integrations(id,kind,name,secret_ciphertext,created_by,created_at,revoked_at) VALUES('old','buildr','Buildr','v1:old','u',$1,$1)",
+            "INSERT INTO chatgpt_registrations(client_id,subject,email,created_at,updated_at) VALUES('app_1','sub','a@example.com',$1,$1)",
+            "INSERT INTO chatgpt_attempts(id,state_hash,nonce_hash,verifier_ciphertext,redirect_uri,client_id,user_id,credential_id,created_at,expires_at) VALUES('at','s','n','v1:v','http://127.0.0.1:1455/auth/callback','app_1','u','c',$1,$1)",
+            "INSERT INTO instance_meta(name,value,updated_at) VALUES('chatgpt.ext_agent_host_id','urn:uuid:x',$1),('key_check.TEST','kept',$1)",
+            "INSERT INTO sessions(id,bot_id,provider,model,policy,updated_at,created_at) VALUES('on-plan','b','chatgpt','gpt-6.2-sol','{}','2026-01-01T00:00:00.000000Z',$1)",
+            "INSERT INTO sessions(id,bot_id,provider,model,policy,updated_at,created_at) VALUES('on-key','b','anthropic','claude-opus-5-5','{}','2026-01-01T00:00:00.000000Z',$1)",
+            "INSERT INTO runs(id,session_id,provider_integration_id,provider_integration_version,status,created_at) VALUES('plan-run','on-plan','plan',1,'succeeded',$1)",
+            "INSERT INTO runs(id,session_id,provider_integration_id,provider_integration_version,status,created_at) VALUES('key-run','on-key','oa',2,'succeeded',$1)",
+        ] {
+            sqlx::query(sql).bind(&now).execute(&pool).await.unwrap();
+        }
+        pool.close().await;
+
+        let db = Db::open(&dir.0).await.unwrap();
+        let tables: i64 = sqlx::query_scalar("SELECT count(*) FROM sqlite_master WHERE name LIKE 'chatgpt%'").fetch_one(&db.reader).await.unwrap();
+        assert_eq!(tables, 0, "the plan's tables and indexes are gone");
+        let meta: Vec<String> = sqlx::query_scalar("SELECT name FROM instance_meta ORDER BY name").fetch_all(&db.reader).await.unwrap();
+        assert_eq!(meta, ["key_check.TEST"]);
+        // The other connections keep every column.
+        let connections: Vec<(String, String, String, String, i64, Option<String>)> =
+            sqlx::query_as("SELECT id,kind,secret_ciphertext,metadata,version,revoked_at FROM integrations ORDER BY id").fetch_all(&db.reader).await.unwrap();
+        assert_eq!(connections, [
+            ("oa".into(), "openai".into(), "v1:oa".into(), "{\"origin\":\"https://api.openai.com\"}".into(), 2, None),
+            ("old".into(), "buildr".into(), "v1:old".into(), "{}".into(), 1, Some(now.clone())),
+        ]);
+        let insert = "INSERT INTO integrations(id,kind,name,secret_ciphertext,created_at) VALUES($1,$2,'x','v1:x',$3)";
+        assert!(sqlx::query(insert).bind("again").bind("chatgpt").bind(&now).execute(&db.writer).await.is_err(), "chatgpt is no longer a kind");
+        assert!(sqlx::query(insert).bind("second").bind("openai").bind(&now).execute(&db.writer).await.is_err(), "one live connection per kind");
+        // The plan's session moved to OpenAI's default model; the others are untouched.
+        let sessions: Vec<(String, String, String, String)> =
+            sqlx::query_as("SELECT id,provider,model,updated_at FROM sessions ORDER BY id").fetch_all(&db.reader).await.unwrap();
+        assert_eq!(sessions[0], ("on-key".into(), "anthropic".into(), "claude-opus-5-5".into(), "2026-01-01T00:00:00.000000Z".into()));
+        let moved = &sessions[1];
+        assert_eq!((moved.0.as_str(), moved.1.as_str(), moved.2.as_str()), ("on-plan", crate::model_catalog::DEFAULT_PROVIDER, crate::model_catalog::DEFAULT_MODEL));
+        assert!(moved.3.as_str() > "2026-01-01T00:00:00.000000Z" && moved.3.len() == 27 && moved.3.ends_with('Z'), "{sessions:?}");
+        // A run funded by the plan lost its pin; the others keep theirs.
+        let runs: Vec<(String, Option<String>, Option<i64>)> =
+            sqlx::query_as("SELECT id,provider_integration_id,provider_integration_version FROM runs ORDER BY id").fetch_all(&db.reader).await.unwrap();
+        assert_eq!(runs, [("key-run".into(), Some("oa".into()), Some(2)), ("plan-run".into(), None, None)]);
+        db.close().await;
+    }
+
+    #[tokio::test]
     async fn a_pre_migrate_snapshot_needs_headroom_after_pruning_and_old_restore_copies_are_pruned() {
         let stamps = ["20200101T000000.000Z", "20210101T000000.000Z", "20220101T000000.000Z"];
         let old_snapshots = |dir: &Path| {

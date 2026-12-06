@@ -2,8 +2,7 @@ import { useEffect, useState } from 'react';
 import { Link, Navigate, NavLink, useParams } from 'react-router-dom';
 import { z } from 'zod';
 import { ApiError, INSTANCE, api, native, serverOrigin } from './transport';
-import { date, integrationSchema, memberSchema, policySchema, roleSchema, type Integration, type Member } from './models';
-import { ChatGPTPlanCard } from './ChatGPTPlan';
+import { date, integrationSchema, memberSchema, policySchema, roleSchema, type Member } from './models';
 import { API, ErrorNotice, instanceEvents, Loading, SecondarySidebar, useAction, useBotScope, useResource, useWorkspace } from './state';
 const membersSchema=z.array(memberSchema);
 const integrationsSchema=z.array(integrationSchema);
@@ -104,14 +103,13 @@ export function BotConnections() {
 const services=[{kind:'openai',label:'OpenAI',description:'Inference for GPT models, including the default GPT-6 Luna.'},{kind:'anthropic',label:'Anthropic',description:'Inference for Claude models.'},{kind:'buildr',label:'Buildr',description:'Remote workspaces for coding tools. Not required for conversational inference.'}] as const;
 function Integrations() {
   const {admin}=useWorkspace();const integrations=useResource(`${API}/integrations`,integrationsSchema,'instance',INSTANCE,undefined,instanceEvents.integrations);
-  const ready=!!integrations.data&&!integrations.loading&&!integrations.error;
   return <><p className="muted">Credentials are verified upstream, encrypted by the server and write-only. One live connection per service serves every bot. Model availability depends on the connected provider account.</p><ErrorNotice message={integrations.error}/><Loading loading={integrations.loading}/>
     {native&&admin&&<p className="notice">API keys cannot manage connections. <a href={`${serverOrigin()}/admin/connections`} target="_blank" rel="noreferrer">Open Admin › Connections in your browser</a>.</p>}
     {!admin&&<p className="notice">Ask an admin to connect or revoke provider credentials.</p>}
-    <div className="integration-grid"><ChatGPTPlanCard connection={integrations.data?.find(item=>item.kind==='chatgpt')} ready={ready} changed={integrations.refresh}/>{services.map(service=><IntegrationCard key={service.kind} {...service} connections={integrations.data?.filter(item=>item.kind===service.kind)||[]} ready={ready} changed={integrations.refresh}/>)}</div>
+    <div className="integration-grid">{services.map(service=><IntegrationCard key={service.kind} {...service} connections={integrations.data?.filter(item=>item.kind===service.kind)||[]} ready={!!integrations.data&&!integrations.loading&&!integrations.error} changed={integrations.refresh}/>)}</div>
   </>;
 }
-function IntegrationCard({kind,label,description,connections,ready,changed}:{kind:string;label:string;description:string;connections:Integration[];ready:boolean;changed:()=>Promise<void>}) {
+function IntegrationCard({kind,label,description,connections,ready,changed}:{kind:string;label:string;description:string;connections:z.infer<typeof integrationSchema>[];ready:boolean;changed:()=>Promise<void>}) {
   const {admin}=useWorkspace();const [secret,setSecret]=useState('');const action=useAction();
   const canManage=admin&&!native;
   return <article className="settings-card integration-card" data-provider={kind}><h2>{label}{kind==='buildr'?' remote workspaces':' API key'}</h2><p>{description}</p><p className="badge" role="status">{!ready?'Connection status unavailable':connections.length?'Connected':'Not connected'}</p><ErrorNotice message={action.error}/>

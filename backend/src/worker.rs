@@ -84,12 +84,7 @@ pub async fn drive(state: AppState, session: starkbot_core::Session, fence: Fenc
     let outcome = if let Some(error) = configuration_error {
         Err(anyhow::anyhow!(error))
     } else if let (Some(provider_name), Some(model)) = (session.provider.as_deref(), session.model.as_deref()) {
-        let provider = if provider_name == crate::chatgpt::KIND {
-            crate::chatgpt::provider(&state, model)
-        } else {
-            state.config.provider(provider_name, model)
-        };
-        match provider {
+        match state.config.provider(provider_name, model) {
             Ok(provider) => {
                 let prepared = async {
                     let workspace = session.workspace_id.map_or_else(|| "none".into(), |id| id.to_string());

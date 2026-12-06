@@ -4,7 +4,6 @@ import { api, native, serverOrigin } from './transport';
 import { botWorkspaceSchema, checkoutsSchema, type ModelCatalog, type Session } from './models';
 import { CheckoutSource } from './Bots';
 import { ErrorNotice, useAction, useBotScope, useResource, useWorkspace } from './state';
-import { PlanUsage } from './ChatGPTPlan';
 import { providerIssue } from './providerStatus';
 export function SessionSettings({session,catalog,loading,error,retry,provider,model,locked,checking,busy,changed,changeProvider,changeModel,saveModel,refresh}:{session:Session;catalog?:ModelCatalog;loading:boolean;error:string;retry:()=>void;provider:string;model:string;locked:boolean;checking:boolean;busy:boolean;changed:boolean;changeProvider:(value:string)=>void;changeModel:(value:string)=>void;saveModel:()=>Promise<void>;refresh:()=>Promise<void>}) {
  const {canWrite}=useWorkspace();const {bot,base,root}=useBotScope();const action=useAction();const checkouts=useResource(`${base}/sessions/${session.id}/checkouts`,checkoutsSchema,'session',session.id);
@@ -30,9 +29,7 @@ function ModelSelection({session,catalog,loading,error,retry,provider,model,lock
   </div>
   {locked?<p className="muted">Model locked: this session has started. Use New session in the sidebar to choose another provider or model.</p>:<><p className="muted">You can change this selection until the first run or consumed provider context. Model availability depends on your provider account.</p>{checking&&<p role="status" className="muted">Checking whether this session has started…</p>}{canWrite&&<button disabled={busy||checking||!catalog||!provider||!model||!changed} onClick={save}>Save model</button>}</>}
   {issue?<p role="status" className="notice">{issue.reason} {admin?native?<a href={`${serverOrigin()}/admin/connections`} target="_blank" rel="noreferrer">Open connection settings in your browser</a>:<Link to="/admin/connections">Open connection settings</Link>:<>Ask an admin to connect this provider.</>}{!locked&&' You can save this session now; starting inference requires a connected provider with models.'}</p>
-  :selected&&<p role="status" className="muted">{selected.id==='chatgpt'?'Models offered by the connected ChatGPT plan. Every run in this session uses that plan.':`${selected.name} connected. This does not guarantee access to every listed model.`}</p>}
-  {!issue&&selected?.id==='chatgpt'&&<PlanUsage/>}
-  {!issue&&selected?.notice&&<p className="muted">{selected.notice}</p>}
+  :selected&&<p role="status" className="muted">{selected.name} connected. This does not guarantee access to every listed model.</p>}
   <p className="muted">Conversational inference does not require Buildr. Remote coding tools require an active Buildr connection.</p>
  </section>;
 }

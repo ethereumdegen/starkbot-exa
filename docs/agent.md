@@ -17,37 +17,19 @@ Connections are instance-level and managed by admins on **Admin → Connections*
 
 | Kind | Used for | Checked on save |
 | --- | --- | --- |
-| ChatGPT plan (`chatgpt`) | Models of the connected ChatGPT plan, paid from that plan's usage | OpenAI sign-in: ID token and the granted plan-usage permission |
-| OpenAI | Models from OpenAI, paid by API key | The provider's model list |
-| Anthropic | Models from Anthropic | The provider's model list |
+| OpenAI | Models from OpenAI, paid by the OpenAI API key | The provider's model list |
+| Anthropic | Models from Anthropic, paid by the Anthropic API key | The provider's model list |
 | Buildr | Workspaces and every coding tool | Buildr `whoami` |
 
 The secret is verified upstream, encrypted and never shown again (see [security.md](security.md#connections-and-the-secrets-store)). Every bot uses the same connections; the bot's **Connections** page only shows them. Members and viewers see which connections exist, not their secrets.
 
-- New sessions default to the ChatGPT plan's first model while a ChatGPT plan is connected and usable, otherwise to OpenAI `gpt-6-luna`. The session settings (gear icon) list the providers (`GET /api/v3/models`): the ChatGPT plan with its account's own models (from OpenAI's models endpoint, refreshed every few minutes), and a curated catalog for API keys: GPT-6 Luna, GPT-6.2 Sol, GPT-6.2 Astra, Claude Sonnet/Opus/Haiku 5.5. `configured` in the catalog means a usable live connection exists, not that the account can use every model.
-- The ChatGPT plan is always listed. When it is not connected, needs re-connection, or the connected plan offers no models to starkbot, it shows as unavailable with the reason (for example "Not connected: an admin can use Continue with ChatGPT in Admin → Connections."), and sending in a session on it fails with "The ChatGPT plan isn't connected; an admin can connect it in Admin → Connections".
+- New sessions default to OpenAI `gpt-6-luna`. The session settings (gear icon) offer a curated catalog (`GET /api/v3/models`): GPT-6 Luna, GPT-6.2 Sol, GPT-6.2 Astra, Claude Sonnet/Opus/Haiku 5.5. `configured` in the catalog means a live connection exists, not that your provider account can use every model.
+- A session whose provider has no API key connected says so ("OpenAI API key is not connected.") and Send is disabled; the API refuses the turn with `precondition_failed` ("provider connection is missing; an administrator must connect a provider key"). Before the session's first run, **Switch to <provider>** moves it to a connected provider in one click.
 - The model can be changed until the session's first run (or consumed provider context). After that, start a new session.
 - A run pins the live connections when it is queued. Revoking or replacing a connection stops runs pinned to the old one; they never switch to the new one. Adding Buildr takes effect on the next run.
 - Without Buildr, the agent can still converse, but it has no remote tools and does not read repositories.
 
 Buildr requirements: a write-scoped Buildr PAT with quota, the Buildr GitHub App installed on the accounts whose private repositories you want, and `/usr/bin/python3` on the Buildr workspace image.
-
-### ChatGPT plan
-
-An admin can run bots on their ChatGPT plan instead of an OpenAI API key, using OpenAI's [Sign in with ChatGPT](https://developers.openai.com/siwc) plan usage for open-source, self-hosted apps.
-
-1. In **Admin → Connections**, **Continue with ChatGPT** opens OpenAI's sign-in in a new tab. Sign in, choose the workspace, and allow starkbot to use your ChatGPT plan.
-2. After you approve, your browser shows a page that can't be reached at `127.0.0.1`. That's expected: copy the full address from the address bar (`http://127.0.0.1:1455/auth/callback?code=…`) and paste it into the box under the button, then **Finish connecting**. The sign-in expires after 10 minutes and works once, only in the browser session that started it.
-3. The card then shows the account (name, email), **Using ChatGPT plan**, a **Manage usage** link to [ChatGPT settings → Usage](https://chatgpt.com/settings/usage), **Use a different ChatGPT account** and **Disconnect ChatGPT**.
-
-Sessions choose it as provider **ChatGPT plan** (`chatgpt`). Which connection pays is the session's provider: a session on `openai` uses the OpenAI API key even when a ChatGPT plan is connected, and a session on `chatgpt` never falls back to the key. Each run pins the ChatGPT connection like any other; the composer shows **Using ChatGPT plan · Manage usage**.
-
-- **Everyone's runs use the owner's plan.** Teammates' sessions on `chatgpt` draw from the connected account's plan, within its limits and any limit set for starkbot in ChatGPT settings.
-- **Usage limit.** A run that reaches the limit fails with "ChatGPT plan usage limit reached … Manage usage: https://chatgpt.com/settings/usage" and the session shows a **Manage usage** button. Nothing switches to another billing path.
-- **Declined.** If the sign-in is cancelled, or plan usage isn't allowed, nothing is connected and the card says so; the next **Continue with ChatGPT** asks for the permission again.
-- **Needs re-connection.** Access tokens are renewed automatically before they expire. If OpenAI refuses the renewal for good (for example the app was disconnected in ChatGPT settings), the card shows **Needs re-connection** and **Continue with ChatGPT**; runs on the plan stop with that message until an admin reconnects.
-- **Disconnect** ends the session at OpenAI and deletes the tokens here. If OpenAI does not confirm, the card says so; disconnect starkbot in ChatGPT settings as well.
-- Plan usage does not support every Responses feature (for example `max_output_tokens`, hosted tools, audio). starkbot sends only what it allows: `store:false`, `stream:true`, the transcript as input, instructions, and its function tools grouped in one namespace.
 
 ## Todo list, plan mode, auto mode and skills
 

@@ -121,7 +121,7 @@ Suites are trusted local configuration: `setup` and `reference` commands run on 
 | --- | --- |
 | `name`, `description` | Suite name (in session titles and on the Evals page) and what it tests |
 | `target` | Optional fallback target: `url` (instance origin), `bot` (UUID or exact name), `api_key_env` (default `STARKBOT_API_KEY`). Leave `url` and `bot` out of shared suites. |
-| `defaults` | `provider` (`openai`\|`anthropic`\|`chatgpt`), `model`, `timeout_seconds` (300; 10..3600), `consensus` `{runs, required}` (1/1), `permissions` `{provision, write, shell, publish, public_preview}` (all false), `approvals` (`deny`), `archive_sessions` (true), `concurrency` (1; 1..8) |
+| `defaults` | `provider` (`openai`\|`anthropic`), `model`, `timeout_seconds` (300; 10..3600), `consensus` `{runs, required}` (1/1), `permissions` `{provision, write, shell, publish, public_preview}` (all false), `approvals` (`deny`), `archive_sessions` (true), `concurrency` (1; 1..8) |
 | `jev` | `model`, `endpoint`, `api_key_env` (`TYPESAFE_API_KEY`), `max_transcript_chars` (12000), `questions` asked for every case |
 | `cases[]` | `id` (a-z, 0-9, `-`, `_`), `description`, `prompt`, `follow_ups`, `tags`, per-case `provider`, `model`, `timeout_seconds`, `consensus`, `permissions`, `approvals`; `mode`, `expect`, `judge` (case questions), `suite_questions` (true), `reference`, `setup` |
 | `mode` | `default` or `plan`. In `plan` the session starts in plan mode; the attempt ends when the agent calls `propose_plan`, whose plan becomes the final text, and the run is cancelled. |

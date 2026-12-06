@@ -542,9 +542,9 @@ fn validate_timeout(seconds: u64, at: &str) -> Result<()> {
 }
 fn validate_provider(provider: &Option<String>, at: &str) -> Result<()> {
     if let Some(provider) = provider
-        && !matches!(provider.as_str(), "openai" | "anthropic" | "chatgpt")
+        && !matches!(provider.as_str(), "openai" | "anthropic")
     {
-        bail!("{at}: provider must be openai, anthropic or chatgpt");
+        bail!("{at}: provider must be openai or anthropic");
     }
     Ok(())
 }

@@ -6,7 +6,6 @@ pub mod api;
 pub mod auth;
 pub mod backup;
 pub mod bots;
-pub mod chatgpt;
 pub mod collaboration;
 pub mod config;
 pub mod db;
@@ -154,7 +153,6 @@ pub fn routes(state: AppState) -> Router {
         .merge(bots::router())
         .merge(skills::router())
         .merge(integrations::router())
-        .merge(chatgpt::router())
         .merge(collaboration::router())
         .merge(realtime::router())
         .merge(backup::router())
@@ -237,8 +235,6 @@ mod realtime_port_tests;
 mod identity_port_tests;
 #[cfg(test)]
 mod recovery_tests;
-#[cfg(test)]
-mod chatgpt_tests;
 #[cfg(test)]
 mod web_contract_tests;
 #[cfg(test)]

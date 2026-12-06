@@ -26,37 +26,17 @@ use serde_json::{Value, json};
 use starkbot_core::{Message, RunStatus, ToolCall, ToolDefinition, ToolResult};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, LazyLock},
+    sync::LazyLock,
     time::Duration,
 };
 use tokio::sync::{Mutex, Semaphore};
 use tokio_util::sync::CancellationToken;
 
-/// A bearer credential that can change during a run: the ChatGPT plan's OAuth access
-/// token, which the backend refreshes before it expires. Asked before every provider
-/// request; the token is sent only in the `Authorization` header, never to the model.
-#[async_trait]
-pub trait BearerSource: Send + Sync {
-    async fn bearer(&self) -> Result<String>;
-    /// The account (connection) the credential belongs to. Reasoning items it produced
-    /// are tagged with it, and encrypted reasoning from another account is not replayed.
-    fn account(&self) -> Option<String> {
-        None
-    }
-}
-
-/// Where ChatGPT plan usage limits are reviewed and changed.
-pub const CHATGPT_MANAGE_USAGE_URL: &str = "https://chatgpt.com/settings/usage";
-
 #[derive(Clone)]
 pub struct ProviderConfig {
-    /// `openai`, `anthropic` (API keys) or `chatgpt` (the ChatGPT plan, Responses API).
     pub provider: String,
     pub model: String,
-    /// The API key of `openai`/`anthropic`; empty for `chatgpt`, which uses `bearer`.
     pub api_key: String,
-    /// The access token source of `chatgpt`; `None` for API-key providers.
-    pub bearer: Option<Arc<dyn BearerSource>>,
     pub base_url: String,
     pub max_output_tokens: u32,
 }

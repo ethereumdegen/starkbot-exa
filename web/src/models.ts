@@ -55,8 +55,7 @@ export const planListSchema = z.array(planSchema);
 export const skillSummarySchema = z.object({name:z.string(),description:z.string(),source:z.enum(['account','repository']),hidden:z.boolean(),owner_id:z.string().uuid().nullish(),owner_name:z.string().nullish()});
 export type SkillSummary = z.infer<typeof skillSummarySchema>;
 export const skillSummaryListSchema = z.array(skillSummarySchema);
-/** `GET /api/v3/models`: curated providers plus, when connected, the ChatGPT plan (`chatgpt`, its account's own models; `notice` explains when it cannot be used or listed). */
-export const modelCatalogSchema = z.object({default_provider:z.string(),default_model:z.string(),providers:z.array(z.object({id:z.string(),name:z.string(),configured:z.boolean(),notice:z.string().nullish(),models:z.array(z.object({id:z.string(),name:z.string()}))}))});
+export const modelCatalogSchema = z.object({default_provider:z.string(),default_model:z.string(),providers:z.array(z.object({id:z.string(),name:z.string(),configured:z.boolean(),models:z.array(z.object({id:z.string(),name:z.string()}))}))});
 export type ModelCatalog = z.infer<typeof modelCatalogSchema>;
 /** Every user sees every bot; `created_by` is the user who created it (it may manage the bot while it holds member or admin authority). */
 export const botSchema = z.object({id:z.string().uuid(),name:z.string(),color:z.string(),created_by:z.string().uuid().nullish(),created_at:z.string(),updated_at:z.string()});
@@ -65,9 +64,7 @@ export const botListSchema=z.object({bots:z.array(botSchema),has_more:z.boolean(
 export const secretSchema=z.object({id:z.string().uuid(),name:z.string(),metadata:z.record(z.unknown()),key_version:z.number().int().positive(),created_at:z.string(),updated_at:z.string()});
 export const secretListSchema=z.array(secretSchema);
 export const secretGrantSchema=z.object({id:z.string().uuid(),scope:z.enum(['metadata','use']),expires_at:z.string().nullish(),created_at:z.string()});
-/** A live instance connection; `metadata` is non-secret (a `chatgpt` connection's account, status and models). */
-export const integrationSchema = z.object({id:z.string(),kind:z.string(),name:z.string(),version:z.number(),created_at:z.string(),metadata:z.record(z.unknown()).default({})});
-export type Integration = z.infer<typeof integrationSchema>;
+export const integrationSchema = z.object({id:z.string(),kind:z.string(),name:z.string(),version:z.number(),created_at:z.string()});
 /** Eval-suite runs uploaded by `starkbot-evals suite`; `results` is its results.json (partial while running).
  * The server marks a `running` run `abandoned` once its harness stops reporting; `reason` explains `abandoned`/`error`. */
 export const evalStatusSchema = z.enum(['running','passed','failed','error','abandoned']);

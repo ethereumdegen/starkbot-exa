@@ -2,7 +2,6 @@ import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent
 import { Link } from 'react-router-dom';
 import { skillSummaryListSchema } from './models';
 import { ErrorNotice, useResource } from './state';
-import { PlanUsage } from './ChatGPTPlan';
 
 export interface AgentComposerProps {
  message: string;
@@ -27,13 +26,11 @@ export interface AgentComposerProps {
  /** Selected model ID, shown under the input. */
  model: string;
  modelSaveHint: boolean;
- /** The session's provider is the ChatGPT plan: show "Using ChatGPT plan" and Manage usage. */
- planUsage?: boolean;
  /** `GET …/sessions/{id}/skills`, fetched once the user starts typing `/skill:`. */
  skillsPath: string;
 }
 
-export function AgentComposer({message, change, mode, setMode, runActive, planMode, sending, busy, sendDisabled, submit, textarea, compositionActive, mobile, error, providerIssue, switchProvider, settingsPath, model, modelSaveHint, planUsage, skillsPath}: AgentComposerProps) {
+export function AgentComposer({message, change, mode, setMode, runActive, planMode, sending, busy, sendDisabled, submit, textarea, compositionActive, mobile, error, providerIssue, switchProvider, settingsPath, model, modelSaveHint, skillsPath}: AgentComposerProps) {
  const [caret, setCaret] = useState<number | null>(null);
  const [focused, setFocused] = useState(false), [composing, setComposing] = useState(false);
  const [dismissed, setDismissed] = useState<string | null>(null), [activeIndex, setActiveIndex] = useState(0);
@@ -105,6 +102,5 @@ export function AgentComposer({message, change, mode, setMode, runActive, planMo
   </div>
   <div className="agent-composer-footer"><p id="agent-composer-hint"><span className="agent-desktop-input-hint">Enter to send · Shift+Enter for a new line</span><span className="agent-touch-input-hint">Enter for a new line · Use the send button to send</span><span> · /skill: to invoke a skill</span></p><span className="agent-composer-links"><Link className="agent-composer-link agent-composer-model" to={settingsPath} title="Model · change it in session settings">{model||'Loading model…'}</Link><Link className="agent-composer-link" to={settingsPath}>Costs &amp; remote execution</Link></span></div>
   {modelSaveHint && <p className="agent-model-save-hint">Your selected model will be saved when you send.</p>}
-  {planUsage && <PlanUsage/>}
  </form>;
 }

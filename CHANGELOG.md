@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Removed the ChatGPT plan connection; OpenAI and Anthropic use API keys
+
+- The ChatGPT plan connection is gone: **Continue with ChatGPT**, `POST /api/v3/integrations/chatgpt/start` and `…/complete`, the `chatgpt` connection kind and session provider, the composer's **Using ChatGPT plan** hint and the welcome dialog. Bots think with an OpenAI or Anthropic API key; new sessions default to OpenAI `gpt-6-luna` again and `GET /api/v3/models` lists only the curated OpenAI and Anthropic models.
+- Migration `0006_remove_chatgpt_plan.sql` (`0005_chatgpt_plan.sql` stays as applied) drops `chatgpt_attempts` and `chatgpt_registrations`, deletes `chatgpt` connections and the `chatgpt.ext_agent_host_id` instance key, moves sessions on `chatgpt` to `openai`/`gpt-6-luna` (sending then needs an OpenAI API key), and rebuilds `integrations` so `chatgpt` is no longer an accepted kind. Runs the plan funded lose their pin like a revoked connection: one still active stops instead of switching to an API key. Encrypted reasoning produced on the plan is not replayed to the OpenAI API key.
+- `OPENAI_AUTH_BASE_URL` is no longer read; `OPENAI_BASE_URL` keeps its meaning for the API-key provider. The `ring` dependency is removed.
+- Kept from the second review, for API-key providers: a session whose provider has no key connected (or no models) says why and disables Send, unstarted sessions offer **Switch to <provider>**, and the Bots page banner stays until a provider can start turns.
+
 ### Connections: run bots on a ChatGPT plan
 
 - **Continue with ChatGPT** in **Admin → Connections** connects the instance to an admin's ChatGPT plan through OpenAI's Sign in with ChatGPT plan usage for open-source, self-hosted apps (`POST /api/v3/integrations/chatgpt/start`, then paste the `http://127.0.0.1:1455/auth/callback?…` address the browser can't open into `…/chatgpt/complete`). Admin browser sessions only; the sign-in is single use, expires after 10 minutes and belongs to the session that started it.

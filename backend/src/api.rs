@@ -161,7 +161,7 @@ fn failed(message: &'static str) -> impl FnOnce(anyhow::Error) -> ApiError {
 fn validate_inference(provider: Option<&str>, model: Option<&str>) -> ApiResult<()> {
     match (provider, model) {
         (None, None) => Ok(()),
-        (Some("openai" | "anthropic" | "chatgpt"), Some(model))
+        (Some("openai" | "anthropic"), Some(model))
             if !model.is_empty()
                 && model.len() <= 128
                 && model.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':' | '/')) =>
@@ -169,7 +169,7 @@ fn validate_inference(provider: Option<&str>, model: Option<&str>) -> ApiResult<
             Ok(())
         }
         _ => Err(ApiError::bad(
-            "provider and model must be supplied together; provider must be openai, anthropic or chatgpt and model a 1..128 character model identifier",
+            "provider and model must be supplied together; provider must be openai or anthropic and model a 1..128 character model identifier",
         )),
     }
 }
@@ -303,8 +303,7 @@ async fn audit(c: &mut SqliteConnection, principal: &Principal, action: &str, re
 // ── sessions ─────────────────────────────────────────────────────────────────
 
 /// Start a session in the bot's Agent Chat (control authority). Without a provider and
-/// model the default is the connected ChatGPT plan's first model, else the catalog
-/// default. A `task_id` links the session to that task-board note.
+/// model the catalog default is used. A `task_id` links the session to that task-board note.
 #[utoipa::path(post,path="/api/v3/bots/{bot_id}/sessions",request_body=CreateSession,params(("bot_id"=Uuid,Path)),responses((status=201,body=Session),(status=403,body=ErrorBody),(status=404,body=ErrorBody)),tag="Agent Chat",security(("cookie"=[]),("bearer"=[])))]
 pub async fn create_session(
     State(state): State<AppState>,
@@ -315,9 +314,8 @@ pub async fn create_session(
     principal.control()?;
     validate_inference(input.provider.as_deref(), input.model.as_deref())?;
     if input.provider.is_none() && input.model.is_none() {
-        let plan = crate::chatgpt::default_model(&state).await?;
-        input.provider = Some(if plan.is_some() { crate::chatgpt::KIND } else { crate::model_catalog::DEFAULT_PROVIDER }.into());
-        input.model = Some(plan.unwrap_or_else(|| crate::model_catalog::DEFAULT_MODEL.into()));
+        input.provider = Some(crate::model_catalog::DEFAULT_PROVIDER.into());
+        input.model = Some(crate::model_catalog::DEFAULT_MODEL.into());
     }
     let title = input.title.unwrap_or_else(|| "Untitled session".into());
     if title.trim().is_empty() || title.len() > 160 {
