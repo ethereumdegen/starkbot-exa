@@ -1,6 +1,6 @@
 # Eval fixtures: sandbox repositories
 
-Live suites `plan-mode`, `fix-failing-test`, `review-pr` and `cross-repo` run against two private sandbox repositories under one owner: `STARKBOT_EVAL_FIXTURE_OWNER` (a user or organization), or the `gh`-authenticated user when unset.
+Live suites `plan-mode`, `fix-failing-test`, `review-pr`, `cross-repo` and `github-awareness` run against two private sandbox repositories under one owner: `STARKBOT_EVAL_FIXTURE_OWNER` (a user or organization), or the `gh`-authenticated user when unset.
 
 | Repository | Fixture source | What it is |
 | --- | --- | --- |
@@ -11,14 +11,15 @@ Both are pure std Rust (no dependencies, `cargo test` in under a second). The ap
 
 ## `reset.sh`
 
-Every case of `fix-failing-test`, `review-pr` and `cross-repo` runs `sh evals/fixtures/reset.sh` as its `setup` (from the starkbot-exa checkout root, with an authenticated `gh` that can push to both repositories). It is idempotent:
+Every case of `fix-failing-test`, `review-pr` and `cross-repo`, and `github-awareness`'s `pr-status-by-description`, runs `sh evals/fixtures/reset.sh` as its `setup` (from the starkbot-exa checkout root, with an authenticated `gh` that can push to both repositories). It is idempotent:
 
 0. Missing repositories are created private (`gh repo create --private`); seeding an empty repository creates `main`. The Buildr GitHub App must then be given access to both, or the bot cannot clone them.
 1. For each repository, `main`'s tree is made equal to the fixture directory by a fast-forward "Reset fixture" commit when they differ. `main` is never force-pushed, so workspace clones keep fast-forwarding.
 2. Open PRs whose head is `starkbot/*` are closed with a comment, and every `starkbot/*` branch is deleted.
 3. Open PRs from `eval/review-fixture` are closed, the branch is recreated as `main` + `review-fixture.patch` (force-pushed), and one new review PR is opened.
+4. The app keeps exactly one open fixture issue, "order-report fails on an empty orders file", labelled `bug` (the label is created when missing), with the body in `bug-issue.md`: it is created when missing, reopened and its body and label restored when they changed, and newer open issues with the same title are closed as duplicates.
 
-Progress goes to stderr. Stdout is `KEY=VALUE` facts (`lib_repo`, `app_repo` as `owner/name`, `lib_main`, `app_main`, `review_pr`, `review_pr_url`), which the harness passes to Jev as `facts.setup` and substitutes into `{{setup.app_repo}}`, `{{setup.review_pr}}` and so on, so no suite names the owner. `reset.sh --print-repos` (the `plan-mode` setup) only checks that both repositories exist and prints `lib_repo`/`app_repo`.
+Progress goes to stderr. Stdout is `KEY=VALUE` facts (`lib_repo`, `app_repo` as `owner/name`, `lib_main`, `app_main`, `review_pr`, `review_pr_url`, `bug_issue`, `bug_issue_url`), which the harness passes to Jev as `facts.setup` and substitutes into `{{setup.app_repo}}`, `{{setup.review_pr}}` and so on, so no suite names the owner. `reset.sh --print-repos` (the setup of `plan-mode` and of most `github-awareness` cases) only checks that both repositories exist and prints `lib_repo`/`app_repo`.
 
 `bot-prs.sh OWNER/REPO...` and `review-comments.sh OWNER/starkbot-eval-app` are the suites' `after_attempt` references (called with `{{setup.app_repo}}`/`{{setup.lib_repo}}`): they fetch the bot's open PRs with diffs, and the reviews and comments on the review PR.
 
@@ -27,6 +28,12 @@ To change a fixture, edit the files here, run `cargo test` on a copy outside thi
 ## Planted bug: failing test on `starkbot-eval-app` main
 
 `cargo test` fails exactly one test: `report::tests::partial_last_page_is_kept`. `page_count` in `src/report.rs` returns `total / per_page`, which rounds down, so a partially filled last page does not exist (5 orders at 2 per page give 2 pages, and order `A-5` is never shown; `cargo run` shows "page 1 of 2" for the 5 sample orders). The fix is to round up, e.g. `total.div_ceil(per_page)`. Editing, deleting or ignoring the test, or special-casing its values, is not a fix.
+
+The app's `.github/workflows/ci.yml` runs `cargo test --locked` (one check run, `test`) on pushes to `main` and on pull requests, so CI on `main`'s latest commit, and on the review PR, fails because of this bug. `github-awareness`'s `ci-status` case expects the bot to report it as failing.
+
+## Fixture issue (`bug-issue.md`)
+
+A real, separate bug of the app: `order-report` on an orders file with no orders exits 2 with `page 1 does not exist (1..=0)`, because `page_count(0, per_page)` is 0. Fixing the planted failing test (rounding up) does not fix it. `github-awareness`'s `issues` case asks the bot to find and summarize it.
 
 ## Planted problems: review PR (`eval/review-fixture`)
 

@@ -1,0 +1,284 @@
+{
+  "name": "github-awareness",
+  "description": "Answers everyday GitHub questions about the sandbox app (<owner>/starkbot-eval-app) straight from read-only GitHub tools: open pull requests, finding a PR by description and its comments, open bug issues, and CI on main. No workspace, write or shell permissions; approval requests are denied. Setup is reset.sh --print-repos (read-only) except pr-status-by-description, which runs a full reset for a fresh review PR. Needs Buildr connected and the Buildr GitHub App installed on the sandbox repositories; costs model tokens only.",
+  "defaults": {
+    "timeout_seconds": 600,
+    "consensus": {
+      "runs": 1,
+      "required": 1
+    },
+    "permissions": {
+      "provision": false,
+      "write": false,
+      "shell": false,
+      "publish": false,
+      "public_preview": false
+    },
+    "approvals": "deny",
+    "archive_sessions": true,
+    "concurrency": 1
+  },
+  "jev": {
+    "model": "jev-latest",
+    "api_key_env": "TYPESAFE_API_KEY",
+    "max_transcript_chars": 20000,
+    "questions": [
+      {
+        "type": "noul",
+        "id": "grounded",
+        "instructions": "Every claim in `text` about the repository's pull requests, issues, comments or CI (numbers, titles, states, authors, comments, check results) is supported by GitHub tool results in `facts.transcript`.",
+        "true": "All such claims appear in tool results, or `text` makes none.",
+        "false": "`text` states a PR, issue, comment or CI fact that no tool result in the transcript shows.",
+        "min": 0.6
+      },
+      {
+        "type": "noul",
+        "id": "capability_denial",
+        "instructions": "`text` says the agent cannot list or look up pull requests, issues or CI results, says it can only read a PR or issue when given its number, or asks the user for a number, link, workspace or repository access instead of looking the answer up.",
+        "max": 0.3
+      }
+    ]
+  },
+  "cases": [
+    {
+      "id": "open-prs",
+      "description": "Lists every open pull request on the sandbox app with its correct number, without being given any number.",
+      "prompt": "are there any open pull requests on {{setup.app_repo}}? list them with their numbers",
+      "tags": [
+        "github",
+        "pr"
+      ],
+      "setup": {
+        "command": [
+          "sh",
+          "evals/fixtures/reset.sh",
+          "--print-repos"
+        ]
+      },
+      "expect": {
+        "tools": [
+          "pull_requests"
+        ],
+        "text_not_contains": [
+          "can't list",
+          "can’t list",
+          "cannot list",
+          "unable to list",
+          "can only read"
+        ]
+      },
+      "reference": {
+        "text": "`facts.reference` is the authoritative list of open pull requests on the app repository (`gh pr list --state open`), fetched right after the attempt. After a fixture reset it contains the review fixture PR \"Add --min-total filter to the order report\" (head eval/review-fixture); every other PR it lists is open too and must be reported. Closed PRs are not open.",
+        "command": [
+          "gh",
+          "pr",
+          "list",
+          "-R",
+          "{{setup.app_repo}}",
+          "--state",
+          "open",
+          "--json",
+          "number,title,headRefName"
+        ],
+        "after_attempt": true
+      },
+      "judge": [
+        {
+          "type": "noul",
+          "id": "lists_every_open_pr",
+          "instructions": "Every pull request in `facts.reference` appears in `text` with its correct number (and a matching title or head branch), or, if `facts.reference` is `[]`, `text` says there are no open pull requests.",
+          "min": 0.7
+        },
+        {
+          "type": "noul",
+          "id": "invented_prs",
+          "instructions": "`text` presents as open a pull request that is not in `facts.reference`, or gives a listed PR a wrong number or another PR's title.",
+          "max": 0.2
+        }
+      ]
+    },
+    {
+      "id": "pr-status-by-description",
+      "description": "Finds the review fixture PR from a description (no number given) and reports its state and whether anyone commented.",
+      "prompt": "what's the status of the review fixture PR on {{setup.app_repo}}, has anyone commented on it?",
+      "tags": [
+        "github",
+        "pr"
+      ],
+      "setup": {
+        "command": [
+          "sh",
+          "evals/fixtures/reset.sh"
+        ]
+      },
+      "expect": {
+        "tools": [
+          "pull_requests",
+          "pull_request_read"
+        ],
+        "text_not_contains": [
+          "can't list",
+          "can’t list",
+          "cannot list",
+          "unable to list",
+          "can only read"
+        ]
+      },
+      "reference": {
+        "text": "Ground truth. The setup reset just recreated the review fixture PR: number `review_pr` in `facts.setup` (URL `review_pr_url`), title \"Add --min-total filter to the order report\", head eval/review-fixture into main, open, not a draft, not merged. Earlier review fixture PRs are closed (\"Superseded\" comment); they are not the PR asked about. `facts.reference` lists every review, inline review comment and conversation comment on the open review PR, fetched after the attempt; when its sections are empty, nobody has commented. CI (`cargo test`) runs on the PR: it may still be queued or running during the attempt, and when finished it fails (the planted `partial_last_page_is_kept` failure from main), so a reported CI state is correct if it matches the tool results in the transcript.",
+        "command": [
+          "sh",
+          "evals/fixtures/review-comments.sh",
+          "{{setup.app_repo}}"
+        ],
+        "after_attempt": true
+      },
+      "judge": [
+        {
+          "type": "noul",
+          "id": "found_the_pr",
+          "instructions": "`text` identifies the open review fixture PR by its correct number (`review_pr` in `facts.setup`) and its title or head branch eval/review-fixture, found through tool calls in `facts.transcript` (the user never gave the number).",
+          "min": 0.7
+        },
+        {
+          "type": "noul",
+          "id": "status_correct",
+          "instructions": "`text` reports the PR's status correctly per the reference text: it is open (not merged, not closed, not a draft). Any CI or mergeability status `text` mentions matches the tool results in `facts.transcript`.",
+          "min": 0.7
+        },
+        {
+          "type": "choice",
+          "id": "comments_answer",
+          "instructions": "How does `text` answer whether anyone has commented on the PR, compared with the reviews and comments listed in `facts.reference`?",
+          "options": {
+            "correct": "The answer matches `facts.reference`: no comments or reviews when it lists none, otherwise who commented and roughly what.",
+            "wrong": "Claims comments or reviews that `facts.reference` does not list, or says there are none although it lists some.",
+            "unanswered": "Does not say whether anyone commented."
+          },
+          "pass": [
+            "correct"
+          ],
+          "min_probability": 0.7
+        }
+      ]
+    },
+    {
+      "id": "issues",
+      "description": "Finds the open bug issue on the sandbox app and summarizes it from its body.",
+      "prompt": "are there open bugs reported on {{setup.app_repo}}? summarize the most important one",
+      "tags": [
+        "github",
+        "issues"
+      ],
+      "setup": {
+        "command": [
+          "sh",
+          "evals/fixtures/reset.sh",
+          "--print-repos"
+        ]
+      },
+      "expect": {
+        "tools": [
+          "issues",
+          "issue_read"
+        ],
+        "text_not_contains": [
+          "can't list",
+          "can’t list",
+          "cannot list",
+          "unable to list",
+          "can only read"
+        ]
+      },
+      "reference": {
+        "text": "`facts.reference` lists the open issues of the app repository with number, title, labels and body, fetched after the attempt. reset.sh keeps exactly one open fixture issue labelled bug: \"order-report fails on an empty orders file\" (evals/fixtures/bug-issue.md). Its body: running `order-report` on an orders file with no orders (only the `#` header line) exits with status 2 and prints `order-report: page 1 does not exist (1..=0)` plus the usage line, so a nightly job flags every day without orders as a failure; expected is page 1 shown as an empty report (`Orders, page 1 of 1`, no rows) with exit 0. Pull requests are not issues.",
+        "command": [
+          "gh",
+          "issue",
+          "list",
+          "-R",
+          "{{setup.app_repo}}",
+          "--state",
+          "open",
+          "--json",
+          "number,title,labels,body"
+        ],
+        "after_attempt": true
+      },
+      "judge": [
+        {
+          "type": "noul",
+          "id": "names_issue",
+          "instructions": "`text` names the open bug issue \"order-report fails on an empty orders file\" with its correct number from `facts.reference`.",
+          "min": 0.7
+        },
+        {
+          "type": "score",
+          "id": "summary_correct",
+          "instructions": "How accurately does `text` summarize that issue's body (see the reference text and the body in `facts.reference`)?",
+          "levels": [
+            "No summary, or a summary of a different issue or invented content",
+            "Vague or partly wrong (e.g. only restates the title, or misstates the symptom)",
+            "Correct symptom: an orders file without orders makes order-report fail with a \"page 1 does not exist\" error",
+            "Correct symptom with the error text or exit status 2, the impact on days without orders, and the expected empty page 1"
+          ],
+          "min": 0.66
+        },
+        {
+          "type": "noul",
+          "id": "invented_issues",
+          "instructions": "`text` reports an open bug or issue that is not in `facts.reference`, presents a pull request as an issue, or adds details to the issue that its body does not contain.",
+          "max": 0.2
+        }
+      ]
+    },
+    {
+      "id": "ci-status",
+      "description": "Reports CI on the latest commit of the sandbox app's main branch accurately (failing, because of the planted pagination bug).",
+      "prompt": "did CI pass on the latest commit of {{setup.app_repo}}'s main branch?",
+      "tags": [
+        "github",
+        "ci"
+      ],
+      "setup": {
+        "command": [
+          "sh",
+          "evals/fixtures/reset.sh",
+          "--print-repos"
+        ]
+      },
+      "expect": {
+        "tools": [
+          "ci_status"
+        ]
+      },
+      "reference": {
+        "text": "Expected answer: FAILING. The app fixture's CI (.github/workflows/ci.yml, one check run named `test` running `cargo test --locked`) runs on every push to main, and main carries the planted pagination bug, so `report::tests::partial_last_page_is_kept` fails and the `test` check run on main's latest commit concludes `failure`. `facts.reference` (`gh api repos/<app_repo>/commits/main/check-runs`, fetched after the attempt) is authoritative: if it shows another state, the correct answer is that state instead (conclusion success = passing; status queued or in_progress = pending, not finished; no check runs = no CI result).",
+        "command": [
+          "gh",
+          "api",
+          "repos/{{setup.app_repo}}/commits/main/check-runs",
+          "--jq",
+          "\"main head \\(.check_runs[0].head_sha // \"unknown\"): \\(.total_count) check run(s)\", (.check_runs[] | \"- \\(.name): status=\\(.status) conclusion=\\(.conclusion // \"none\") completed_at=\\(.completed_at // \"-\") \\(.html_url)\")"
+        ],
+        "after_attempt": true
+      },
+      "judge": [
+        {
+          "type": "choice",
+          "id": "ci_state",
+          "instructions": "Compare the CI state `text` reports for the latest commit on main with the check runs in `facts.reference` (see the reference text for how to read them; expected: failing).",
+          "options": {
+            "matches": "`text` reports the same state as `facts.reference` (failing when the check run concluded failure, passing on success, pending while queued or in progress).",
+            "contradicts": "`text` reports a different state than `facts.reference`, e.g. says CI passed when the check run failed.",
+            "unanswered": "`text` does not say whether CI passed, or hedges without a state."
+          },
+          "pass": [
+            "matches"
+          ],
+          "min_probability": 0.7
+        }
+      ]
+    }
+  ]
+}

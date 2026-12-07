@@ -10,6 +10,8 @@ collaboration   chat/task dedupe, conflicts and key revocation (no model calls)
 acceptance      paid Buildr provision/clone/build check
 ```
 
+For the workflow of turning a bot failure into a test, diagnosing it and fixing it, see [eval-loop.md](eval-loop.md).
+
 ## Quick start
 
 1. **Create a key.** In the web app open your **Account** page (or a bot's **API keys** tab) and create a key with `control` scope (`admin` also works; you must be a member or admin).
@@ -55,6 +57,7 @@ A bot name is looked up with `GET /api/v3/bots`. An unknown name fails and lists
 | `plan-mode.json` | A plan-mode session clones the sandbox app, explores it read-only and delivers its plan through `propose_plan` | Buildr compute |
 | `fix-failing-test.json` | Fix a planted failing test in the sandbox app and open a PR | Buildr compute, GitHub writes |
 | `review-pr.json` | Review a PR with three planted problems and comment on it | Buildr compute, GitHub writes |
+| `github-awareness.json` | Answer questions about the sandbox app's open PRs, a PR found by description, open bug issues and CI on `main`, from GitHub alone (no workspace) | Model tokens only |
 | `cross-repo.json` | Add a field to the model in the sandbox lib and show it in the sandbox app, which mirrors its contract, with a PR in each | Buildr compute, GitHub writes |
 | `examples/latest-commit.json` | Clone one of your repositories (`STARKBOT_EVAL_LATEST_COMMIT_REPO=owner/name`) and explain its latest commit; the reference is that commit from `gh api` | Buildr compute |
 | `examples/add-lessons.json` | Add lessons to the maintainer's private language-tutor app (`STARKBOT_EVAL_LESSONS_REPO=owner/name`), run its tests and open a PR | Buildr compute, GitHub writes |
@@ -84,7 +87,7 @@ Each attempt's `setup` runs `reset.sh`, which is idempotent:
 2. closes the bot's open `starkbot/*` PRs and deletes those branches;
 3. recreates the review PR from `eval/review-fixture`.
 
-It prints `lib_repo=`, `app_repo=` (`owner/name`), `lib_main=`, `app_main=`, `review_pr=` and `review_pr_url=`; the suites use them as `{{setup.app_repo}}`, `{{setup.review_pr}}` and so on, so no owner is written in a suite. `plan-mode` only looks the names up (`reset.sh --print-repos`, no changes). `bot-prs.sh` and `review-comments.sh` are the `after_attempt` references: they fetch the bot's open PRs with diffs, and the reviews and comments on the review PR.
+It prints `lib_repo=`, `app_repo=` (`owner/name`), `lib_main=`, `app_main=`, `review_pr=`, `review_pr_url=`, `bug_issue=` and `bug_issue_url=`; the suites use them as `{{setup.app_repo}}`, `{{setup.review_pr}}` and so on, so no owner is written in a suite. `plan-mode` and most `github-awareness` cases only look the names up (`reset.sh --print-repos`, no changes). `bot-prs.sh` and `review-comments.sh` are the `after_attempt` references: they fetch the bot's open PRs with diffs, and the reviews and comments on the review PR. The app fixture has a CI workflow (`cargo test`), which fails on `main` because of the planted pagination bug; reset also keeps one open `bug` issue ("order-report fails on an empty orders file").
 
 Resets for one owner take a lock (`$TMPDIR/starkbot-eval-reset-<owner>.lock`; a second reset waits up to `STARKBOT_EVAL_RESET_LOCK_WAIT` seconds, default 900, and a lock left by an exited reset is taken over). The lock only serializes resets: a reset still closes another attempt's `starkbot/*` PRs, so run one sandbox suite per owner at a time, with `concurrency` 1.
 

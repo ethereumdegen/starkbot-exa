@@ -11,7 +11,10 @@
 #   2. open PRs from starkbot/* are closed with a comment and every starkbot/*
 #      branch is deleted;
 #   3. the review PR is recreated: eval/review-fixture = main + review-fixture.patch
-#      (force-pushed), any open review PR closed, exactly one new one opened.
+#      (force-pushed), any open review PR closed, exactly one new one opened;
+#   4. the app has exactly one open fixture issue "$ISSUE_TITLE" labelled bug:
+#      created when missing, reopened and its body and label restored when changed,
+#      newer open issues with the same title closed as duplicates.
 #
 #   sh evals/fixtures/reset.sh                 reset (and create) both repositories
 #   sh evals/fixtures/reset.sh --print-repos   only check that both exist; change nothing
@@ -25,7 +28,7 @@
 # Needs git and an authenticated gh with push access (and repository creation
 # for the first run). Progress goes to stderr; stdout is KEY=VALUE facts for the
 # eval harness: app_repo, lib_repo (owner/name), lib_main, app_main, review_pr,
-# review_pr_url.
+# review_pr_url, bug_issue, bug_issue_url.
 set -eu
 
 APP=starkbot-eval-app
@@ -34,6 +37,8 @@ REVIEW_BRANCH=eval/review-fixture
 REVIEW_TITLE="Add --min-total filter to the order report"
 MARKER="starkbot eval fixture"
 DESCRIPTION="$MARKER; main is reset by starkbot-exa evals/fixtures/reset.sh"
+ISSUE_TITLE="order-report fails on an empty orders file"
+ISSUE_LABEL=bug
 
 print_only=false
 adopt=false
@@ -59,6 +64,7 @@ if [ -z "$OWNER" ]; then
 fi
 
 here=$(cd "$(dirname "$0")" && pwd)
+ISSUE_BODY_FILE=$here/bug-issue.md
 work=$(mktemp -d "${TMPDIR:-/tmp}/starkbot-eval-reset.XXXXXX")
 lock="${TMPDIR:-/tmp}/starkbot-eval-reset-$OWNER.lock"
 locked=false
@@ -194,6 +200,52 @@ recreate_review_pr() {
 	echo "review_pr_url=$url"
 }
 
+# Keep exactly one open "$ISSUE_TITLE" issue on the app, labelled $ISSUE_LABEL.
+ensure_bug_issue() {
+	slug=$OWNER/$APP
+	if ! gh api "repos/$slug/labels/$ISSUE_LABEL" >/dev/null 2>&1; then
+		gh label create "$ISSUE_LABEL" -R "$slug" --color d73a4a --description "Something isn't working" >/dev/null
+		log "$slug: created label $ISSUE_LABEL"
+	fi
+	found=$(gh api "repos/$slug/issues?state=all&per_page=100" --paginate \
+		--jq ".[] | select(.pull_request == null and .title == \"$ISSUE_TITLE\") | \"\(.number) \(.state)\"" | sort -n)
+	number=
+	state=
+	while read -r n s; do
+		[ -n "$n" ] || continue
+		if [ -z "$number" ]; then
+			number=$n
+			state=$s
+		elif [ "$s" = open ]; then
+			gh issue close "$n" -R "$slug" \
+				--comment "Duplicate of #$number: evals/fixtures/reset.sh keeps one fixture issue." >/dev/null
+			log "$slug: closed duplicate fixture issue #$n"
+		fi
+	done <<EOF
+$found
+EOF
+	if [ -z "$number" ]; then
+		url=$(gh issue create -R "$slug" --title "$ISSUE_TITLE" --body-file "$ISSUE_BODY_FILE" --label "$ISSUE_LABEL")
+		number=${url##*/}
+		log "$slug: opened fixture issue #$number"
+	else
+		if [ "$state" != open ]; then
+			gh issue reopen "$number" -R "$slug" >/dev/null
+			log "$slug: reopened fixture issue #$number"
+		fi
+		if [ "$(gh api "repos/$slug/issues/$number" --jq .body)" != "$(cat "$ISSUE_BODY_FILE")" ]; then
+			gh issue edit "$number" -R "$slug" --body-file "$ISSUE_BODY_FILE" >/dev/null
+			log "$slug: restored the body of fixture issue #$number"
+		fi
+		if ! gh api "repos/$slug/issues/$number" --jq '.labels[].name' | grep -qx "$ISSUE_LABEL"; then
+			gh issue edit "$number" -R "$slug" --add-label "$ISSUE_LABEL" >/dev/null
+			log "$slug: labelled fixture issue #$number $ISSUE_LABEL"
+		fi
+	fi
+	echo "bug_issue=$number"
+	echo "bug_issue_url=https://github.com/$slug/issues/$number"
+}
+
 if ! $print_only; then
 	take_lock
 fi
@@ -209,3 +261,4 @@ sync_main "$APP"
 clean_bot_branches "$LIB"
 clean_bot_branches "$APP"
 recreate_review_pr
+ensure_bug_issue
