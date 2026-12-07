@@ -66,8 +66,9 @@ Every command prints JSON unless noted.
 | `me` | Your user, role and credential |
 | `bot list` | All bots |
 | `bot show BOT` | One bot |
+| `bot create NAME [--color #RRGGBB]` | Create a bot (control or admin key; you become its creator) |
 
-Bots are created in the browser at `/bots`.
+Bots can also be created in the browser at `/bots`.
 
 ### Agent Chat sessions
 
@@ -158,5 +159,5 @@ cargo run --locked --manifest-path desktop/Cargo.toml
 
 - Connect with the instance origin and an API key. The origin must be HTTPS (plain HTTP only on loopback) without credentials, path, query or fragment; the key is verified against `GET /api/v3/me`.
 - The key stays in Rust memory and is never handed to JavaScript storage.
-- Native requests are limited to an allowlist of v3 routes and query parameters (Agent Chat, chat, boards, connections, budget, policy, usage, models and evals). Browser-only actions (minting keys, approving devices, members and invitations, secrets, skills, creating bots) are done in a browser; the app points there.
+- Native requests are limited to an allowlist of v3 routes and query parameters (Agent Chat, chat, boards, connections, budget, policy, usage, models and evals). Browser-only actions (minting keys, approving devices, members and invitations, secrets, skills) are done in a browser, and so is creating bots from the app (the CLI and API keys can); the app points there.
 - Previews open in your system browser.

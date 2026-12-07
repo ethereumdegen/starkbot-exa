@@ -147,20 +147,19 @@ async fn emit_instance(tx: &mut SqliteConnection, kind: &str, data: Value) -> Ap
     Ok(())
 }
 
-/// Browser members and admins create a bot.
+/// Members and admins create a bot, from a browser or with a control or admin API key.
 #[utoipa::path(
     post, path="/api/v3/bots", request_body=BotInput,
     responses(
         (status=201,description="{id, name, color, created_by, created_at, updated_at}",body=Value),
         (status=400,description="Invalid name or color"),
         (status=401,description="Authentication required"),
-        (status=403,description="Browser session with member or admin role required")
+        (status=403,description="Member or admin role with a control or admin credential required")
     ),
-    security(("cookie"=[])),
+    security(("cookie"=[]),("bearer"=[])),
     tag="Bots"
 )]
 async fn create(State(state): State<AppState>, principal: Principal, Json(input): Json<BotInput>) -> ApiResult<(StatusCode, Json<Value>)> {
-    principal.browser()?;
     principal.control()?;
     let name = input.name.trim();
     check_name(name)?;

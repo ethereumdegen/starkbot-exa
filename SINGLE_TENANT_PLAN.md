@@ -170,7 +170,7 @@ Every user sees every bot. A bot's manager is an admin, or its creator while the
 | Method | Path | Role | Notes |
 | --- | --- | --- | --- |
 | GET | `/api/v3/bots` | viewer | `{bots: [{id, name, color, created_by, created_at, updated_at}], has_more: false}` |
-| POST | `/api/v3/bots` | member, browser | `{name (1..100 bytes, trimmed), color (#RRGGBB)}` → 201 |
+| POST | `/api/v3/bots` | member, browser or control/admin key | `{name (1..100 bytes, trimmed), color (#RRGGBB)}` → 201 |
 | GET | `/api/v3/bots/{bot_id}` | viewer | one bot; 404 |
 | PATCH | `/api/v3/bots/{bot_id}` | bot manager, browser | `{name?, color?}` |
 | GET | `/api/v3/secrets` | any, browser | the caller's vault entries (metadata only) |

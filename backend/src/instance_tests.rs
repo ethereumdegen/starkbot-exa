@@ -137,9 +137,22 @@ async fn bots_are_instance_wide_and_managed_by_admins_or_their_creator() {
     assert_eq!(status, StatusCode::CREATED, "{bot}");
     let alice_id = principal_of(&f, &alice).await.user_id;
     assert_eq!((&bot["name"], &bot["color"], &bot["created_by"]), (&json!("Alpha"), &json!("#112233"), &json!(alice_id)));
+    // Control and admin API keys create bots too (evals and scripts); read keys don't.
+    for (scope, expected) in [("read", StatusCode::FORBIDDEN), ("control", StatusCode::CREATED)] {
+        let (status, key) = call_as(&f, &alice, "POST", "/api/v3/keys", Some(json!({"name":scope,"scope":scope}))).await;
+        assert_eq!(status, StatusCode::OK, "{key}");
+        let (status, _, created) =
+            f.call("POST", "/api/v3/bots", Auth::Key(key["key"].as_str().unwrap()), Some(json!({"name":"Keyed","color":"#123456"}))).await;
+        assert_eq!(status, expected, "{scope} key: {created}");
+        if expected == StatusCode::CREATED {
+            assert_eq!(created["created_by"], json!(alice_id), "the key's user owns the bot");
+            let path = format!("/api/v3/bots/{}", created["id"].as_str().unwrap());
+            assert_eq!(call_as(&f, &alice, "PATCH", &path, Some(json!({"name":"Keyed bot"}))).await.0, StatusCode::OK, "its creator manages it");
+        }
+    }
     let id = bot["id"].as_str().unwrap().to_owned();
     let (status, listed) = call_as(&f, &reader, "GET", "/api/v3/bots", None).await;
-    assert_eq!((status, listed["bots"].as_array().unwrap().len()), (StatusCode::OK, 1), "every user sees every bot");
+    assert_eq!((status, listed["bots"].as_array().unwrap().len()), (StatusCode::OK, 2), "every user sees every bot");
     assert_eq!(call_as(&f, &reader, "GET", &format!("/api/v3/bots/{id}"), None).await.1["name"], "Alpha");
     assert_eq!(call_as(&f, &reader, "GET", &format!("/api/v3/bots/{}", Uuid::new_v4()), None).await.0, StatusCode::NOT_FOUND);
 
@@ -154,7 +167,7 @@ async fn bots_are_instance_wide_and_managed_by_admins_or_their_creator() {
     // The creator loses it with control authority.
     sqlx::query("UPDATE users SET role='viewer',version=version+1 WHERE email='alice@example.com'").execute(&f.state.db.writer).await.unwrap();
     assert_eq!(call_as(&f, &alice, "PATCH", &path, Some(json!({"name":"Gamma"}))).await.0, StatusCode::FORBIDDEN);
-    assert_eq!((instance_events(&f, "bot.created").await, instance_events(&f, "bot.updated").await), (1, 2));
+    assert_eq!((instance_events(&f, "bot.created").await, instance_events(&f, "bot.updated").await), (2, 3));
 }
 
 #[tokio::test]

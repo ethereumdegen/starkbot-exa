@@ -3,7 +3,7 @@
 //! stdin and validates it against `/api/v3/me`. Sessions and runs belong to a
 //! bot chosen with `--bot`/STARKBOT_BOT_ID. The URL and key are saved atomically
 //! in a private 0600 file; credentials are never sent to an overridden origin
-//! without a new key. Create bots and manage invitations/keys in the browser.
+//! without a new key. Manage invitations and keys in the browser.
 //! Watches reconnect from durable event IDs; queued inputs stay separate from the active transcript.
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
@@ -46,7 +46,7 @@ enum Command {
     },
     /// Print your current verified user, role and credential.
     Me,
-    /// List bots. Create bots in the browser at SERVER/bots.
+    /// List, show or create bots (creating needs a control or admin key).
     Bot {
         #[command(subcommand)]
         command: BotCommand,
@@ -122,7 +122,15 @@ impl Command {
 #[derive(Subcommand)]
 enum BotCommand {
     List,
-    Show { bot: Uuid },
+    Show {
+        bot: Uuid,
+    },
+    Create {
+        name: String,
+        /// `#RRGGBB`
+        #[arg(long, default_value = "#6b7280")]
+        color: String,
+    },
 }
 #[derive(Subcommand)]
 enum SessionCommand {
@@ -939,6 +947,9 @@ async fn main() -> Result<()> {
         Command::Bot { command } => match command {
             BotCommand::List => api.get("/api/v3/bots").await?,
             BotCommand::Show { bot } => api.get(&format!("/api/v3/bots/{bot}")).await?,
+            BotCommand::Create { name, color } => {
+                api.post("/api/v3/bots", json!({"name": name, "color": color})).await?
+            }
         },
         Command::Chat { command } => match command {
             ChatCommand::Channels { after, limit } => {
