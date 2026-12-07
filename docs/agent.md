@@ -47,6 +47,16 @@ No repository is pinned to a bot or a session. Each bot has **one persistent Bui
 - `buildr_workspaces {}` lists every workspace of the connected Buildr account, newest first (up to 25: id, name, status, created/last-active, `this_bot` for this bot's workspace) with the repositories checked out in each (`dir`, `repo`, `branch`, `default`). It only reads Buildr's records: nothing is attached, woken or provisioned, and no approval is asked. A workspace whose checkouts cannot be read carries `repos_error`.
 - `github_repos {query?}` lists repositories your Buildr GitHub installations reach (`full_name`, `private`, `installation_id`, `account_login`, `default_branch`), filtered by a case-insensitive substring, at most 200. Unreachable installations are reported in `errors`. No workspace needed.
 
+### Ask about pull requests, issues and CI
+
+These read GitHub through Buildr's installation-scoped routes (`GET /api/v1/github/pulls`, `pull`, `issues`, `issue`, `checks`) for any repository your installations reach. They need no workspace or clone, never ask for approval or take a lease, and are available in plan mode. A repository no installation reaches is refused with Buildr's 403.
+
+- `pull_requests {repo, state?, head?, base?, page?}` lists pull requests newest first, 30 per page: `number`, `title`, `state`, `draft`, `merged`, `author`, `head`/`base` branch, `head_sha`, times and `url`. `state` is `open` (default), `closed` or `all`; `has_more` and `note` name the next page, and an empty page says the repository has none in that state.
+- `pull_request_read {repo, number}` reads one (see [Reviewing pull requests](#reviewing-pull-requests)).
+- `issues {repo, state?, labels?, page?}` lists issues (never pull requests) the same way, with `labels` and the comment count; `labels` keeps issues carrying all of them.
+- `issue_read {repo, number}` returns the issue's body (capped at 20000 characters) and newest 50 comments, with `truncated`.
+- `ci_status {repo, ref?, pull_request?}` takes exactly one of `ref` (branch, tag or SHA) or `pull_request` (its head commit, resolved through `pull_request_read`'s route) and returns `sha`, the overall `state` (`success`, `failure`, `pending` or `none`), the `failing` and `pending` names, the check runs and the commit statuses (at most 100 of each, else `truncated`).
+
 ### Get a workspace
 
 `workspace_create`, then `workspace_status` until ready.
@@ -89,7 +99,7 @@ Each session loads a checkout's `AGENTS.md` and repository skills once (kept thr
 
 ### Reviewing pull requests
 
-- `pull_request_read {repo, number}` returns metadata, changed files with patches and the newest 50 comments, for any repository your installations reach (no clone needed). Read-only: no approval, no lease, available in plan mode. When the result is too large or Buildr capped it (100 files, 20000 characters per patch), `truncated` is true and `note` says what was left out.
+- `pull_request_read {repo, number}` returns metadata, changed files with patches and the newest 50 comments, for any repository your installations reach (no clone and no workspace needed). Read-only: no approval, no lease, available in plan mode. When the result is too large or Buildr capped it (100 files, 20000 characters per patch), `truncated` is true and `note` says what was left out.
 - `pull_request_review {repo, number, body, comments?}` posts one review as a comment (never an approval or change request), with up to 30 inline comments `{path, line, body}` on head-side lines inside the diff. Needs publish permission. The approval card shows "Post review on <repo>#<n>", the body and each inline comment as `path:line — text`. A comment outside the diff is refused with its `path:line` and nothing is posted. The result is `{id, url}`.
 
 ### Seeing it in the UI

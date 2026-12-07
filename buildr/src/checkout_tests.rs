@@ -989,7 +989,7 @@ fn seed_pull(fake: &FakeBuildr) -> Value {
 }
 
 #[tokio::test]
-async fn pull_request_read_maps_the_pull_request_without_approval_lease_or_clone() {
+async fn pull_request_read_maps_the_pull_request_without_approval_lease_clone_or_workspace() {
     let fake = FakeBuildr::start().await;
     let pull = seed_pull(&fake);
     let executor = executor(&fake);
@@ -999,8 +999,8 @@ async fn pull_request_read_maps_the_pull_request_without_approval_lease_or_clone
     for bad in [json!({"repo":"starkbot-eval-lib","number":7}), json!({"repo":PR_REPO,"number":0}), json!({"repo":PR_REPO})] {
         assert!(ToolExecutor::permission(&tool("pull_request_read", bad.clone())).is_err(), "{bad}");
     }
-    // Only the workspace's own app directory: the repository was never cloned.
-    let context = session(Some(fake.workspace), vec![]);
+    // No workspace bound (it used to need one) and the bot has none: nothing is cloned.
+    let context = session(None, vec![]);
     assert!(ToolExecutor::lease_target(&read(7), &context).is_none());
     assert_eq!(approval_target(&read(7), &context), Value::Null);
 
@@ -1014,11 +1014,12 @@ async fn pull_request_read_maps_the_pull_request_without_approval_lease_or_clone
     assert_eq!(view["files"], json!([{"filename":"src/lib.rs","status":"modified","additions":1,"deletions":0,"patch":PR_PATCH}]));
     assert_eq!(view["truncated"], false);
     assert!(view.get("note").is_none());
-    // One read of Buildr's pull-request route; nothing ran in the workspace or took a lease.
+    // One read of Buildr's installation-scoped pull-request route; nothing ran in a
+    // workspace or took a lease.
     let requests = fake.state.lock().unwrap().requests.clone();
     assert_eq!(requests.len(), 1, "{requests:?}");
     assert_eq!(requests[0].0, "GET");
-    assert!(requests[0].1.ends_with("/pull-request?repo=ethereumdegen%2Fstarkbot-eval-lib&number=7"), "{}", requests[0].1);
+    assert_eq!(requests[0].1, "/api/v1/github/pull?repo=ethereumdegen%2Fstarkbot-eval-lib&number=7");
     assert!(sink.leases.lock().unwrap().is_empty());
 
     let missing = run(&executor, &read(99), &context, &sink).await.unwrap_err().to_string();
@@ -1044,6 +1045,206 @@ async fn pull_request_read_maps_the_pull_request_without_approval_lease_or_clone
     let note = capped.content["note"].as_str().unwrap();
     assert!(note.contains("100 files") && note.contains("patch_omitted"), "{note}");
     assert!(serde_json::to_vec(&capped.content).unwrap().len() < 128 * 1024);
+}
+
+const GITHUB_TOOLS: [&str; 5] = ["pull_requests", "pull_request_read", "issues", "issue_read", "ci_status"];
+
+/// `seed_pull`'s open #7 plus a merged #5, open issue #6 (bug) and closed issue #4 (docs).
+fn seed_github(fake: &FakeBuildr) {
+    seed_pull(fake);
+    let mut s = fake.state.lock().unwrap();
+    s.github_pulls.push(json!({"repo":PR_REPO,"number":5,"title":"Old fix","body":"","state":"closed","draft":false,"merged":true,"author":"alice",
+        "url":format!("https://github.com/{PR_REPO}/pull/5"),"head":{"ref":"fix/old","sha":"c".repeat(40)},"base":{"ref":"main","sha":"b".repeat(40)},
+        "created_at":"2026-11-01T00:00:00Z","updated_at":"2026-11-02T00:00:00Z","merged_at":"2026-11-02T00:00:00Z","files":[],"comments":[],"truncated":false}));
+    s.github_issues.push(json!({"repo":PR_REPO,"number":6,"title":"Clamp is wrong","state":"open","author":"bob","labels":["bug","good first issue"],
+        "body":"min/max are swapped","url":format!("https://github.com/{PR_REPO}/issues/6"),"created_at":"2026-12-01T00:00:00Z",
+        "updated_at":"2026-12-02T00:00:00Z","closed_at":null,"comments":[{"author":"alice","body":"Confirmed.","created_at":"2026-12-02T00:00:00Z"}],"truncated":false}));
+    s.github_issues.push(json!({"repo":PR_REPO,"number":4,"title":"Document add","state":"closed","author":"carol","labels":["docs"],
+        "body":"","url":format!("https://github.com/{PR_REPO}/issues/4"),"created_at":"2026-10-01T00:00:00Z",
+        "updated_at":"2026-10-02T00:00:00Z","closed_at":"2026-10-02T00:00:00Z","comments":[],"truncated":false}));
+}
+fn numbers(result: &ToolResult, key: &str) -> Vec<u64> {
+    assert!(!result.is_error, "{:?}", result.content);
+    result.content[key].as_array().unwrap().iter().map(|item| item["number"].as_u64().unwrap()).collect()
+}
+
+#[tokio::test]
+async fn github_listings_and_issue_read_map_results_without_approval_lease_or_workspace() {
+    let fake = FakeBuildr::start().await;
+    seed_github(&fake);
+    let executor = executor(&fake);
+    let sink = Sink::default();
+    // Neither attached nor provisioned; and attached-but-unbound: both answer directly.
+    let none = session(None, vec![]);
+    let mut unattached = session(None, vec![]);
+    unattached.bot_workspace = Some(fake.workspace);
+    let list = |arguments: Value| tool("pull_requests", arguments);
+
+    let open = run(&executor, &list(json!({"repo":PR_REPO})), &none, &sink).await.unwrap();
+    assert_eq!(numbers(&open, "pull_requests"), [7]);
+    assert_eq!(open.content["pull_requests"][0], json!({"number":7,"title":"Add clamp","state":"open","draft":false,"merged":false,"author":"octocat",
+        "head":"feature/clamp","head_sha":"a".repeat(40),"base":"main","created_at":null,"updated_at":null,"merged_at":null,
+        "url":format!("https://github.com/{PR_REPO}/pull/7")}));
+    assert_eq!((&open.content["repo"], &open.content["state"], &open.content["page"], &open.content["has_more"]), (&json!(PR_REPO), &json!("open"), &json!(1), &json!(false)));
+    assert!(open.content.get("note").is_none());
+    let all = run(&executor, &list(json!({"repo":PR_REPO,"state":"all"})), &unattached, &sink).await.unwrap();
+    assert_eq!(numbers(&all, "pull_requests"), [7, 5], "newest first");
+    let merged = run(&executor, &list(json!({"repo":PR_REPO,"state":"closed","head":"fix/old","base":"main"})), &none, &sink).await.unwrap();
+    assert_eq!(numbers(&merged, "pull_requests"), [5]);
+    assert_eq!(merged.content["pull_requests"][0]["merged"], true);
+    let path = fake.state.lock().unwrap().requests.last().unwrap().1.clone();
+    assert_eq!(path, "/api/v1/github/pulls?repo=ethereumdegen%2Fstarkbot-eval-lib&state=closed&head=fix%2Fold&base=main");
+    // An empty page says what it means instead of looking like a failure.
+    let empty = run(&executor, &list(json!({"repo":PR_REPO,"head":"nope"})), &none, &sink).await.unwrap();
+    assert_eq!(numbers(&empty, "pull_requests"), Vec::<u64>::new());
+    assert!(empty.content["note"].as_str().unwrap().contains("has no open pull requests"), "{:?}", empty.content);
+
+    let issues = run(&executor, &tool("issues", json!({"repo":PR_REPO})), &none, &sink).await.unwrap();
+    assert_eq!(numbers(&issues, "issues"), [6]);
+    assert_eq!(issues.content["issues"][0], json!({"number":6,"title":"Clamp is wrong","state":"open","author":"bob","labels":["bug","good first issue"],
+        "comments":1,"created_at":"2026-12-01T00:00:00Z","updated_at":"2026-12-02T00:00:00Z","url":format!("https://github.com/{PR_REPO}/issues/6")}));
+    let docs = run(&executor, &tool("issues", json!({"repo":PR_REPO,"state":"all","labels":["docs"]})), &none, &sink).await.unwrap();
+    assert_eq!(numbers(&docs, "issues"), [4]);
+    assert!(fake.state.lock().unwrap().requests.last().unwrap().1.ends_with("&state=all&labels=docs"));
+    let both = run(&executor, &tool("issues", json!({"repo":PR_REPO,"labels":["bug","good first issue"]})), &none, &sink).await.unwrap();
+    assert_eq!(numbers(&both, "issues"), [6]);
+
+    let issue = run(&executor, &tool("issue_read", json!({"repo":PR_REPO,"number":6})), &unattached, &sink).await.unwrap();
+    assert!(!issue.is_error, "{:?}", issue.content);
+    assert_eq!(issue.content, json!({"repo":PR_REPO,"number":6,"title":"Clamp is wrong","state":"open","author":"bob","labels":["bug","good first issue"],
+        "url":format!("https://github.com/{PR_REPO}/issues/6"),"created_at":"2026-12-01T00:00:00Z","updated_at":"2026-12-02T00:00:00Z","closed_at":null,
+        "body":"min/max are swapped","comments":[{"author":"alice","created_at":"2026-12-02T00:00:00Z","body":"Confirmed."}],"truncated":false}));
+    let missing = run(&executor, &tool("issue_read", json!({"repo":PR_REPO,"number":99})), &none, &sink).await.unwrap_err().to_string();
+    assert!(missing.contains(&format!("issue {PR_REPO}#99")) && missing.contains("not found"), "{missing}");
+    // A repository outside the installations is refused by Buildr (403), not empty.
+    let unreachable = run(&executor, &list(json!({"repo":"someone/private"})), &none, &sink).await.unwrap_err().to_string();
+    assert!(unreachable.contains("someone/private") && unreachable.contains("not accessible"), "{unreachable}");
+
+    // Paging: 30 per page, has_more and a note naming the next page.
+    {
+        let mut s = fake.state.lock().unwrap();
+        for number in 100..130 {
+            s.github_issues.push(json!({"repo":PR_REPO,"number":number,"title":format!("Issue {number}"),"state":"open","author":"bob","labels":[],"comments":[]}));
+        }
+    }
+    let first = run(&executor, &tool("issues", json!({"repo":PR_REPO})), &none, &sink).await.unwrap();
+    assert_eq!(first.content["count"], 30);
+    assert_eq!((&first.content["issues"][0]["number"], &first.content["has_more"]), (&json!(129), &json!(true)));
+    assert!(first.content["note"].as_str().unwrap().contains("page 2"), "{:?}", first.content);
+    let second = run(&executor, &tool("issues", json!({"repo":PR_REPO,"page":2})), &none, &sink).await.unwrap();
+    assert_eq!((numbers(&second, "issues"), &second.content["has_more"]), (vec![6], &json!(false)));
+
+    // Read permission, no lease, no approval target, and nothing but GitHub reads.
+    for name in GITHUB_TOOLS {
+        let arguments = match name {
+            "pull_request_read" | "issue_read" => json!({"repo":PR_REPO,"number":6}),
+            "ci_status" => json!({"repo":PR_REPO,"ref":"main"}),
+            _ => json!({"repo":PR_REPO}),
+        };
+        let call = tool(name, arguments);
+        assert_eq!(ToolExecutor::permission(&call).unwrap(), Permission::Read, "{name}");
+        let bound = session(Some(fake.workspace), vec![checkout(PR_REPO, "starkbot-eval-lib", None)]);
+        assert!(ToolExecutor::lease_target(&call, &bound).is_none(), "{name}");
+        assert_eq!(approval_target(&call, &bound), Value::Null, "{name}");
+        assert!(ToolExecutor::definitions().iter().any(|d| d.name == name), "{name}");
+    }
+    assert!(sink.leases.lock().unwrap().is_empty() && sink.attached.lock().unwrap().is_empty());
+    let requests = fake.state.lock().unwrap().requests.clone();
+    assert!(requests.iter().all(|(method, path, _)| method == "GET" && path.starts_with("/api/v1/github/")), "{requests:?}");
+}
+
+#[tokio::test]
+async fn ci_status_reports_a_ref_or_resolves_a_pull_requests_head_sha() {
+    let fake = FakeBuildr::start().await;
+    seed_pull(&fake);
+    {
+        let mut s = fake.state.lock().unwrap();
+        s.github_checks.push(json!({"repo":PR_REPO,"refs":["main"],"sha":"b".repeat(40),"state":"success",
+            "checks":[{"name":"test","status":"completed","conclusion":"success","url":"https://ci/1","started_at":"2026-12-01T00:00:00Z","completed_at":"2026-12-01T00:05:00Z"}],
+            "statuses":[]}));
+        // The pull request's head is reachable only by its SHA.
+        s.github_checks.push(json!({"repo":PR_REPO,"refs":[],"sha":"a".repeat(40),"state":"failure",
+            "checks":[{"name":"test","status":"completed","conclusion":"failure","url":"https://ci/2","started_at":null,"completed_at":null},
+                {"name":"lint","status":"in_progress","conclusion":null,"url":"https://ci/3","started_at":null,"completed_at":null}],
+            "statuses":[{"context":"deploy/preview","state":"pending","url":"https://deploy/1"}]}));
+        s.github_checks.push(json!({"repo":PR_REPO,"refs":["quiet"],"sha":"d".repeat(40),"state":"none","checks":[],"statuses":[]}));
+    }
+    let executor = executor(&fake);
+    let sink = Sink::default();
+    let context = session(None, vec![]);
+    let ci = |arguments: Value| tool("ci_status", arguments);
+
+    let main = run(&executor, &ci(json!({"repo":PR_REPO,"ref":"main"})), &context, &sink).await.unwrap();
+    assert!(!main.is_error, "{:?}", main.content);
+    assert_eq!(main.content, json!({"repo":PR_REPO,"ref":"main","sha":"b".repeat(40),"state":"success","failing":[],"pending":[],
+        "checks":[{"name":"test","status":"completed","conclusion":"success","url":"https://ci/1","started_at":"2026-12-01T00:00:00Z","completed_at":"2026-12-01T00:05:00Z"}],
+        "statuses":[],"truncated":false}));
+
+    fake.state.lock().unwrap().requests.clear();
+    let pull = run(&executor, &ci(json!({"repo":PR_REPO,"pull_request":7})), &context, &sink).await.unwrap();
+    assert!(!pull.is_error, "{:?}", pull.content);
+    let requests: Vec<String> = fake.state.lock().unwrap().requests.iter().map(|(_, path, _)| path.clone()).collect();
+    assert_eq!(requests, [
+        "/api/v1/github/pull?repo=ethereumdegen%2Fstarkbot-eval-lib&number=7".to_owned(),
+        format!("/api/v1/github/checks?repo=ethereumdegen%2Fstarkbot-eval-lib&ref={}", "a".repeat(40)),
+    ]);
+    assert_eq!(pull.content["pull_request"], json!({"number":7,"title":"Add clamp","state":"open","head_ref":"feature/clamp","head_sha":"a".repeat(40)}));
+    assert_eq!((&pull.content["sha"], &pull.content["state"]), (&json!("a".repeat(40)), &json!("failure")));
+    assert_eq!(pull.content["failing"], json!(["test"]));
+    assert_eq!(pull.content["pending"], json!(["lint", "deploy/preview"]));
+    assert_eq!(pull.content["statuses"], json!([{"context":"deploy/preview","state":"pending","url":"https://deploy/1"}]));
+
+    let quiet = run(&executor, &ci(json!({"repo":PR_REPO,"ref":"quiet"})), &context, &sink).await.unwrap();
+    assert_eq!(quiet.content["state"], "none");
+    assert!(quiet.content["note"].as_str().unwrap().contains("no check runs"));
+    let unknown = run(&executor, &ci(json!({"repo":PR_REPO,"ref":"no-such-branch"})), &context, &sink).await.unwrap_err().to_string();
+    assert!(unknown.contains("no-such-branch") && unknown.contains("could not read the CI status"), "{unknown}");
+    let no_pull = run(&executor, &ci(json!({"repo":PR_REPO,"pull_request":99})), &context, &sink).await.unwrap_err().to_string();
+    assert!(no_pull.contains(&format!("pull request {PR_REPO}#99")) && no_pull.contains("not found"), "{no_pull}");
+    assert!(sink.leases.lock().unwrap().is_empty());
+}
+
+#[test]
+fn github_read_arguments_are_validated_before_dispatch() {
+    let refused = |name: &str, arguments: Value| ToolExecutor::permission(&tool(name, arguments.clone())).err().map(|error| format!("{error:#}"))
+        .unwrap_or_else(|| panic!("{name} accepted {arguments}"));
+    for (name, arguments) in [
+        ("pull_requests", json!({})),
+        ("pull_requests", json!({"repo":"starkbot-eval-lib"})),
+        ("pull_requests", json!({"repo":"a/b/c"})),
+        ("pull_requests", json!({"repo":"a/b","state":"merged"})),
+        ("pull_requests", json!({"repo":"a/b","page":0})),
+        ("pull_requests", json!({"repo":"a/b","head":"has space"})),
+        ("pull_requests", json!({"repo":"a/b","base":"-x"})),
+        ("pull_requests", json!({"repo":"a/b","per_page":100})),
+        ("pull_request_read", json!({"repo":"a/b"})),
+        ("issues", json!({"repo":"a b/c"})),
+        ("issues", json!({"repo":"a/b","state":"opened"})),
+        ("issues", json!({"repo":"a/b","labels":["a,b"]})),
+        ("issues", json!({"repo":"a/b","labels":[" "]})),
+        ("issues", json!({"repo":"a/b","labels":"bug"})),
+        ("issue_read", json!({"repo":"a/b","number":0})),
+        ("issue_read", json!({"repo":"a","number":1})),
+        ("ci_status", json!({"repo":"bad","ref":"main"})),
+        ("ci_status", json!({"repo":"a/b","ref":"-x"})),
+        ("ci_status", json!({"repo":"a/b","pull_request":0})),
+    ] {
+        refused(name, arguments);
+    }
+    assert!(refused("pull_requests", json!({"repo":"a/b","state":"merged"})).contains("open, closed or all"));
+    assert!(refused("issue_read", json!({"repo":"a","number":1})).contains("owner/name"));
+    for arguments in [json!({"repo":"a/b"}), json!({"repo":"a/b","ref":"main","pull_request":1})] {
+        assert!(refused("ci_status", arguments).contains("exactly one of ref"));
+    }
+    for (name, arguments) in [
+        ("pull_requests", json!({"repo":"a/b","state":"all","head":"octocat:feature/x","base":"main","page":2})),
+        ("issues", json!({"repo":"a/b","state":"closed","labels":["good first issue","bug"],"page":3})),
+        ("issue_read", json!({"repo":"a/b","number":12})),
+        ("ci_status", json!({"repo":"a/b","ref":"v1.2.0"})),
+        ("ci_status", json!({"repo":"a/b","pull_request":12})),
+    ] {
+        assert_eq!(ToolExecutor::permission(&tool(name, arguments)).unwrap(), Permission::Read, "{name}");
+    }
 }
 
 #[tokio::test]
@@ -1103,14 +1304,11 @@ async fn unbound_workspace_errors_say_whether_attaching_needs_approval() {
     let sink = Sink::default();
     let mut unattached = session(None, vec![]);
     unattached.bot_workspace = Some(fake.workspace);
-    for name in ["read", "pull_request_read"] {
-        let arguments = if name == "read" { json!({"path":"README.md"}) } else { json!({"repo":"ethereumdegen/reclipr","number":1}) };
-        let attach = run(&executor, &tool(name, arguments.clone()), &unattached, &sink).await.unwrap_err().to_string();
-        assert!(attach.contains("call workspace_create first") && attach.contains("without approval"), "{name}: {attach}");
-        assert!(!attach.contains("requires provisioning approval"), "{attach}");
-        let provision = run(&executor, &tool(name, arguments), &session(None, vec![]), &sink).await.unwrap_err().to_string();
-        assert!(provision.contains("requires provisioning approval"), "{name}: {provision}");
-    }
+    let attach = run(&executor, &tool("read", json!({"path":"README.md"})), &unattached, &sink).await.unwrap_err().to_string();
+    assert!(attach.contains("call workspace_create first") && attach.contains("without approval"), "{attach}");
+    assert!(!attach.contains("requires provisioning approval"), "{attach}");
+    let provision = run(&executor, &tool("read", json!({"path":"README.md"})), &session(None, vec![]), &sink).await.unwrap_err().to_string();
+    assert!(provision.contains("requires provisioning approval"), "{provision}");
     assert!(fake.state.lock().unwrap().requests.is_empty(), "no Buildr request without a workspace");
 }
 

@@ -187,7 +187,7 @@ pub(crate) fn tools_for_run(
     }
     tools
 }
-const PLAN_TOOLS: [&str; 19] = [
+const PLAN_TOOLS: [&str; 23] = [
     "read",
     "glob",
     "grep",
@@ -203,7 +203,11 @@ const PLAN_TOOLS: [&str; 19] = [
     "workspace_create",
     "workspace_wake",
     "repo_clone",
+    "pull_requests",
     "pull_request_read",
+    "issues",
+    "issue_read",
+    "ci_status",
     "todo",
     "task",
     "skill",
@@ -243,6 +247,8 @@ mod tests {
             "Release lease on that checkout on the bot's page",
             "never send the user to Buildr",
             "read it with pull_request_read",
+            "answer questions about pull requests, issues and CI directly with pull_requests, pull_request_read, issues, issue_read and ci_status",
+            "never say you cannot list or read them",
             "post exactly one pull_request_review",
             "Never invent issues",
             "idle holders never block",
@@ -264,7 +270,8 @@ mod tests {
         use starkbot_core::{Permission, SessionMode};
         let names = |mode| -> Vec<String> { super::tools_for_run(true, mode).into_iter().map(|tool| tool.name).collect() };
         let plan = names(SessionMode::Plan);
-        for kept in ["read", "glob", "grep", "git", "workspace_status", "workspace_create", "workspace_wake", "repo_clone", "todo", "task", "skill", "propose_plan", "pull_request_read"] {
+        for kept in ["read", "glob", "grep", "git", "workspace_status", "workspace_create", "workspace_wake", "repo_clone", "todo", "task", "skill", "propose_plan",
+            "pull_requests", "pull_request_read", "issues", "issue_read", "ci_status"] {
             assert!(plan.iter().any(|name| name == kept), "plan mode keeps {kept}");
         }
         for dropped in ["write", "edit", "bash", "build", "test", "serve", "serve_stop", "preview", "expose", "fetch", "render", "publish_repository", "publication_snapshot", "workspace_hibernate", "pull_request", "pull_request_review", "secrets_list"] {
@@ -277,5 +284,8 @@ mod tests {
         assert!(!no_remote.iter().any(|name| name == "write" || name == "secrets_list") && no_remote.iter().any(|name| name == "skill"));
         assert!(super::plan_allows("propose_plan", &Permission::PlanApproval) && super::plan_allows("repo_clone", &Permission::Write));
         assert!(super::plan_allows("read", &Permission::Read) && !super::plan_allows("write", &Permission::Write) && !super::plan_allows("git", &Permission::Write));
+        for github in ["pull_requests", "pull_request_read", "issues", "issue_read", "ci_status"] {
+            assert!(super::plan_allows(github, &Permission::Read), "plan mode allows {github}");
+        }
     }
 }

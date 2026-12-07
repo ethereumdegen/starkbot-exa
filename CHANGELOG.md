@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Agent: answer GitHub questions about pull requests, issues and CI
+
+- Asked "is there a PR on language-tutor?", the agent replied it could only read a pull request given its number. New read-only tools answer such questions directly through Buildr's installation-scoped GitHub routes (installation token, read scope): `pull_requests {repo, state?, head?, base?, page?}` (`GET /api/v1/github/pulls`), `issues {repo, state?, labels?, page?}` (`GET /api/v1/github/issues`, pull requests excluded), `issue_read {repo, number}` (`GET /api/v1/github/issue`) and `ci_status {repo, ref?, pull_request?}` (`GET /api/v1/github/checks`; with `pull_request`, its head SHA is resolved first). Listings are newest first, 30 per page, with `has_more` and a note naming the next page or saying the repository has none in that state.
+- `pull_request_read` now uses `GET /api/v1/github/pull` instead of the workspace-scoped `GET /workspaces/{id}/pull-request`, so it works before any `workspace_create` (it used to fail without a bound workspace).
+- All five are Read permission: no workspace, clone, approval or lease; available in plan mode and not fenced by an unresolved publication. The run instructions tell the agent to answer questions about pull requests, issues and CI with them and never claim it cannot list them.
+- New eval suite `evals/suites/github-awareness.json` (open PRs, a PR found by description, open bug issues, CI on `main`; no workspace). Before these tools it failed 0/4 live: the bot said it couldn't list PRs or read issues and CI. The sandbox app fixture gets a `cargo test` workflow and `reset.sh` keeps one open `bug` issue. [docs/eval-loop.md](docs/eval-loop.md) describes the eval-driven fix loop.
+- Needs Buildr's GitHub App to have read access to Issues, Checks and Commit statuses, accepted on the installation; until then issues and CI answers report the missing permission.
+
+### Bots can be created with an API key
+
+- `POST /api/v3/bots` accepts control and admin API keys as well as browser sessions (members and admins; read keys get 403). `starkbot bot create NAME [--color]` uses it. The desktop app still sends bot creation to the browser.
+
 ### Removed the ChatGPT plan connection; OpenAI and Anthropic use API keys
 
 - The ChatGPT plan connection is gone: **Continue with ChatGPT**, `POST /api/v3/integrations/chatgpt/start` and `…/complete`, the `chatgpt` connection kind and session provider, the composer's **Using ChatGPT plan** hint and the welcome dialog. Bots think with an OpenAI or Anthropic API key; new sessions default to OpenAI `gpt-6-luna` again and `GET /api/v3/models` lists only the curated OpenAI and Anthropic models.

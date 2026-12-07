@@ -893,6 +893,7 @@ impl Runtime for RunRuntime {
             && !matches!(
                 call.name.as_str(),
                 "publish_repository" | "github_installations" | "github_repos" | "buildr_workspaces" | "repo_list" | "workspace_status" | "workspace_wake" | "buildr_limits"
+                    | "pull_requests" | "pull_request_read" | "issues" | "issue_read" | "ci_status"
             )
         {
             tx.commit().await?;

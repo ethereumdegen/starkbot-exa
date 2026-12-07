@@ -48,10 +48,17 @@ pub struct SimState {
     pub pull_request_faults: Vec<PullRequestFault>,
     /// Make `git op=pull` fail (exit 1) with this message, as a network error would.
     pub pull_failure: Option<String>,
-    /// GitHub pull requests readable through `GET /workspaces/{id}/pull-request`, in
-    /// Buildr's response shape plus `repo` (`owner/name`). Only repositories listed in
-    /// `github` are reachable; files' patches define the commentable lines.
+    /// GitHub pull requests readable through `GET /github/pull` (and listed by
+    /// `GET /github/pulls`, newest number first), in Buildr's response shape plus `repo`
+    /// (`owner/name`). Only repositories listed in `github` are reachable; files' patches
+    /// define the commentable lines.
     pub github_pulls: Vec<Value>,
+    /// GitHub issues readable through `GET /github/issue` (and listed by
+    /// `GET /github/issues`), in Buildr's response shape plus `repo`.
+    pub github_issues: Vec<Value>,
+    /// CI of commits served by `GET /github/checks`: Buildr's response shape without
+    /// `ref`, plus `repo` and `refs` (branch/tag names resolving to its `sha`).
+    pub github_checks: Vec<Value>,
     /// Reviews posted by `POST /workspaces/{id}/pull-request/review`, as received
     /// plus their `id`.
     pub reviews: Vec<Value>,
@@ -122,6 +129,8 @@ impl FakeBuildr {
             pull_request_faults: Vec::new(),
             pull_failure: None,
             github_pulls: Vec::new(),
+            github_issues: Vec::new(),
+            github_checks: Vec::new(),
             reviews: Vec::new(),
             runs: Vec::new(),
             exec_faults: Vec::new(),
@@ -472,7 +481,7 @@ async fn serve(mut socket: TcpStream, workspace: Uuid, state: Arc<Mutex<SimState
                 .await;
             return;
         }
-        None if method == "GET" && path.starts_with(&format!("{base}/pull-request?")) => match read_pull(&state, &path) {
+        None if method == "GET" && path.starts_with("/api/v1/github/") => match github_read(&state, &path) {
             Ok(value) => ("200 OK", value.to_string()),
             Err((status, message)) => (status, json!({"error":message}).to_string()),
         },
@@ -523,28 +532,105 @@ fn pull_request(state: &Mutex<SimState>, body: &Value) -> Result<Value, (&'stati
     Ok(pr)
 }
 
-/// The reachable pull request `repo`#`number`: 403 for a repository outside the
-/// installations' listing, 404 for an unknown number.
-fn find_pull(s: &SimState, repo: &str, number: u64) -> Result<Value, (&'static str, String)> {
+/// Whether `repo` is in the installations' listing (`github`).
+fn reachable(s: &SimState, repo: &str) -> Result<(), (&'static str, String)> {
     let reachable = s.github["repos"].as_array().into_iter().flatten()
         .any(|r| r["full_name"].as_str().is_some_and(|name| name.eq_ignore_ascii_case(repo)));
     if !reachable {
-        return Err(("403 Forbidden", format!("{repo} is not accessible to this workspace's GitHub installation")));
+        return Err(("403 Forbidden", format!("{repo} is not accessible to any of your GitHub installations")));
     }
-    let mut pull = s.github_pulls.iter()
-        .find(|pr| pr["repo"].as_str().is_some_and(|r| r.eq_ignore_ascii_case(repo)) && pr["number"] == number)
-        .cloned()
-        .ok_or(("404 Not Found", format!("pull request {repo}#{number} not found")))?;
-    pull.as_object_mut().unwrap().remove("repo");
-    Ok(pull)
+    Ok(())
 }
 
-fn read_pull(state: &Mutex<SimState>, path: &str) -> Result<Value, (&'static str, String)> {
+/// The entries of `records` belonging to `repo`, without their `repo` field.
+fn of_repo(records: &[Value], repo: &str) -> Vec<Value> {
+    records.iter()
+        .filter(|record| record["repo"].as_str().is_some_and(|r| r.eq_ignore_ascii_case(repo)))
+        .map(|record| {
+            let mut record = record.clone();
+            record.as_object_mut().unwrap().remove("repo");
+            record
+        })
+        .collect()
+}
+
+/// The reachable pull request `repo`#`number`: 403 for a repository outside the
+/// installations' listing, 404 for an unknown number.
+fn find_pull(s: &SimState, repo: &str, number: u64) -> Result<Value, (&'static str, String)> {
+    reachable(s, repo)?;
+    of_repo(&s.github_pulls, repo).into_iter().find(|pr| pr["number"] == number)
+        .ok_or(("404 Not Found", format!("pull request {repo}#{number} not found")))
+}
+
+/// Query parameter `name` of `path`.
+fn query_param(path: &str, name: &str) -> Option<String> {
     let url = reqwest::Url::parse(&format!("http://sim{path}")).unwrap();
-    let param = |name: &str| url.query_pairs().find(|(key, _)| key == name).map(|(_, value)| value.into_owned());
+    url.query_pairs().find(|(key, _)| key == name).map(|(_, value)| value.into_owned())
+}
+
+/// Buildr's installation-scoped GitHub reads: `pulls`, `pull`, `issues`, `issue` and
+/// `checks` of a reachable `repo`. Listings are newest (highest number) first, paged by
+/// `page`/`per_page` (default 30, max 50) with `has_more`.
+fn github_read(state: &Mutex<SimState>, path: &str) -> Result<Value, (&'static str, String)> {
+    let route = path["/api/v1/github/".len()..].split('?').next().unwrap_or_default();
+    let s = state.lock().unwrap();
+    let param = |name: &str| query_param(path, name);
     let repo = param("repo").ok_or(("400 Bad Request", "repo is required".to_owned()))?;
-    let number = param("number").and_then(|n| n.parse().ok()).ok_or(("400 Bad Request", "number is required".to_owned()))?;
-    find_pull(&state.lock().unwrap(), &repo, number)
+    reachable(&s, &repo)?;
+    let number = || param("number").and_then(|n| n.parse::<u64>().ok()).ok_or(("400 Bad Request", "number is required".to_owned()));
+    let state_filter = param("state").unwrap_or_else(|| "open".into());
+    if !matches!(state_filter.as_str(), "open" | "closed" | "all") {
+        return Err(("400 Bad Request", "state must be open, closed or all".into()));
+    }
+    let page_of = |mut items: Vec<Value>| -> Result<Value, (&'static str, String)> {
+        let page: usize = param("page").map_or(Ok(1), |p| p.parse()).map_err(|_| ("400 Bad Request", "invalid page".to_owned()))?;
+        let per_page = param("per_page").map_or(Ok(30), |p| p.parse::<usize>()).map_err(|_| ("400 Bad Request", "invalid per_page".to_owned()))?.min(50);
+        items.sort_by_key(|item| std::cmp::Reverse(item["number"].as_u64()));
+        let start = page.max(1).saturating_sub(1) * per_page;
+        let has_more = items.len() > start + per_page;
+        Ok(json!({"items":items.into_iter().skip(start).take(per_page).collect::<Vec<_>>(),"page":page,"has_more":has_more}))
+    };
+    let state_matches = |item: &Value| state_filter == "all" || item["state"] == state_filter.as_str();
+    match route {
+        "pull" => find_pull(&s, &repo, number()?),
+        "pulls" => {
+            let (head, base) = (param("head"), param("base"));
+            page_of(of_repo(&s.github_pulls, &repo).into_iter()
+                .filter(|pr| state_matches(pr)
+                    && head.as_deref().is_none_or(|head| pr["head"]["ref"] == head)
+                    && base.as_deref().is_none_or(|base| pr["base"]["ref"] == base))
+                .map(|pr| json!({"number":pr["number"],"title":pr["title"],"state":pr["state"],"draft":pr["draft"],"merged":pr["merged"],
+                    "author":pr["author"],"head":{"ref":pr["head"]["ref"],"sha":pr["head"]["sha"]},"base":{"ref":pr["base"]["ref"]},
+                    "created_at":pr["created_at"],"updated_at":pr["updated_at"],"merged_at":pr["merged_at"],"url":pr["url"]}))
+                .collect())
+        }
+        "issue" => {
+            let number = number()?;
+            of_repo(&s.github_issues, &repo).into_iter().find(|issue| issue["number"] == number)
+                .ok_or(("404 Not Found", format!("issue {repo}#{number} not found")))
+        }
+        "issues" => {
+            let labels: Vec<String> = param("labels").map(|l| l.split(',').map(str::to_owned).collect()).unwrap_or_default();
+            page_of(of_repo(&s.github_issues, &repo).into_iter()
+                .filter(|issue| state_matches(issue)
+                    && labels.iter().all(|label| issue["labels"].as_array().into_iter().flatten().any(|l| l == label.as_str())))
+                .map(|issue| json!({"number":issue["number"],"title":issue["title"],"state":issue["state"],"author":issue["author"],
+                    "labels":issue["labels"],"comments":issue["comments"].as_array().map_or(0, Vec::len),
+                    "created_at":issue["created_at"],"updated_at":issue["updated_at"],"url":issue["url"]}))
+                .collect())
+        }
+        "checks" => {
+            let git_ref = param("ref").ok_or(("400 Bad Request", "ref is required".to_owned()))?;
+            let mut ci = of_repo(&s.github_checks, &repo).into_iter()
+                .find(|ci| ci["sha"] == git_ref.as_str() || ci["refs"].as_array().into_iter().flatten().any(|r| r == git_ref.as_str()))
+                .ok_or(("404 Not Found", format!("no commit found for ref {git_ref} in {repo}")))?;
+            let ci_object = ci.as_object_mut().unwrap();
+            ci_object.remove("refs");
+            ci_object.insert("ref".into(), json!(git_ref));
+            Ok(ci)
+        }
+        _ => Err(("404 Not Found", "not found".into())),
+    }
 }
 
 /// Head-side line numbers a unified-diff `patch` shows (added and context lines).

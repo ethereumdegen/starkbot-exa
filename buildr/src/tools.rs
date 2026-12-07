@@ -241,12 +241,40 @@ struct PullRequest {
     #[serde(default)]
     draft: bool,
 }
-/// A pull request of a repository reachable through the user's GitHub installations.
+/// A pull request or issue of a repository reachable through the user's GitHub installations.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct PullRequestRead {
     repo: String,
     number: u64,
+}
+/// Pull requests of a reachable repository, filtered by state and head/base branch.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PullRequests {
+    repo: String,
+    state: Option<String>,
+    head: Option<String>,
+    base: Option<String>,
+    page: Option<u32>,
+}
+/// Issues (not pull requests) of a reachable repository.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Issues {
+    repo: String,
+    state: Option<String>,
+    labels: Option<Vec<String>>,
+    page: Option<u32>,
+}
+/// CI of a branch/tag/SHA, or of a pull request's head commit: exactly one of the two.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct CiStatus {
+    repo: String,
+    #[serde(rename = "ref")]
+    git_ref: Option<String>,
+    pull_request: Option<u64>,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -405,13 +433,35 @@ fn repo_selector(value: Option<&str>) -> Result<()> {
     }
     Ok(())
 }
-/// `owner/name` and number of a pull request (the repository need not be cloned).
+/// `owner/name` and number of a pull request or issue (the repository need not be cloned).
 fn pull_request_ref(repo: &str, number: u64) -> Result<()> {
+    github_repo(repo)?;
+    if number == 0 || number > u64::from(u32::MAX) {
+        bail!("number must be a pull request or issue number");
+    }
+    Ok(())
+}
+/// A GitHub `owner/name` the user's installations may reach (no checkout needed).
+fn github_repo(repo: &str) -> Result<()> {
     if !valid_repo(repo) {
         bail!("repo must be a GitHub owner/name as listed by github_repos, e.g. octocat/hello-world");
     }
-    if number == 0 || number > u64::from(u32::MAX) {
-        bail!("number must be a pull request number");
+    Ok(())
+}
+/// Filters of the GitHub listings: `state` (open, closed or all) and a 1-based `page`.
+fn listing_filters(state: Option<&str>, page: Option<u32>) -> Result<()> {
+    if state.is_some_and(|state| !matches!(state, "open" | "closed" | "all")) {
+        bail!("state must be open, closed or all");
+    }
+    if page.is_some_and(|page| page == 0 || page > 1000) {
+        bail!("page must be 1..1000");
+    }
+    Ok(())
+}
+/// A branch, tag or SHA named to GitHub (`head` may be `owner:branch`).
+fn github_ref(value: &str, field: &str) -> Result<()> {
+    if safe_branch(&json!(value)).is_none() {
+        bail!("{field} must be a branch, tag or commit SHA");
     }
     Ok(())
 }
@@ -1189,6 +1239,76 @@ impl ToolExecutor {
             "truncated": all.len() > MAX_LISTED_WORKSPACES,
         }))
     }
+    /// The read-only GitHub tools (`pull_requests`, `pull_request_read`, `issues`,
+    /// `issue_read`, `ci_status`), answered by Buildr's installation-scoped routes with the
+    /// GitHub App's installation token: no workspace, checkout or lease is involved.
+    async fn github_read(&self, call: &ToolCall) -> Result<Value> {
+        let failed = |what: String| {
+            move |error: anyhow::Error| {
+                let message = format!("could not read {what}: {error}");
+                error.context(message)
+            }
+        };
+        Ok(match call.name.as_str() {
+            "pull_requests" => {
+                let a: PullRequests = parse(call)?;
+                let listing = self
+                    .client
+                    .pull_requests(&a.repo, a.state.as_deref(), a.head.as_deref(), a.base.as_deref(), a.page)
+                    .await
+                    .map_err(failed(format!("the pull requests of {}", a.repo)))?;
+                github_listing(&a.repo, a.state.as_deref(), "pull_requests", &listing, |pr| {
+                    json!({"number":pr["number"],"title":clip(&pr["title"], 300, &mut false),"state":pr["state"],"draft":pr["draft"],
+                        "merged":pr["merged"],"author":pr["author"],"head":pr["head"]["ref"],"head_sha":pr["head"]["sha"],"base":pr["base"]["ref"],
+                        "created_at":pr["created_at"],"updated_at":pr["updated_at"],"merged_at":pr["merged_at"],"url":pr["url"]})
+                })?
+            }
+            "pull_request_read" => {
+                let a: PullRequestRead = parse(call)?;
+                let pr = self.client.pull_request(&a.repo, a.number).await.map_err(failed(format!("pull request {}#{}", a.repo, a.number)))?;
+                pull_request_view(&a.repo, &pr)
+            }
+            "issues" => {
+                let a: Issues = parse(call)?;
+                let labels = a.labels.as_ref().map(|labels| labels.join(","));
+                let listing = self
+                    .client
+                    .issues(&a.repo, a.state.as_deref(), labels.as_deref(), a.page)
+                    .await
+                    .map_err(failed(format!("the issues of {}", a.repo)))?;
+                github_listing(&a.repo, a.state.as_deref(), "issues", &listing, |issue| {
+                    json!({"number":issue["number"],"title":clip(&issue["title"], 300, &mut false),"state":issue["state"],"author":issue["author"],
+                        "labels":issue["labels"],"comments":issue["comments"],"created_at":issue["created_at"],"updated_at":issue["updated_at"],"url":issue["url"]})
+                })?
+            }
+            "issue_read" => {
+                let a: PullRequestRead = parse(call)?;
+                let issue = self.client.issue(&a.repo, a.number).await.map_err(failed(format!("issue {}#{}", a.repo, a.number)))?;
+                issue_view(&a.repo, &issue)
+            }
+            "ci_status" => {
+                let a: CiStatus = parse(call)?;
+                let (git_ref, pull_request) = match (a.git_ref, a.pull_request) {
+                    (Some(git_ref), None) => (git_ref, None),
+                    (None, Some(number)) => {
+                        // CI runs on the pull request's head commit.
+                        let pr = self.client.pull_request(&a.repo, number).await.map_err(failed(format!("pull request {}#{number}", a.repo)))?;
+                        let sha = pr["head"]["sha"]
+                            .as_str()
+                            .filter(|sha| !sha.is_empty())
+                            .with_context(|| format!("Buildr returned pull request {}#{number} without a head SHA", a.repo))?
+                            .to_owned();
+                        let summary = json!({"number":number,"title":pr["title"],"state":pr["state"],"head_ref":pr["head"]["ref"],"head_sha":sha});
+                        (sha, Some(summary))
+                    }
+                    _ => bail!("ci_status needs exactly one of ref (branch, tag or SHA) or pull_request (number)"),
+                };
+                let checks = self.client.checks(&a.repo, &git_ref).await.map_err(failed(format!("the CI status of {}@{git_ref}", a.repo)))?;
+                ci_status_view(&a.repo, &checks, pull_request)?
+            }
+            name => bail!("{name} is not a GitHub read tool"),
+        })
+    }
     /// The permission `call` needs in its resolved `context`, used for the policy and
     /// exact-action approval decision. `workspace_create` attaching to the bot's existing
     /// workspace (decided by `context.bot_workspace`, never by arguments) provisions and
@@ -1393,10 +1513,42 @@ impl ToolExecutor {
                 // Creates a public artifact on GitHub, like push.
                 Permission::Publish
             }
-            "pull_request_read" => {
+            // GitHub reads through Buildr's installation-scoped routes: no workspace,
+            // checkout or lease.
+            "pull_request_read" | "issue_read" => {
                 let a: PullRequestRead = parse(call)?;
                 pull_request_ref(&a.repo, a.number)?;
-                // Reads GitHub through Buildr; never touches a checkout or its lease.
+                Permission::Read
+            }
+            "pull_requests" => {
+                let a: PullRequests = parse(call)?;
+                github_repo(&a.repo)?;
+                listing_filters(a.state.as_deref(), a.page)?;
+                for (value, field) in [(&a.head, "head"), (&a.base, "base")] {
+                    if let Some(value) = value {
+                        github_ref(value, field)?;
+                    }
+                }
+                Permission::Read
+            }
+            "issues" => {
+                let a: Issues = parse(call)?;
+                github_repo(&a.repo)?;
+                listing_filters(a.state.as_deref(), a.page)?;
+                let labels = a.labels.as_deref().unwrap_or_default();
+                if labels.len() > 10 || labels.iter().any(|label| label.trim().is_empty() || label.len() > 100 || label.contains([',', '\0'])) {
+                    bail!("labels must be at most 10 label names, each non-empty and without commas");
+                }
+                Permission::Read
+            }
+            "ci_status" => {
+                let a: CiStatus = parse(call)?;
+                github_repo(&a.repo)?;
+                match (&a.git_ref, a.pull_request) {
+                    (Some(git_ref), None) => github_ref(git_ref, "ref")?,
+                    (None, Some(number)) => pull_request_ref(&a.repo, number)?,
+                    _ => bail!("ci_status needs exactly one of ref (branch, tag or SHA) or pull_request (number)"),
+                }
                 Permission::Read
             }
             "pull_request_review" => {
@@ -1630,6 +1782,10 @@ impl ToolExecutor {
         }
         if call.name == "buildr_workspaces" {
             let result = self.buildr_workspaces(context).await?;
+            return self.finish(call, context.workspace_id, ToolResult::success(result), sink).await;
+        }
+        if matches!(call.name.as_str(), "pull_requests" | "pull_request_read" | "issues" | "issue_read" | "ci_status") {
+            let result = self.github_read(call).await?;
             return self.finish(call, context.workspace_id, ToolResult::success(result), sink).await;
         }
         if call.name == "repo_list" {
@@ -2051,14 +2207,6 @@ impl ToolExecutor {
                     result["local_check"] = json!(format!("skipped: the workspace is not running (hibernated), so local commits were not inspected; the pull request proposes what is pushed to {branch}"));
                 }
                 result
-            }
-            "pull_request_read" => {
-                let a: PullRequestRead = parse(call)?;
-                let pr = self.client.pull_request(id, &a.repo, a.number).await.map_err(|error| {
-                    let message = format!("could not read pull request {}#{}: {error}", a.repo, a.number);
-                    error.context(message)
-                })?;
-                pull_request_view(&a.repo, &pr)
             }
             "pull_request_review" => {
                 let a: PullRequestReview = parse(call)?;
@@ -2696,6 +2844,9 @@ impl ToolExecutor {
         let hash = json!({"type":"string","description":"Full lowercase SHA256 returned by read; 'missing' only when creating a new file."});
         let path = json!({"type":"string","description":"Checkout-relative path; no absolute paths, parent traversal, symlinks, or .git."});
         let repo = json!({"type":"string","description":"Checkout to act in: owner/name or its dir from repo_clone/repo_list (app = the workspace's own directory). Optional when the workspace has exactly one cloned repository, or none (then app). Mutating a checkout (write, edit, bash, build, test, serve, git commit/pull/push) takes its working-tree lease, refused while another session holds it with uncommitted changes."});
+        let github = json!({"type":"string","description":"GitHub owner/name, e.g. from github_repos; it need not be cloned."});
+        let state = json!({"type":"string","enum":["open","closed","all"],"default":"open"});
+        let page = json!({"type":"integer","minimum":1,"maximum":1000,"default":1,"description":"Page of 30, newest first; call again with the next page while has_more is true."});
         let secrets = json!({"type":"array","maxItems":crate::env::MAX_ENTRIES,"uniqueItems":true,
             "items":{"type":"string","pattern":"^[A-Z_][A-Z0-9_]{0,63}$"},
             "description":"Names from secrets_list to inject as environment variables of the same name. Any call with secrets waits for the user's exact approval; values never reach you and are redacted from output."});
@@ -2728,7 +2879,16 @@ impl ToolExecutor {
                 "limit":{"type":"integer","minimum":1,"maximum":50},"rev":{"type":"string","description":"Revision for show, e.g. HEAD, HEAD~1 or a SHA."},"repo":repo}), &["op"]),
             definition("pull_request", json!({"repo":repo,"title":{"type":"string","description":"One-line title."},"body":{"type":"string","description":"Markdown description: what changed and why."},
                 "base":{"type":"string","description":"Branch to merge into, only when the user names one; omitted, it is the checkout's recorded default branch."},"draft":{"type":"boolean"}}), &["repo", "title"]),
-            definition("pull_request_read", json!({"repo":{"type":"string","description":"GitHub owner/name, e.g. from github_repos."},"number":{"type":"integer","minimum":1}}), &["repo", "number"]),
+            definition("pull_requests", json!({"repo":github,"state":state,
+                "head":{"type":"string","description":"Only pull requests from this branch (owner:branch for a fork)."},
+                "base":{"type":"string","description":"Only pull requests into this branch."},"page":page}), &["repo"]),
+            definition("pull_request_read", json!({"repo":github,"number":{"type":"integer","minimum":1}}), &["repo", "number"]),
+            definition("issues", json!({"repo":github,"state":state,
+                "labels":{"type":"array","maxItems":10,"items":{"type":"string"},"description":"Only issues carrying all of these labels."},"page":page}), &["repo"]),
+            definition("issue_read", json!({"repo":github,"number":{"type":"integer","minimum":1}}), &["repo", "number"]),
+            definition("ci_status", json!({"repo":github,
+                "ref":{"type":"string","description":"Branch, tag or commit SHA. Give exactly one of ref or pull_request."},
+                "pull_request":{"type":"integer","minimum":1,"description":"Pull request number: its head commit is checked."}}), &["repo"]),
             definition("pull_request_review", json!({"repo":{"type":"string","description":"GitHub owner/name of the pull request's repository."},"number":{"type":"integer","minimum":1},
                 "body":{"type":"string","description":"Review summary in Markdown, including what was verified."},
                 "comments":{"type":"array","maxItems":30,"items":{"type":"object","properties":{
@@ -2898,4 +3058,96 @@ fn pull_request_view(repo: &str, pr: &Value) -> Value {
         view["note"] = json!(format!("{}; read the full change from a checkout (repo_clone, then git show/diff or read).", capped.join("; ")));
     }
     view
+}
+/// Model view of one page of Buildr's pull request or issue listing (`{items, page,
+/// has_more}`, newest first): each item mapped by `item` under `key`, with `has_more`
+/// and a note naming the next page, or what an empty page means.
+fn github_listing(repo: &str, state: Option<&str>, key: &str, listing: &Value, item: impl Fn(&Value) -> Value) -> Result<Value> {
+    let items = listing["items"].as_array().with_context(|| format!("invalid Buildr {key} listing"))?;
+    let state = state.unwrap_or("open");
+    let page = listing["page"].as_u64().unwrap_or(1);
+    let has_more = listing["has_more"] == true;
+    let mut view = json!({"repo":repo,"state":state,"page":page,"count":items.len(),"has_more":has_more,
+        key:items.iter().map(item).collect::<Vec<_>>()});
+    let kind = key.replace('_', " ");
+    if has_more {
+        view["note"] = json!(format!("more {state} {kind} exist: call again with page {}", page + 1));
+    } else if items.is_empty() && page == 1 {
+        let hint = if state == "all" { "" } else { " (state \"all\" includes the others)" };
+        view["note"] = json!(format!("{repo} has no {state} {kind}{hint}"));
+    }
+    Ok(view)
+}
+
+/// Bytes kept of each `issue_read` comment, keeping 50 comments and a 20000-byte body
+/// under the 128 KiB tool-result bound.
+const ISSUE_COMMENT_BYTES: usize = 1500;
+/// Model view of Buildr's issue: metadata, the body (Buildr caps 20000 characters,
+/// clipped here to 20000 bytes) and the newest 50 comments (each clipped to
+/// [`ISSUE_COMMENT_BYTES`]); any cap sets `truncated` with a `note`.
+fn issue_view(repo: &str, issue: &Value) -> Value {
+    let mut clipped = false;
+    let comments: Vec<Value> = issue["comments"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(50)
+        .map(|c| json!({"author":c["author"],"created_at":c["created_at"],"body":clip(&c["body"], ISSUE_COMMENT_BYTES, &mut clipped)}))
+        .collect();
+    let mut view = json!({
+        "repo":repo,"number":issue["number"],"title":clip(&issue["title"], 512, &mut clipped),"state":issue["state"],
+        "author":issue["author"],"labels":issue["labels"],"url":issue["url"],"created_at":issue["created_at"],
+        "updated_at":issue["updated_at"],"closed_at":issue["closed_at"],"body":clip(&issue["body"], 20_000, &mut clipped),
+        "comments":comments,
+    });
+    let mut capped = Vec::new();
+    if issue["truncated"] == true {
+        capped.push("Buildr capped the body at 20000 characters and kept the newest 50 comments");
+    }
+    if clipped {
+        capped.push("long title/body/comment text was clipped");
+    }
+    view["truncated"] = json!(!capped.is_empty());
+    if !capped.is_empty() {
+        view["note"] = json!(format!("{}; the full text is at url.", capped.join("; ")));
+    }
+    view
+}
+
+/// Check runs and commit statuses listed in a `ci_status` result.
+const MAX_CI_ENTRIES: usize = 100;
+/// Model view of Buildr's CI summary of a commit: the overall `state`, the failing and
+/// pending check/status names first, then the check runs and statuses (each list at
+/// most [`MAX_CI_ENTRIES`], setting `truncated`). `pull_request` names the pull request
+/// whose head commit was checked.
+fn ci_status_view(repo: &str, ci: &Value, pull_request: Option<Value>) -> Result<Value> {
+    let state = ci["state"].as_str().context("invalid Buildr CI status response")?;
+    let checks = ci["checks"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let statuses = ci["statuses"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let failing: Vec<&Value> = checks
+        .iter()
+        .filter(|c| matches!(c["conclusion"].as_str(), Some("failure" | "timed_out" | "cancelled" | "action_required" | "startup_failure")))
+        .map(|c| &c["name"])
+        .chain(statuses.iter().filter(|s| matches!(s["state"].as_str(), Some("failure" | "error"))).map(|s| &s["context"]))
+        .collect();
+    let pending: Vec<&Value> = checks
+        .iter()
+        .filter(|c| c["status"].as_str().is_some_and(|status| status != "completed"))
+        .map(|c| &c["name"])
+        .chain(statuses.iter().filter(|s| s["state"] == "pending").map(|s| &s["context"]))
+        .collect();
+    let mut view = json!({
+        "repo":repo,"ref":ci["ref"],"sha":ci["sha"],"state":state,"failing":failing,"pending":pending,
+        "checks":checks.iter().take(MAX_CI_ENTRIES).map(|c| json!({"name":c["name"],"status":c["status"],"conclusion":c["conclusion"],
+            "url":c["url"],"started_at":c["started_at"],"completed_at":c["completed_at"]})).collect::<Vec<_>>(),
+        "statuses":statuses.iter().take(MAX_CI_ENTRIES).map(|s| json!({"context":s["context"],"state":s["state"],"url":s["url"]})).collect::<Vec<_>>(),
+        "truncated":checks.len() > MAX_CI_ENTRIES || statuses.len() > MAX_CI_ENTRIES,
+    });
+    if let Some(pull_request) = pull_request {
+        view["pull_request"] = pull_request;
+    }
+    if state == "none" {
+        view["note"] = json!("no check runs or commit statuses are reported for this commit");
+    }
+    Ok(view)
 }

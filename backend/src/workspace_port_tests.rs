@@ -764,3 +764,40 @@ async fn reading_a_pull_request_needs_no_approval_and_a_review_posts_exactly_wha
     assert_eq!(reviews.len(), 1);
     assert_eq!((&reviews[0]["body"], &reviews[0]["comments"], &reviews[0]["event"]), (&json!("One bug; verified by reading src/lib.rs."), &comments, &json!("COMMENT")));
 }
+
+#[tokio::test]
+async fn github_reads_complete_without_a_workspace_or_approval() {
+    let x = Exec::new().await;
+    {
+        let mut s = x.fake.state.lock().unwrap();
+        s.github = json!({"installation_id":2,"installations":[],"repos":[{"full_name":PULL_REPO,"private":false,"installation_id":2,"account_login":"ethereumdegen","default_branch":"main"}]});
+        s.github_pulls.push(json!({"repo":PULL_REPO,"number":3,"title":"Add clamp","body":"","state":"open","draft":false,"merged":false,"author":"octocat",
+            "url":format!("https://github.com/{PULL_REPO}/pull/3"),"head":{"ref":"feature/clamp","sha":"a".repeat(40)},"base":{"ref":"main","sha":"b".repeat(40)},
+            "files":[],"comments":[],"truncated":false}));
+        s.github_issues.push(json!({"repo":PULL_REPO,"number":2,"title":"Clamp is wrong","state":"open","author":"bob","labels":["bug"],"body":"swapped",
+            "url":format!("https://github.com/{PULL_REPO}/issues/2"),"comments":[],"truncated":false}));
+        s.github_checks.push(json!({"repo":PULL_REPO,"refs":["feature/clamp"],"sha":"a".repeat(40),"state":"success",
+            "checks":[{"name":"test","status":"completed","conclusion":"success"}],"statuses":[]}));
+    }
+    // A fresh session: no workspace attached and the bot has none.
+    let session = x.session(Policy::requested()).await;
+    let (runtime, run) = x.runtime(session).await;
+    for (id, name, arguments) in [
+        ("p", "pull_requests", json!({"repo":PULL_REPO})),
+        ("r", "pull_request_read", json!({"repo":PULL_REPO,"number":3})),
+        ("i", "issues", json!({"repo":PULL_REPO})),
+        ("ir", "issue_read", json!({"repo":PULL_REPO,"number":2})),
+        ("c", "ci_status", json!({"repo":PULL_REPO,"pull_request":3})),
+    ] {
+        let read = completed(&runtime, id, name, arguments).await;
+        assert!(!read.is_error, "{name}: {:?}", read.content);
+    }
+    let listed = x.invocation(run, "p").await.1;
+    assert_eq!(listed["content"]["pull_requests"][0]["number"], 3, "{listed}");
+    assert_eq!(x.invocation(run, "c").await.1["content"]["state"], "success");
+    assert_eq!(x.count("SELECT count(*) FROM approvals WHERE run_id=$1", run).await, 0);
+    assert_eq!(x.count("SELECT count(*) FROM sessions WHERE id=$1 AND workspace_id IS NOT NULL", session).await, 0, "nothing was attached");
+    assert_eq!(x.f.count("SELECT count(*) FROM bot_workspaces").await, 0, "nothing was provisioned");
+    let requests = x.fake.state.lock().unwrap().requests.clone();
+    assert!(requests.iter().all(|(method, path, _)| method == "GET" && path.starts_with("/api/v1/github/")), "{requests:?}");
+}

@@ -459,18 +459,53 @@ impl BuildrClient {
         }
         Ok(data)
     }
-    /// Pull request `number` of `repo` (`owner/name`, reachable through the workspace's
-    /// GitHub installation; it need not be cloned): metadata, `files` with patches
-    /// (Buildr caps 100 files and 20000 characters per patch, setting `truncated`) and
-    /// the newest 50 issue and review `comments`. Read-only; HTTP 404 when it does not exist.
-    pub async fn pull_request(&self, id: Uuid, repo: &str, number: u64) -> Result<Value> {
+    /// `GET /api/v1/github/<route>` with `params` as the query string: Buildr's
+    /// installation-scoped GitHub reads (no workspace). The repository must be reachable
+    /// through one of the caller's installations (HTTP 403 otherwise). Read-only.
+    async fn github_read(&self, route: &str, params: &[(&str, &str)]) -> Result<Value> {
         let mut query = Url::parse("https://unused.invalid/")?;
-        query
-            .query_pairs_mut()
-            .append_pair("repo", repo)
-            .append_pair("number", &number.to_string());
-        let path = format!("/api/v1/workspaces/{id}/pull-request?{}", query.query().unwrap_or_default());
+        query.query_pairs_mut().extend_pairs(params);
+        let path = format!("/api/v1/github/{route}?{}", query.query().unwrap_or_default());
         self.request("GET", &path, None).await
+    }
+    /// Pull requests of `repo` (`owner/name`), newest first: `{items, page, has_more}`.
+    /// `state` is `open` (Buildr's default), `closed` or `all`; `head`/`base` filter by branch.
+    pub async fn pull_requests(
+        &self, repo: &str, state: Option<&str>, head: Option<&str>, base: Option<&str>, page: Option<u32>,
+    ) -> Result<Value> {
+        let page = page.map(|page| page.to_string());
+        let params: Vec<(&str, &str)> = [("repo", Some(repo)), ("state", state), ("head", head), ("base", base), ("page", page.as_deref())]
+            .into_iter()
+            .filter_map(|(key, value)| Some((key, value?)))
+            .collect();
+        self.github_read("pulls", &params).await
+    }
+    /// Pull request `number` of `repo` (`owner/name`; it need not be cloned): metadata,
+    /// `files` with patches (Buildr caps 100 files and 20000 characters per patch, setting
+    /// `truncated`) and the newest 50 issue and review `comments`. HTTP 404 when it does
+    /// not exist.
+    pub async fn pull_request(&self, repo: &str, number: u64) -> Result<Value> {
+        self.github_read("pull", &[("repo", repo), ("number", &number.to_string())]).await
+    }
+    /// Issues (never pull requests) of `repo`, newest first: `{items, page, has_more}`.
+    /// `labels` is a comma-separated list every returned issue carries.
+    pub async fn issues(&self, repo: &str, state: Option<&str>, labels: Option<&str>, page: Option<u32>) -> Result<Value> {
+        let page = page.map(|page| page.to_string());
+        let params: Vec<(&str, &str)> = [("repo", Some(repo)), ("state", state), ("labels", labels), ("page", page.as_deref())]
+            .into_iter()
+            .filter_map(|(key, value)| Some((key, value?)))
+            .collect();
+        self.github_read("issues", &params).await
+    }
+    /// Issue `number` of `repo`: metadata, body (Buildr caps 20000 characters) and the
+    /// newest 50 comments, with `truncated`.
+    pub async fn issue(&self, repo: &str, number: u64) -> Result<Value> {
+        self.github_read("issue", &[("repo", repo), ("number", &number.to_string())]).await
+    }
+    /// CI of `git_ref` (branch, tag or SHA) in `repo`: its `sha`, the summarized `state`
+    /// (`success`, `failure`, `pending` or `none`), check runs and commit statuses.
+    pub async fn checks(&self, repo: &str, git_ref: &str) -> Result<Value> {
+        self.github_read("checks", &[("repo", repo), ("ref", git_ref)]).await
     }
     /// Post a `COMMENT` review (never an approval or change request) of `review`
     /// (`repo`, `number`, `body`, optional inline `comments` of `path`, head-side
